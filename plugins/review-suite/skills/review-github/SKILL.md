@@ -20,5 +20,6 @@ Rules:
 - Wait for wrapper output; do not post another request.
 - Code only valid findings.
 - Record the GitHub result on the owning local review id: `review.py --id <id> --github-result clean|findings`, or `--github-result waived --github-note "why"` when GitHub cannot run or no-GitHub is approved.
+- If GitHub review cannot run (usage limit, billing, outage or anything else blocking it), don't wait or retry. Run one deep review of the same head under a new id (`review.py --id <new-id> --mode deep --cd <repo-root>`) and fix its valid findings. Record `--github-result waived --github-note "GitHub unavailable: <reason>; replaced by deep review <new-id>"` on both ids when each reaches its GitHub step.
 - After `--github-result findings`, fix the issue and follow the emitted actions. Apply the [no-repeat criteria](../review/SKILL.md): eligible fixes close with `--fixes-validated "<eligibility and validation passed>"` without another local or GitHub review; otherwise the same id reruns local signoff before GitHub is requested again.
 - Do not call the PR final/merge-ready until full-suite/CI is passed or explicitly waived with a reason.
