@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import blake2s
 from itertools import combinations
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
 from review_suite_runtime_bootstrap import launcher_script_path
@@ -1423,13 +1423,40 @@ def find_blocking_rounds_for_caller(
     return blocking
 
 
+def _repo_token(name: str, path: str) -> str:
+    label = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "repo"
+    digest = blake2s(path.encode("utf-8"), digest_size=3).hexdigest()
+    return f"{label}-{digest}"
+
+
 def repo_token(review_cwd: Path | None) -> str | None:
     if review_cwd is None:
         return None
-    normalized = str(review_cwd.resolve())
-    name = re.sub(r"[^a-z0-9]+", "-", review_cwd.name.lower()).strip("-") or "repo"
-    digest = blake2s(normalized.encode("utf-8"), digest_size=3).hexdigest()
-    return f"{name}-{digest}"
+    return _repo_token(review_cwd.name, str(review_cwd.resolve()))
+
+
+def round_worktree_tokens(review_cwd: Path, normalized_cwd: str) -> set[str]:
+    resolved = review_cwd.resolve()
+    tokens = {_repo_token(review_cwd.name, str(resolved))}
+    if not normalized_cwd.startswith("wsl:"):
+        return tokens
+
+    _, distro, posix_path = normalized_cwd.split(":", 2)
+    linux_path = PurePosixPath(posix_path)
+    tokens.add(_repo_token(linux_path.name, str(linux_path)))
+    distro_names = {distro}
+    for spelling in (
+        os.environ.get("WSL_DISTRO_NAME", ""),
+        PureWindowsPath(str(review_cwd)).drive.rsplit("\\", 1)[-1],
+        PureWindowsPath(str(resolved)).drive.rsplit("\\", 1)[-1],
+    ):
+        if spelling.lower() == distro:
+            distro_names.add(spelling)
+    for spelling in distro_names:
+        for server in ("wsl.localhost", "wsl$"):
+            unc = PureWindowsPath(f"//{server}/{spelling}{linux_path.as_posix()}")
+            tokens.add(_repo_token(unc.name, str(unc)))
+    return tokens
 
 
 def make_round_id(task_class: str, *, review_cwd: Path | None = None) -> str:

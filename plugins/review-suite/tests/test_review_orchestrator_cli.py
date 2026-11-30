@@ -8,7 +8,8 @@ import shutil
 import subprocess
 import sys
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import pytest
 
@@ -7202,10 +7203,15 @@ def test_validated_fixes_preserve_findings_and_remaining_gates_without_review(
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("checkpoint", ["exhausted", "idle", "running", "unconsumed", "contract"])
+@pytest.mark.parametrize("checkpoint", [
+    "exhausted", "idle", "running", "unconsumed", "wsl-unc-unconsumed", "contract",
+])
 def test_validated_fixes_close_checkpoints_without_spending_or_bypassing_review(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, checkpoint: str
 ) -> None:
+    wsl_alias = checkpoint == "wsl-unc-unconsumed"
+    if wsl_alias:
+        monkeypatch.setenv("WSL_DISTRO_NAME", "ReviewTest")
     repo, state_dir, before, _ = _automatic_findings_cycle(
         tmp_path, prior_count=3 if checkpoint == "exhausted" else 0
     )
@@ -7226,9 +7232,13 @@ def test_validated_fixes_close_checkpoints_without_spending_or_bypassing_review(
         return load_round(directory, round_id)
 
     monkeypatch.setattr(review, "load_round", read_followup)
-    if checkpoint in {"running", "unconsumed"}:
+    if checkpoint in {"running", "unconsumed", "wsl-unc-unconsumed"}:
+        round_cwd = repo
+        if wsl_alias:
+            unc = PureWindowsPath(f"//wsl.localhost/ReviewTest{repo.as_posix()}")
+            round_cwd = SimpleNamespace(name=repo.name, resolve=lambda: unc)
         write_round(round_state_dir, {
-            "round_id": make_round_id("base_review", review_cwd=repo),
+            "round_id": make_round_id("base_review", review_cwd=round_cwd),
             "review_scope": {
                 "source_round_id": "automatic",
                 "cycle_key": before["cycle_key"],
@@ -7244,9 +7254,9 @@ def test_validated_fixes_close_checkpoints_without_spending_or_bypassing_review(
         "--state-dir", str(state_dir),
     ])
     saved = _cycle_payload(state_dir, before["public_id"])
-    if checkpoint in {"running", "unconsumed", "contract"}:
+    if checkpoint in {"running", "unconsumed", "wsl-unc-unconsumed", "contract"}:
         assert code == 2
-        if checkpoint == "unconsumed":
+        if checkpoint.endswith("unconsumed"):
             assert "inspect the unconsumed follow-up review" in str(result["error"])
         assert saved == before
         return
