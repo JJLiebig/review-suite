@@ -72,6 +72,7 @@ def _child_rollout(
     text: str,
     parent_thread_id: str,
     thread_id: str | None = None,
+    cwd: str | None = None,
 ) -> None:
     total_tokens = int(usage["input_tokens"]) + int(usage["output_tokens"])
     _write_jsonl(
@@ -83,6 +84,7 @@ def _child_rollout(
                     "id": thread_id,
                     "parent_thread_id": parent_thread_id,
                     "source": {"subagent": "review"},
+                    "cwd": cwd,
                 },
             },
             {
@@ -1252,32 +1254,46 @@ def test_collect_completed_review_capture_does_not_use_title_fallback(
     assert started_at
 
 
+@pytest.mark.parametrize("indexed_launcher", [True, False])
 def test_collect_completed_review_capture_finds_unindexed_review_child(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, indexed_launcher: bool,
 ) -> None:
     sqlite_path = tmp_path / "state_5.sqlite"
     review_cwd = tmp_path / "repo"
     monkeypatch.setenv("CODEX_HOME", "codex-home")
+    started = datetime(2026, 4, 13, 23, 59, 59).astimezone()
     launcher_rollout = tmp_path / "launcher.jsonl"
     _launcher_rollout(launcher_rollout, "launcher text")
     with sqlite3.connect(sqlite_path) as con:
         con.execute(THREAD_SCHEMA)
-        _insert_thread(
-            con,
-            thread_id="launcher-alpha",
-            rollout_path=launcher_rollout,
-            cwd=str(tmp_path),
-            source="exec",
-            created_at=0,
-            updated_at=0,
-            tokens_used=0,
-            title="review",
-        )
+        if indexed_launcher:
+            _insert_thread(
+                con,
+                thread_id="launcher-alpha",
+                rollout_path=launcher_rollout,
+                cwd=str(review_cwd),
+                source="exec",
+                created_at=int(started.timestamp()),
+                updated_at=int(started.timestamp()),
+                tokens_used=0,
+                title="review",
+            )
     con.close()
 
     # The child started after local midnight, on the day after its launcher.
     sessions = review_cwd / "codex-home" / "sessions" / "2026" / "04" / "14"
     sessions.mkdir(parents=True)
+    older_dir = sessions.with_name("13")
+    older_dir.mkdir()
+    unrelated_old = older_dir / "rollout-2026-04-13T22-00-00-older-session.jsonl"
+    _launcher_rollout(unrelated_old, "Unrelated earlier output.")
+    read_session_meta = rollout_capture._rollout_session_meta
+
+    def read_candidate(path):
+        assert not indexed_launcher or path != unrelated_old, "opened a rollout older than its launcher"
+        return read_session_meta(path)
+
+    monkeypatch.setattr(rollout_capture, "_rollout_session_meta", read_candidate)
     child_rollout = sessions / "rollout-2026-04-14T00-00-00-child-alpha.jsonl"
     _child_rollout(
         child_rollout,
@@ -1287,6 +1303,17 @@ def test_collect_completed_review_capture_finds_unindexed_review_child(
         text="No findings.",
         parent_thread_id="launcher-alpha",
         thread_id="child-alpha",
+        cwd=str(review_cwd),
+    )
+    _child_rollout(
+        sessions / "rollout-2026-04-14T00-00-03-other-worktree.jsonl",
+        model="gpt-5.4",
+        reasoning_effort="xhigh",
+        usage={"input_tokens": 500, "output_tokens": 25},
+        text="Findings from another checkout.",
+        parent_thread_id="launcher-alpha",
+        thread_id="foreign-child",
+        cwd=str(tmp_path / "other-worktree"),
     )
     _write_jsonl(
         sessions / "rollout-2026-04-14T00-00-01-other-child.jsonl",
@@ -1324,7 +1351,7 @@ def test_collect_completed_review_capture_finds_unindexed_review_child(
         command=["codex", "review"],
         stdout_path=stdout_path,
         stderr_path=stderr_path,
-        started_at=datetime(2026, 4, 13, 23, 59, 59).astimezone().isoformat(),
+        started_at=started.isoformat(),
         sqlite_path=sqlite_path,
         review_cwd=review_cwd,
     )

@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from review_suite_core import normalize_usage_tokens
+from review_suite_core import normalize_cwd, normalize_usage_tokens
 
 DEFAULT_CODEX_HOME = Path.home() / ".codex"
 DEFAULT_SQLITE_STATE_PATH = DEFAULT_CODEX_HOME / "state_5.sqlite"
 REVIEW_SUBAGENT_SOURCE = json.dumps({"subagent": "review"}, separators=(",", ":"))
+_ROLLOUT_TIMESTAMP = re.compile(r"rollout-([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2})-")
 
 type _FileVersion = tuple[int, int]
 type _RolloutRecords = tuple[list[dict[str, Any]], bool]
@@ -190,7 +192,7 @@ def _rollout_session_meta(path: Path) -> dict[str, Any]:
                     if isinstance(payload, dict):
                         meta = {
                             field: payload.get(field)
-                            for field in ("id", "parent_thread_id", "source")
+                            for field in ("id", "parent_thread_id", "source", "cwd")
                         }
                     break
     except OSError, json.JSONDecodeError:
@@ -339,8 +341,15 @@ def find_review_child_thread(
         return None
     launcher = launcher or {}
     created_at = _coerce_optional_int(launcher.get("created_at"))
+    cwd = str(launcher.get("cwd") or review_cwd or "")
     started = _parse_event_timestamp(started_at)
-    start_day = started.astimezone().date() if started else None
+    launch_time = datetime.fromtimestamp(created_at) if created_at else None
+    # The launcher's rollout name gives the local time used by Codex, even
+    # when the collector is running in a different time zone.
+    if match := _ROLLOUT_TIMESTAMP.match(Path(str(launcher.get("rollout_path") or "")).name):
+        launch_time = datetime.strptime(match[1], "%Y-%m-%dT%H-%M-%S")
+    local_started = launch_time or (started.astimezone() if started else None)
+    start_day = local_started.date() if local_started else None
     oldest_day = start_day - timedelta(days=1) if start_day else None
     # Old runs recorded their start after launching Codex. The indexed launcher
     # time is exact. Without it, keep the adjacent-day recovery window.
@@ -351,22 +360,30 @@ def find_review_child_thread(
     indexed = _find_indexed_review_child_thread(
         sqlite_path,
         parent_id,
-        cwd=str(launcher.get("cwd") or review_cwd or ""),
+        cwd=cwd,
         created_after=created_after,
     )
     if indexed is not None or not search_unindexed or start_day is None:
         return indexed
 
-    # Codex uses local dates for session paths. Include adjacent days for midnight.
+    # Older rounds may only have a wrapper timestamp. Preserve their
+    # adjacent-day recovery, including across midnight.
     codex_home = Path(os.environ.get("CODEX_HOME") or DEFAULT_CODEX_HOME)
     sessions = (review_cwd or Path.cwd()) / codex_home / "sessions"
-    for offset in (0, 1, -1):
+    earliest = launch_time.strftime("%Y-%m-%dT%H-%M-%S") if launch_time else None
+    for offset in (0, 1) if earliest else (0, 1, -1):
         day = start_day + timedelta(days=offset)
         directory = sessions / f"{day:%Y/%m/%d}"
         for path in sorted(directory.glob("rollout-*.jsonl"), reverse=True):
-            if rollout_parent_thread_id(path) != parent_id:
+            stamp = _ROLLOUT_TIMESTAMP.match(path.name)
+            if earliest and stamp and stamp[1] < earliest:
                 continue
             meta = _rollout_session_meta(path)
+            if meta.get("parent_thread_id") != parent_id:
+                continue
+            child_cwd = meta.get("cwd")
+            if child_cwd and cwd and child_cwd != cwd and normalize_cwd(child_cwd) != normalize_cwd(cwd):
+                continue
             thread_id = meta.get("id")
             if (
                 meta.get("source") == {"subagent": "review"}
