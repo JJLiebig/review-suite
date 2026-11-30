@@ -1432,12 +1432,15 @@ def _repo_token(name: str, path: str) -> str:
 def repo_token(review_cwd: Path | None) -> str | None:
     if review_cwd is None:
         return None
-    return _repo_token(review_cwd.name, str(review_cwd.resolve()))
+    return _repo_token(review_cwd.name, normalize_cwd(str(review_cwd.resolve())))
 
 
 def round_worktree_tokens(review_cwd: Path, normalized_cwd: str) -> set[str]:
     resolved = review_cwd.resolve()
-    tokens = {_repo_token(review_cwd.name, str(resolved))}
+    tokens = {
+        _repo_token(review_cwd.name, str(resolved)),
+        _repo_token(review_cwd.name, normalize_cwd(str(resolved))),
+    }
     if not normalized_cwd.startswith("wsl:"):
         return tokens
 

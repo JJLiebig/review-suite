@@ -8,8 +8,8 @@ import shutil
 import subprocess
 import sys
 from copy import deepcopy
+from hashlib import blake2s
 from pathlib import Path, PureWindowsPath
-from types import SimpleNamespace
 
 import pytest
 
@@ -7223,7 +7223,12 @@ def test_validated_fixes_close_checkpoints_without_spending_or_bypassing_review(
     if checkpoint == "contract":
         before = review.record_contract_conflict(before, conflict="scope")
     round_state_dir = state_dir / "orchestrator" / "review-rounds"
-    unrelated = make_round_id("deep_review", review_cwd=tmp_path / "other-project" / repo.name)
+    if wsl_alias:
+        with monkeypatch.context() as other_distro:
+            other_distro.setenv("WSL_DISTRO_NAME", "OtherReviewTest")
+            unrelated = make_round_id("deep_review", review_cwd=repo)
+    else:
+        unrelated = make_round_id("deep_review", review_cwd=tmp_path / "other-project" / repo.name)
     write_round(round_state_dir, {"round_id": unrelated, "status": "completed"})
     load_round = review.load_round
 
@@ -7233,12 +7238,15 @@ def test_validated_fixes_close_checkpoints_without_spending_or_bypassing_review(
 
     monkeypatch.setattr(review, "load_round", read_followup)
     if checkpoint in {"running", "unconsumed", "wsl-unc-unconsumed"}:
-        round_cwd = repo
+        round_id = make_round_id("base_review", review_cwd=repo)
         if wsl_alias:
             unc = PureWindowsPath(f"//wsl.localhost/ReviewTest{repo.as_posix()}")
-            round_cwd = SimpleNamespace(name=repo.name, resolve=lambda: unc)
+            legacy_digest = blake2s(str(unc).encode(), digest_size=3).hexdigest()
+            round_id = make_round_id("base_review").replace(
+                "base_review-", f"base_review-{repo.name}-{legacy_digest}-", 1,
+            )
         write_round(round_state_dir, {
-            "round_id": make_round_id("base_review", review_cwd=round_cwd),
+            "round_id": round_id,
             "review_scope": {
                 "source_round_id": "automatic",
                 "cycle_key": before["cycle_key"],
