@@ -1643,6 +1643,7 @@ def _live_review_thread(
     return find_review_child_thread(
         sqlite_path=sqlite_path,
         parent_thread_id=session_id,
+        launcher=candidate,
         started_at=run.get("started_at"),
         review_cwd=review_cwd,
     )
@@ -3619,8 +3620,10 @@ def collect_completed_review_capture(
                 thread = find_review_child_thread(
                     sqlite_path=sqlite_path,
                     parent_thread_id=session_id,
-                    started_at=started_at if attempt == 5 else None,
+                    launcher=candidate,
+                    started_at=started_at,
                     review_cwd=review_cwd,
+                    search_unindexed=attempt == 5,
                 )
             if thread:
                 break

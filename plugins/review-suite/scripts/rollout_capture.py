@@ -329,21 +329,35 @@ def find_review_child_thread(
     *,
     sqlite_path: Path,
     parent_thread_id: str,
+    launcher: dict[str, Any] | None = None,
     started_at: str | None = None,
     review_cwd: Path | None = None,
+    search_unindexed: bool = True,
 ) -> dict[str, Any] | None:
     parent_id = str(parent_thread_id or "").strip()
     if not parent_id:
         return None
-    indexed = _find_indexed_review_child_thread(sqlite_path, parent_id)
-    if indexed is not None:
+    launcher = launcher or {}
+    created_at = _coerce_optional_int(launcher.get("created_at"))
+    started = _parse_event_timestamp(started_at)
+    start_day = started.astimezone().date() if started else None
+    oldest_day = start_day - timedelta(days=1) if start_day else None
+    # Old runs recorded their start after launching Codex. The indexed launcher
+    # time is exact. Without it, keep the adjacent-day recovery window.
+    created_after = created_at or (
+        int(datetime.combine(oldest_day, datetime.min.time()).timestamp())
+        if oldest_day else None
+    )
+    indexed = _find_indexed_review_child_thread(
+        sqlite_path,
+        parent_id,
+        cwd=str(launcher.get("cwd") or review_cwd or ""),
+        created_after=created_after,
+    )
+    if indexed is not None or not search_unindexed or start_day is None:
         return indexed
 
-    started = _parse_event_timestamp(started_at)
-    if started is None:
-        return None
     # Codex uses local dates for session paths. Include adjacent days for midnight.
-    start_day = started.astimezone().date()
     codex_home = Path(os.environ.get("CODEX_HOME") or DEFAULT_CODEX_HOME)
     sessions = (review_cwd or Path.cwd()) / codex_home / "sessions"
     for offset in (0, 1, -1):
@@ -368,50 +382,47 @@ def find_review_child_thread(
 
 
 def _find_indexed_review_child_thread(
-    sqlite_path: Path, parent_id: str
+    sqlite_path: Path,
+    parent_id: str,
+    *,
+    cwd: str,
+    created_after: int | None,
 ) -> dict[str, Any] | None:
     if not sqlite_path.is_file():
         return None
-    stat = sqlite_path.stat()
-    cache_key = (
-        str(sqlite_path),
-        stat.st_mtime_ns,
-        stat.st_size,
-        f"review_child_parent:{parent_id}",
-        None,
-        None,
-    )
-    cached = _THREAD_LOOKUP_CACHE.get(cache_key)
-    if cached is not None:
-        return dict(cached) if cached else None
     con = sqlite3.connect(str(sqlite_path))
     con.row_factory = sqlite3.Row
     try:
         try:
-            sql = """
+            # With a launch time, use the created_at index instead of visiting
+            # every historical entry in Codex's source index.
+            source_column = "+source" if created_after is not None else "source"
+            sql = f"""
                 select id, rollout_path, cwd, source, created_at, updated_at, tokens_used, model, reasoning_effort, title
                 from threads
-                where source = ?
-                order by created_at desc, id asc
+                where {source_column} = ?
             """
-            row = None
-            for candidate in con.execute(sql, [REVIEW_SUBAGENT_SOURCE]):
+            params: list[Any] = [REVIEW_SUBAGENT_SOURCE]
+            if cwd:
+                sql += " and cwd = ?"
+                params.append(cwd)
+            if created_after is not None:
+                sql += " and created_at >= ?"
+                params.append(created_after)
+            sql += " order by created_at desc, id asc"
+            for candidate in con.execute(sql, params):
                 rollout_path = Path(str(candidate["rollout_path"] or ""))
                 if (
                     rollout_path.is_file()
                     and rollout_parent_thread_id(rollout_path) == parent_id
                 ):
-                    row = candidate
-                    break
+                    return dict(candidate)
         except sqlite3.OperationalError as exc:
             if not _missing_threads_table(exc):
                 raise
-            row = None
     finally:
         con.close()
-    result = dict(row) if row else None
-    _THREAD_LOOKUP_CACHE[cache_key] = result
-    return dict(result) if result else None
+    return None
 
 
 def find_thread_by_id(*, sqlite_path: Path, thread_id: str) -> dict[str, Any] | None:

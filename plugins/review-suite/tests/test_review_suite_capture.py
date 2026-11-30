@@ -720,7 +720,7 @@ def test_collect_round_results_rejects_child_lookup_when_launcher_id_is_missing(
 
 
 def test_collect_round_results_matches_review_child_created_after_default_window(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     state_dir = tmp_path / "state"
     sqlite_path = tmp_path / "state_5.sqlite"
@@ -765,8 +765,28 @@ def test_collect_round_results_matches_review_child_created_after_default_window
         model="gpt-5.4",
         reasoning_effort="xhigh",
     )
+    unrelated_paths = set()
+    for thread_id, cwd, created_at in (
+        ("older-child", review_cwd, 1_699_000_000),
+        ("foreign-child", r"C:\repo\elsewhere", 1_700_000_180),
+    ):
+        unrelated = tmp_path / f"{thread_id}.jsonl"
+        unrelated.write_text("unrelated history", encoding="utf-8")
+        unrelated_paths.add(unrelated)
+        _insert_thread(
+            con, thread_id=thread_id, rollout_path=unrelated, cwd=cwd,
+            source=rollout_capture.REVIEW_SUBAGENT_SOURCE, created_at=created_at,
+            updated_at=1_700_000_190, tokens_used=0, title=prompt_title,
+        )
     con.commit()
     con.close()
+    read_meta = rollout_capture.rollout_parent_thread_id
+
+    def read_candidate(path):
+        assert path not in unrelated_paths, f"opened unrelated review history: {path}"
+        return read_meta(path)
+
+    monkeypatch.setattr(rollout_capture, "rollout_parent_thread_id", read_candidate)
 
     stdout_path = tmp_path / "stdout.txt"
     stderr_path = tmp_path / "stderr.txt"
