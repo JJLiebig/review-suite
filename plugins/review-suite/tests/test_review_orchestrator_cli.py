@@ -8,7 +8,8 @@ import shutil
 import subprocess
 import sys
 from copy import deepcopy
-from pathlib import Path
+from hashlib import blake2s
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -26,7 +27,7 @@ from review_suite_core.orchestrator_state import (
     mark_review_step_pending,
     mark_review_step_running,
 )
-from review_suite_local import write_round
+from review_suite_local import make_round_id, write_round
 
 
 pytestmark = pytest.mark.orchestrator_cli
@@ -7202,10 +7203,15 @@ def test_validated_fixes_preserve_findings_and_remaining_gates_without_review(
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("checkpoint", ["exhausted", "idle", "running", "unconsumed", "contract"])
+@pytest.mark.parametrize("checkpoint", [
+    "exhausted", "idle", "running", "unconsumed", "wsl-unc-unconsumed", "contract",
+])
 def test_validated_fixes_close_checkpoints_without_spending_or_bypassing_review(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, checkpoint: str
 ) -> None:
+    wsl_alias = checkpoint == "wsl-unc-unconsumed"
+    if wsl_alias:
+        monkeypatch.setenv("WSL_DISTRO_NAME", "ReviewTest")
     repo, state_dir, before, _ = _automatic_findings_cycle(
         tmp_path, prior_count=3 if checkpoint == "exhausted" else 0
     )
@@ -7216,9 +7222,31 @@ def test_validated_fixes_close_checkpoints_without_spending_or_bypassing_review(
         assert before["stage"] == "followup-pending"
     if checkpoint == "contract":
         before = review.record_contract_conflict(before, conflict="scope")
-    if checkpoint in {"running", "unconsumed"}:
-        write_round(state_dir / "orchestrator" / "review-rounds", {
-            "round_id": "unconsumed",
+    round_state_dir = state_dir / "orchestrator" / "review-rounds"
+    if wsl_alias:
+        with monkeypatch.context() as other_distro:
+            other_distro.setenv("WSL_DISTRO_NAME", "OtherReviewTest")
+            unrelated = make_round_id("deep_review", review_cwd=repo)
+    else:
+        unrelated = make_round_id("deep_review", review_cwd=tmp_path / "other-project" / repo.name)
+    write_round(round_state_dir, {"round_id": unrelated, "status": "completed"})
+    load_round = review.load_round
+
+    def read_followup(directory, round_id):
+        assert round_id != unrelated, "opened unrelated worktree review history"
+        return load_round(directory, round_id)
+
+    monkeypatch.setattr(review, "load_round", read_followup)
+    if checkpoint in {"running", "unconsumed", "wsl-unc-unconsumed"}:
+        round_id = make_round_id("base_review", review_cwd=repo)
+        if wsl_alias:
+            unc = PureWindowsPath(f"//wsl.localhost/ReviewTest{repo.as_posix()}")
+            legacy_digest = blake2s(str(unc).encode(), digest_size=3).hexdigest()
+            round_id = make_round_id("base_review").replace(
+                "base_review-", f"base_review-{repo.name}-{legacy_digest}-", 1,
+            )
+        write_round(round_state_dir, {
+            "round_id": round_id,
             "review_scope": {
                 "source_round_id": "automatic",
                 "cycle_key": before["cycle_key"],
@@ -7234,9 +7262,9 @@ def test_validated_fixes_close_checkpoints_without_spending_or_bypassing_review(
         "--state-dir", str(state_dir),
     ])
     saved = _cycle_payload(state_dir, before["public_id"])
-    if checkpoint in {"running", "unconsumed", "contract"}:
+    if checkpoint in {"running", "unconsumed", "wsl-unc-unconsumed", "contract"}:
         assert code == 2
-        if checkpoint == "unconsumed":
+        if checkpoint.endswith("unconsumed"):
             assert "inspect the unconsumed follow-up review" in str(result["error"])
         assert saved == before
         return

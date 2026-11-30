@@ -144,12 +144,16 @@ from review_suite_local import (
     print_reviewer_output_section,
     round_has_live_reviewer_process,
     round_needs_caller_grade,
+    round_worktree_tokens,
     terminal_review_command,
     unique_round_state_dirs,
 )
 
 
 FOLLOWUP_LANE = "review-followup"
+ROUND_WORKTREE_TOKEN = re.compile(
+    r"[a-z_]+-([a-z0-9-]+-[0-9a-f]{6})-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}"
+)
 ARENA_REROLL_SLOTS = set(PUBLIC_REVIEWER_LABELS)
 DECISION_COMMANDS = {DECISION_CLEAN, DECISION_FINDINGS}
 NO_DECISION_PENDING_MESSAGE = "no decision is pending for this review cycle"
@@ -1101,9 +1105,18 @@ def _followup_rounds(
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     pending = state.get("pending_action") or {}
     prior_round_ids = state.get("prior_followup_round_ids") or []
+    recorded_ids = {pending.get("round_id"), *prior_round_ids}
+    recorded_ids.update(item.get("round_id") for item in state.get("rounds") or [])
+    cwd = (state.get("identity") or {}).get("cwd")
+    worktree_tokens = round_worktree_tokens(cwd_path_from_normalized(cwd), cwd) if cwd else set()
     for directory in state_dirs:
         for path in rounds_dir(directory).glob("*.json"):
-            payload = load_round(directory, path.stem)
+            round_id = path.stem
+            generated = ROUND_WORKTREE_TOKEN.fullmatch(round_id)
+            # Recorded rounds and legacy names still use the scope checks below.
+            if worktree_tokens and generated and generated[1] not in worktree_tokens and round_id not in recorded_ids:
+                continue
+            payload = load_round(directory, round_id)
             scope = payload.get("review_scope") or {}
             scoped_source = scope.get("source_round_id")
             if not scoped_source or (
@@ -1123,12 +1136,12 @@ def _followup_rounds(
                 if (
                     needs_record
                     and (pending.get("round_id"), pending.get("source_round_id"))
-                    != (path.stem, scoped_source)
-                    and path.stem not in prior_round_ids
-                    and _round_by_id(state, path.stem).get("source_round_id") != scoped_source
+                    != (round_id, scoped_source)
+                    and round_id not in prior_round_ids
+                    and _round_by_id(state, round_id).get("source_round_id") != scoped_source
                 ):
                     continue
-            yield path.stem, payload
+            yield round_id, payload
 
 
 def _task_class_for_lane(lane: str) -> str:
