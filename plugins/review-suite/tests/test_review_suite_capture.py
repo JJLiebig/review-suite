@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -72,6 +73,8 @@ def _child_rollout(
     text: str,
     parent_thread_id: str,
     thread_id: str | None = None,
+    cwd: str | None = None,
+    timestamp: str | None = None,
 ) -> None:
     total_tokens = int(usage["input_tokens"]) + int(usage["output_tokens"])
     _write_jsonl(
@@ -83,6 +86,8 @@ def _child_rollout(
                     "id": thread_id,
                     "parent_thread_id": parent_thread_id,
                     "source": {"subagent": "review"},
+                    "cwd": cwd,
+                    "timestamp": timestamp,
                 },
             },
             {
@@ -720,7 +725,7 @@ def test_collect_round_results_rejects_child_lookup_when_launcher_id_is_missing(
 
 
 def test_collect_round_results_matches_review_child_created_after_default_window(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     state_dir = tmp_path / "state"
     sqlite_path = tmp_path / "state_5.sqlite"
@@ -765,8 +770,28 @@ def test_collect_round_results_matches_review_child_created_after_default_window
         model="gpt-5.4",
         reasoning_effort="xhigh",
     )
+    unrelated_paths = set()
+    for thread_id, cwd, created_at in (
+        ("older-child", review_cwd, 1_699_000_000),
+        ("foreign-child", r"C:\repo\elsewhere", 1_700_000_180),
+    ):
+        unrelated = tmp_path / f"{thread_id}.jsonl"
+        unrelated.write_text("unrelated history", encoding="utf-8")
+        unrelated_paths.add(unrelated)
+        _insert_thread(
+            con, thread_id=thread_id, rollout_path=unrelated, cwd=cwd,
+            source=rollout_capture.REVIEW_SUBAGENT_SOURCE, created_at=created_at,
+            updated_at=1_700_000_190, tokens_used=0, title=prompt_title,
+        )
     con.commit()
     con.close()
+    read_meta = rollout_capture.rollout_parent_thread_id
+
+    def read_candidate(path):
+        assert path not in unrelated_paths, f"opened unrelated review history: {path}"
+        return read_meta(path)
+
+    monkeypatch.setattr(rollout_capture, "rollout_parent_thread_id", read_candidate)
 
     stdout_path = tmp_path / "stdout.txt"
     stderr_path = tmp_path / "stderr.txt"
@@ -1232,32 +1257,57 @@ def test_collect_completed_review_capture_does_not_use_title_fallback(
     assert started_at
 
 
+@pytest.mark.parametrize("indexed_launcher", [True, False])
 def test_collect_completed_review_capture_finds_unindexed_review_child(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, indexed_launcher: bool,
 ) -> None:
     sqlite_path = tmp_path / "state_5.sqlite"
     review_cwd = tmp_path / "repo"
     monkeypatch.setenv("CODEX_HOME", "codex-home")
+    started = datetime(2026, 4, 13, 23, 59, 59).astimezone()
+    sessions = review_cwd / "codex-home" / "sessions" / "2026" / "04" / "14"
+    older_dir = sessions.with_name("13")
+    unrelated_old = older_dir / "rollout-2026-04-13T22-00-00-older-session.jsonl"
     launcher_rollout = tmp_path / "launcher.jsonl"
     _launcher_rollout(launcher_rollout, "launcher text")
     with sqlite3.connect(sqlite_path) as con:
         con.execute(THREAD_SCHEMA)
+        if indexed_launcher:
+            _insert_thread(
+                con,
+                thread_id="launcher-alpha",
+                rollout_path=launcher_rollout,
+                cwd=str(review_cwd),
+                source="exec",
+                created_at=int(started.timestamp()),
+                updated_at=int(started.timestamp()),
+                tokens_used=0,
+                title="review",
+            )
         _insert_thread(
-            con,
-            thread_id="launcher-alpha",
-            rollout_path=launcher_rollout,
-            cwd=str(tmp_path),
-            source="exec",
-            created_at=0,
-            updated_at=0,
-            tokens_used=0,
-            title="review",
+            con, thread_id="older-session", rollout_path=unrelated_old, cwd=str(review_cwd),
+            source=rollout_capture.REVIEW_SUBAGENT_SOURCE,
+            created_at=int(started.timestamp()) - 3600, updated_at=int(started.timestamp()),
+            tokens_used=0, title="earlier review",
         )
     con.close()
 
     # The child started after local midnight, on the day after its launcher.
-    sessions = review_cwd / "codex-home" / "sessions" / "2026" / "04" / "14"
     sessions.mkdir(parents=True)
+    older_dir.mkdir()
+    if not indexed_launcher:
+        _write_jsonl(older_dir / "rollout-2026-04-13T23-59-59-launcher-alpha.jsonl", [{
+            "type": "session_meta",
+            "payload": {"id": "launcher-alpha", "timestamp": started.isoformat(), "cwd": str(review_cwd)},
+        }])
+    _launcher_rollout(unrelated_old, "Unrelated earlier output.")
+    read_session_meta = rollout_capture._rollout_session_meta
+
+    def read_candidate(path):
+        assert path != unrelated_old, "opened a rollout older than its launcher"
+        return read_session_meta(path)
+
+    monkeypatch.setattr(rollout_capture, "_rollout_session_meta", read_candidate)
     child_rollout = sessions / "rollout-2026-04-14T00-00-00-child-alpha.jsonl"
     _child_rollout(
         child_rollout,
@@ -1267,6 +1317,17 @@ def test_collect_completed_review_capture_finds_unindexed_review_child(
         text="No findings.",
         parent_thread_id="launcher-alpha",
         thread_id="child-alpha",
+        cwd=str(review_cwd),
+    )
+    _child_rollout(
+        sessions / "rollout-2026-04-14T00-00-03-other-worktree.jsonl",
+        model="gpt-5.4",
+        reasoning_effort="xhigh",
+        usage={"input_tokens": 500, "output_tokens": 25},
+        text="Findings from another checkout.",
+        parent_thread_id="launcher-alpha",
+        thread_id="foreign-child",
+        cwd=str(tmp_path / "other-worktree"),
     )
     _write_jsonl(
         sessions / "rollout-2026-04-14T00-00-01-other-child.jsonl",
@@ -1304,7 +1365,7 @@ def test_collect_completed_review_capture_finds_unindexed_review_child(
         command=["codex", "review"],
         stdout_path=stdout_path,
         stderr_path=stderr_path,
-        started_at=datetime(2026, 4, 13, 23, 59, 59).astimezone().isoformat(),
+        started_at=started.isoformat(),
         sqlite_path=sqlite_path,
         review_cwd=review_cwd,
     )
@@ -1321,6 +1382,37 @@ def test_collect_completed_review_capture_finds_unindexed_review_child(
         "output_tokens": 36,
     }
     assert capture["cost_usd"] == pytest.approx(0.0021)
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires a controllable local time zone")
+def test_unindexed_review_child_survives_daylight_saving_rollback(monkeypatch, tmp_path):
+    launcher_at = "2026-11-01T01:59:59-04:00"
+    child_path = tmp_path / "sessions/2026/11/01/rollout-2026-11-01T01-00-00-child-alpha.jsonl"
+    child_path.parent.mkdir(parents=True)
+    _child_rollout(
+        child_path, model="gpt-5.4", reasoning_effort="xhigh",
+        usage={"input_tokens": 100, "output_tokens": 5}, text="No findings.",
+        parent_thread_id="launcher-alpha", thread_id="child-alpha",
+        cwd=str(tmp_path), timestamp="2026-11-01T01:00:00-05:00",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    try:
+        with monkeypatch.context() as local_clock:
+            local_clock.setenv("TZ", "EST5EDT,M3.2.0,M11.1.0")
+            time.tzset()
+            child = rollout_capture.find_review_child_thread(
+                sqlite_path=tmp_path / "absent.sqlite",
+                parent_thread_id="launcher-alpha", started_at=launcher_at,
+                launcher={
+                    "created_at": int(datetime.fromisoformat(launcher_at).timestamp()),
+                    "rollout_path": "rollout-2026-11-01T01-59-59-launcher-alpha.jsonl",
+                    "cwd": str(tmp_path),
+                },
+                review_cwd=tmp_path,
+            )
+    finally:
+        time.tzset()
+    assert child and child["id"] == "child-alpha"
 
 
 def test_collect_completed_review_capture_prefers_final_message_path(
