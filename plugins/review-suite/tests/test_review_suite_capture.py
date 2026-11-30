@@ -1265,6 +1265,9 @@ def test_collect_completed_review_capture_finds_unindexed_review_child(
     review_cwd = tmp_path / "repo"
     monkeypatch.setenv("CODEX_HOME", "codex-home")
     started = datetime(2026, 4, 13, 23, 59, 59).astimezone()
+    sessions = review_cwd / "codex-home" / "sessions" / "2026" / "04" / "14"
+    older_dir = sessions.with_name("13")
+    unrelated_old = older_dir / "rollout-2026-04-13T22-00-00-older-session.jsonl"
     launcher_rollout = tmp_path / "launcher.jsonl"
     _launcher_rollout(launcher_rollout, "launcher text")
     with sqlite3.connect(sqlite_path) as con:
@@ -1281,19 +1284,22 @@ def test_collect_completed_review_capture_finds_unindexed_review_child(
                 tokens_used=0,
                 title="review",
             )
+        _insert_thread(
+            con, thread_id="older-session", rollout_path=unrelated_old, cwd=str(review_cwd),
+            source=rollout_capture.REVIEW_SUBAGENT_SOURCE,
+            created_at=int(started.timestamp()) - 3600, updated_at=int(started.timestamp()),
+            tokens_used=0, title="earlier review",
+        )
     con.close()
 
     # The child started after local midnight, on the day after its launcher.
-    sessions = review_cwd / "codex-home" / "sessions" / "2026" / "04" / "14"
     sessions.mkdir(parents=True)
-    older_dir = sessions.with_name("13")
     older_dir.mkdir()
     if not indexed_launcher:
         _write_jsonl(older_dir / "rollout-2026-04-13T23-59-59-launcher-alpha.jsonl", [{
             "type": "session_meta",
             "payload": {"id": "launcher-alpha", "timestamp": started.isoformat(), "cwd": str(review_cwd)},
         }])
-    unrelated_old = older_dir / "rollout-2026-04-13T22-00-00-older-session.jsonl"
     _launcher_rollout(unrelated_old, "Unrelated earlier output.")
     read_session_meta = rollout_capture._rollout_session_meta
 

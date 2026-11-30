@@ -4,7 +4,7 @@ import json
 import os
 import re
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -225,6 +225,15 @@ def _rollout_local_time(path: Path) -> datetime | None:
     return None
 
 
+def _dated_rollouts(sessions: Path, start_day: date, offsets: tuple[int, ...]) -> list[Path]:
+    paths = []
+    for offset in offsets:
+        day = start_day + timedelta(days=offset)
+        directory = sessions / f"{day:%Y/%m/%d}"
+        paths.extend(sorted(directory.glob("rollout-*.jsonl"), reverse=True))
+    return paths
+
+
 def _is_meaningful_activity(row: dict[str, Any]) -> bool:
     row_type = row.get("type")
     payload = row.get("payload", {})
@@ -360,6 +369,25 @@ def find_review_child_thread(
     local_started = launch_time or (started.astimezone() if started else None)
     start_day = local_started.date() if local_started else None
     oldest_day = start_day - timedelta(days=1) if start_day else None
+    codex_home = Path(os.environ.get("CODEX_HOME") or DEFAULT_CODEX_HOME)
+    sessions = (review_cwd or Path.cwd()) / codex_home / "sessions"
+    paths = None
+    if not created_at and start_day:
+        # CODEX_HOME can contain the rollout before the SQLite index sees it.
+        # Read the exact launcher before inspecting indexed child candidates.
+        paths = _dated_rollouts(sessions, start_day, (0, 1, -1))
+        for path in paths:
+            match = _ROLLOUT_TIMESTAMP.match(path.name)
+            if not match or path.stem[match.end():].split("_", 1)[0] != parent_id:
+                continue
+            meta = _rollout_session_meta(path)
+            if meta.get("id") == parent_id:
+                stamp = _parse_event_timestamp(meta["timestamp"])
+                created_at = int(stamp.timestamp()) if stamp else None
+                launch_time = _rollout_local_time(path)
+                cwd = str(meta.get("cwd") or cwd)
+                break
+
     # Old runs recorded their start after launching Codex. The indexed launcher
     # time is exact. Without it, keep the adjacent-day recovery window.
     created_after = created_at or (
@@ -375,29 +403,8 @@ def find_review_child_thread(
     if indexed is not None or not search_unindexed or start_day is None:
         return indexed
 
-    codex_home = Path(os.environ.get("CODEX_HOME") or DEFAULT_CODEX_HOME)
-    sessions = (review_cwd or Path.cwd()) / codex_home / "sessions"
-    paths: list[Path] = []
-    # Older runs may only have a wrapper timestamp. Include adjacent dates to
-    # recover a launcher or child across midnight.
-    for offset in (0, 1) if launch_time else (0, 1, -1):
-        day = start_day + timedelta(days=offset)
-        directory = sessions / f"{day:%Y/%m/%d}"
-        paths.extend(sorted(directory.glob("rollout-*.jsonl"), reverse=True))
-    if not created_at:
-        # CODEX_HOME can contain the rollout before the SQLite index sees it.
-        # The filename supplies the exact session ID without opening other files.
-        for path in paths:
-            match = _ROLLOUT_TIMESTAMP.match(path.name)
-            if not match or path.stem[match.end():].split("_", 1)[0] != parent_id:
-                continue
-            meta = _rollout_session_meta(path)
-            if meta.get("id") == parent_id:
-                stamp = _parse_event_timestamp(meta["timestamp"])
-                created_at = int(stamp.timestamp()) if stamp else None
-                launch_time = _rollout_local_time(path)
-                cwd = str(meta.get("cwd") or cwd)
-                break
+    if paths is None:
+        paths = _dated_rollouts(sessions, start_day, (0, 1))
 
     # Rollout names are local wall time. At a fall-back transition an earlier
     # filename can still be newer in absolute time. Keep candidates from both
