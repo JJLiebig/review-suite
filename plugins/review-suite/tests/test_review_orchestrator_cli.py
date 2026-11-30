@@ -4158,13 +4158,21 @@ def github_fallback_chain(monkeypatch, tmp_path, request):
             state = review.record_clean_decision(state, round_id=round_id, lane=lane)
         return state
 
-    source = finish_local(start("rvw_quotaorig", "base", "Original scope"))
-    source = review.save_cycle(state_dir, review.record_github_result(
-        source, result="waived", note="GitHub usage limit. Replaced by deep review rvw_quotadeep.",
-    ))
-    fallback = start("rvw_quotadeep", "deep", "Original scope")
     history = getattr(request, "param", "replanned")
-    if history != "direct":
+    source = review.save_cycle(state_dir, finish_local(start("rvw_quotaorig", "base", "Original scope")))
+    reviewed = head
+    if history == "equivalent-handoff":
+        _git(repo, "commit", "--allow-empty", "-m", "equivalent handoff head")
+        head = _git(repo, "rev-parse", "HEAD")
+    code, _ = _run_review(monkeypatch, [
+        "--id", source["public_id"], "--github-result", "waived",
+        "--github-note", "GitHub usage limit. Replaced by deep review rvw_quotadeep.",
+    ])
+    assert code == 0
+    source = _cycle_payload(state_dir, source["public_id"])
+    assert source["github_review"]["reviewed_head"] == reviewed
+    fallback = start("rvw_quotadeep", "deep", "Original scope")
+    if history in {"fixed", "replanned"}:
         fallback = mark_review_step_pending(
             fallback, round_id="fallback-findings", lane="review_deep", step_index=0,
             step_name=fallback["review_plan"]["steps"][0]["name"], reviewed_head=head,
@@ -4172,7 +4180,11 @@ def github_fallback_chain(monkeypatch, tmp_path, request):
         fallback = review.save_cycle(state_dir, review.record_findings_decision(
             fallback, round_id="fallback-findings", lane="review_deep", reviewed_head=head,
         ))
-        head = _commit_file(repo, "feature.txt", "fixed\n", "fix a fallback finding")
+        if history == "fixed":
+            head = _amend_file(repo, "feature.txt", "fixed\n")
+            assert _git(repo, "merge-base", reviewed, head) == base
+        else:
+            head = _commit_file(repo, "feature.txt", "fixed\n", "fix a fallback finding")
     if history == "replanned":
         terminal = start("rvw_quotanext", "deep", "Approved revised scope")
         code, _ = _run_review(monkeypatch, [
@@ -4196,7 +4208,9 @@ def github_fallback_chain(monkeypatch, tmp_path, request):
 
 
 @pytest.mark.windows_cli
-@pytest.mark.parametrize("github_fallback_chain", ["direct", "fixed", "replanned"], indirect=True)
+@pytest.mark.parametrize(
+    "github_fallback_chain", ["direct", "fixed", "equivalent-handoff", "replanned"], indirect=True,
+)
 def test_link_github_fallback_preserves_completed_review_chain(monkeypatch, capsys, github_fallback_chain):
     _, state_dir, source, fallback, terminal, head = github_fallback_chain
     source_id, fallback_id, terminal_id = (cycle["public_id"] for cycle in (source, fallback, terminal))

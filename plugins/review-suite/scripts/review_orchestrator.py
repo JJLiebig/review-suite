@@ -2898,26 +2898,27 @@ def _reserve_review_brief_restart(
     )
 
 
-def _check_link_lineage(source: dict[str, Any], successor: dict[str, Any]) -> None:
+def _check_link_worktree(source: dict[str, Any], successor: dict[str, Any]) -> None:
     old = source["identity"]
     new = successor["identity"]
     for field in ("cwd", "base", "branch"):
         if old.get(field) != new.get(field):
             raise ValueError(f"successor review must have the same {field} as the source review")
-    review_root = cwd_path_from_normalized(old["cwd"])
-    for field, label in (("head", "head"), ("merge_base", "merge-base")):
-        if old[field] != new[field] and not is_ancestor(review_root, old[field], new[field]):
-            raise ValueError(f"successor review {label} must descend from the source review {label}")
 
 
 def _check_link_identity(source: dict[str, Any], successor: dict[str, Any]) -> str:
+    _check_link_worktree(source, successor)
     mode = _current_mode(source)
     if _current_mode(successor) != mode:
         raise ValueError(f"successor review must have the same mode as the source review ({mode})")
     brief = successor.get("review_brief")
     if not brief or brief == source.get("review_brief"):
         raise ValueError("successor review must have a different review brief")
-    _check_link_lineage(source, successor)
+    old, new = source["identity"], successor["identity"]
+    review_root = cwd_path_from_normalized(old["cwd"])
+    for field, label in (("head", "head"), ("merge_base", "merge-base")):
+        if old[field] != new[field] and not is_ancestor(review_root, old[field], new[field]):
+            raise ValueError(f"successor review {label} must descend from the source review {label}")
     return mode
 
 
@@ -2969,7 +2970,6 @@ def _check_github_fallback(
 
     chain: list[dict[str, Any]] = []
     visited = {source["public_id"]}
-    previous = source
     review_id: str | None = fallback_id
     while review_id:
         if review_id in visited:
@@ -2978,15 +2978,17 @@ def _check_github_fallback(
         candidate = load_cycle_by_public_id(state_dir, review_id)
         if _current_mode(candidate) != "deep":
             raise ValueError("the GitHub fallback chain must contain only deep reviews")
-        _check_link_lineage(previous, candidate)
+        _check_link_worktree(source, candidate)
         chain.append(candidate)
-        previous = candidate
         review_id = (candidate.get("superseded_by") or {}).get("review")
 
+    # The first round still records the handoff head after fixes amend the cycle's head.
     first_round = (chain[0].get("rounds") or [{}])[0]
     start_head = first_round.get("reviewed_head") or chain[0]["identity"]["head"]
     if start_head != waived_head:
-        raise ValueError("the deep fallback must start on the head recorded in the GitHub waiver")
+        handoff = review_ladder_summary(source, recorded=True)
+        if handoff.get("accepted_head") != start_head or (handoff.get("base_interaction") or {}).get("check"):
+            raise ValueError("the deep fallback must start on the head recorded in the GitHub waiver or its accepted equivalent")
     terminal = chain[-1]
     _, _, _, head, _ = _current_restart_identity(terminal, require_exact=False)
     if (
