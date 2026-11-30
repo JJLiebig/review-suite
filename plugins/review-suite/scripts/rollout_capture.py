@@ -192,8 +192,9 @@ def _rollout_session_meta(path: Path) -> dict[str, Any]:
                     if isinstance(payload, dict):
                         meta = {
                             field: payload.get(field)
-                            for field in ("id", "parent_thread_id", "source", "cwd")
+                            for field in ("id", "parent_thread_id", "source", "cwd", "timestamp")
                         }
+                        meta["timestamp"] = meta["timestamp"] or row.get("timestamp")
                     break
     except OSError, json.JSONDecodeError:
         pass
@@ -212,6 +213,16 @@ def _parse_event_timestamp(value: Any) -> datetime | None:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def _rollout_local_time(path: Path) -> datetime | None:
+    match = _ROLLOUT_TIMESTAMP.match(path.name)
+    if match:
+        try:
+            return datetime.strptime(match[1], "%Y-%m-%dT%H-%M-%S")
+        except ValueError:
+            pass
+    return None
 
 
 def _is_meaningful_activity(row: dict[str, Any]) -> bool:
@@ -343,11 +354,9 @@ def find_review_child_thread(
     created_at = _coerce_optional_int(launcher.get("created_at"))
     cwd = str(launcher.get("cwd") or review_cwd or "")
     started = _parse_event_timestamp(started_at)
-    launch_time = datetime.fromtimestamp(created_at) if created_at else None
-    # The launcher's rollout name gives the local time used by Codex, even
-    # when the collector is running in a different time zone.
-    if match := _ROLLOUT_TIMESTAMP.match(Path(str(launcher.get("rollout_path") or "")).name):
-        launch_time = datetime.strptime(match[1], "%Y-%m-%dT%H-%M-%S")
+    launch_time = _rollout_local_time(Path(str(launcher.get("rollout_path") or "")))
+    if launch_time is None and created_at:
+        launch_time = datetime.fromtimestamp(created_at)
     local_started = launch_time or (started.astimezone() if started else None)
     start_day = local_started.date() if local_started else None
     oldest_day = start_day - timedelta(days=1) if start_day else None
@@ -366,35 +375,55 @@ def find_review_child_thread(
     if indexed is not None or not search_unindexed or start_day is None:
         return indexed
 
-    # Older rounds may only have a wrapper timestamp. Preserve their
-    # adjacent-day recovery, including across midnight.
     codex_home = Path(os.environ.get("CODEX_HOME") or DEFAULT_CODEX_HOME)
     sessions = (review_cwd or Path.cwd()) / codex_home / "sessions"
-    earliest = launch_time.strftime("%Y-%m-%dT%H-%M-%S") if launch_time else None
-    for offset in (0, 1) if earliest else (0, 1, -1):
+    paths: list[Path] = []
+    # Older runs may only have a wrapper timestamp. Include adjacent dates to
+    # recover a launcher or child across midnight.
+    for offset in (0, 1) if launch_time else (0, 1, -1):
         day = start_day + timedelta(days=offset)
         directory = sessions / f"{day:%Y/%m/%d}"
-        for path in sorted(directory.glob("rollout-*.jsonl"), reverse=True):
-            stamp = _ROLLOUT_TIMESTAMP.match(path.name)
-            if earliest and stamp and stamp[1] < earliest:
+        paths.extend(sorted(directory.glob("rollout-*.jsonl"), reverse=True))
+    if not created_at:
+        # CODEX_HOME can contain the rollout before the SQLite index sees it.
+        # The filename supplies the exact session ID without opening other files.
+        for path in paths:
+            match = _ROLLOUT_TIMESTAMP.match(path.name)
+            if not match or path.stem[match.end():].split("_", 1)[0] != parent_id:
                 continue
             meta = _rollout_session_meta(path)
-            if meta.get("parent_thread_id") != parent_id:
+            if meta.get("id") == parent_id:
+                stamp = _parse_event_timestamp(meta["timestamp"])
+                created_at = int(stamp.timestamp()) if stamp else None
+                launch_time = _rollout_local_time(path)
+                cwd = str(meta.get("cwd") or cwd)
+                break
+
+    # Rollout names are local wall time. At a fall-back transition an earlier
+    # filename can still be newer in absolute time. Keep candidates from both
+    # occurrences of an ambiguous hour, and use metadata for the final check.
+    clock_matches = bool(
+        created_at and launch_time and datetime.fromtimestamp(created_at) == launch_time
+    )
+    for path in paths:
+        if clock_matches and (local_time := _rollout_local_time(path)):
+            if local_time.replace(fold=1).timestamp() < created_at:
                 continue
-            child_cwd = meta.get("cwd")
-            if child_cwd and cwd and child_cwd != cwd and normalize_cwd(child_cwd) != normalize_cwd(cwd):
-                continue
-            thread_id = meta.get("id")
-            if (
-                meta.get("source") == {"subagent": "review"}
-                and isinstance(thread_id, str)
-                and thread_id
-            ):
-                return {
-                    "id": thread_id,
-                    "rollout_path": str(path),
-                    "source": REVIEW_SUBAGENT_SOURCE,
-                }
+        meta = _rollout_session_meta(path)
+        if meta.get("parent_thread_id") != parent_id or meta.get("source") != {"subagent": "review"}:
+            continue
+        child_cwd = meta.get("cwd")
+        if child_cwd and cwd and child_cwd != cwd and normalize_cwd(child_cwd) != normalize_cwd(cwd):
+            continue
+        child_started = _parse_event_timestamp(meta["timestamp"])
+        if created_at and child_started and int(child_started.timestamp()) < created_at:
+            continue
+        if (thread_id := meta.get("id")) and isinstance(thread_id, str):
+            return {
+                "id": thread_id,
+                "rollout_path": str(path),
+                "source": REVIEW_SUBAGENT_SOURCE,
+            }
     return None
 
 

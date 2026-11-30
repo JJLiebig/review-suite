@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -73,6 +74,7 @@ def _child_rollout(
     parent_thread_id: str,
     thread_id: str | None = None,
     cwd: str | None = None,
+    timestamp: str | None = None,
 ) -> None:
     total_tokens = int(usage["input_tokens"]) + int(usage["output_tokens"])
     _write_jsonl(
@@ -85,6 +87,7 @@ def _child_rollout(
                     "parent_thread_id": parent_thread_id,
                     "source": {"subagent": "review"},
                     "cwd": cwd,
+                    "timestamp": timestamp,
                 },
             },
             {
@@ -1285,12 +1288,17 @@ def test_collect_completed_review_capture_finds_unindexed_review_child(
     sessions.mkdir(parents=True)
     older_dir = sessions.with_name("13")
     older_dir.mkdir()
+    if not indexed_launcher:
+        _write_jsonl(older_dir / "rollout-2026-04-13T23-59-59-launcher-alpha.jsonl", [{
+            "type": "session_meta",
+            "payload": {"id": "launcher-alpha", "timestamp": started.isoformat(), "cwd": str(review_cwd)},
+        }])
     unrelated_old = older_dir / "rollout-2026-04-13T22-00-00-older-session.jsonl"
     _launcher_rollout(unrelated_old, "Unrelated earlier output.")
     read_session_meta = rollout_capture._rollout_session_meta
 
     def read_candidate(path):
-        assert not indexed_launcher or path != unrelated_old, "opened a rollout older than its launcher"
+        assert path != unrelated_old, "opened a rollout older than its launcher"
         return read_session_meta(path)
 
     monkeypatch.setattr(rollout_capture, "_rollout_session_meta", read_candidate)
@@ -1368,6 +1376,37 @@ def test_collect_completed_review_capture_finds_unindexed_review_child(
         "output_tokens": 36,
     }
     assert capture["cost_usd"] == pytest.approx(0.0021)
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires a controllable local time zone")
+def test_unindexed_review_child_survives_daylight_saving_rollback(monkeypatch, tmp_path):
+    launcher_at = "2026-11-01T01:59:59-04:00"
+    child_path = tmp_path / "sessions/2026/11/01/rollout-2026-11-01T01-00-00-child-alpha.jsonl"
+    child_path.parent.mkdir(parents=True)
+    _child_rollout(
+        child_path, model="gpt-5.4", reasoning_effort="xhigh",
+        usage={"input_tokens": 100, "output_tokens": 5}, text="No findings.",
+        parent_thread_id="launcher-alpha", thread_id="child-alpha",
+        cwd=str(tmp_path), timestamp="2026-11-01T01:00:00-05:00",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    try:
+        with monkeypatch.context() as local_clock:
+            local_clock.setenv("TZ", "EST5EDT,M3.2.0,M11.1.0")
+            time.tzset()
+            child = rollout_capture.find_review_child_thread(
+                sqlite_path=tmp_path / "absent.sqlite",
+                parent_thread_id="launcher-alpha", started_at=launcher_at,
+                launcher={
+                    "created_at": int(datetime.fromisoformat(launcher_at).timestamp()),
+                    "rollout_path": "rollout-2026-11-01T01-59-59-launcher-alpha.jsonl",
+                    "cwd": str(tmp_path),
+                },
+                review_cwd=tmp_path,
+            )
+    finally:
+        time.tzset()
+    assert child and child["id"] == "child-alpha"
 
 
 def test_collect_completed_review_capture_prefers_final_message_path(
