@@ -26,7 +26,7 @@ from review_suite_core.orchestrator_state import (
     mark_review_step_pending,
     mark_review_step_running,
 )
-from review_suite_local import write_round
+from review_suite_local import make_round_id, write_round
 
 
 pytestmark = pytest.mark.orchestrator_cli
@@ -7216,9 +7216,19 @@ def test_validated_fixes_close_checkpoints_without_spending_or_bypassing_review(
         assert before["stage"] == "followup-pending"
     if checkpoint == "contract":
         before = review.record_contract_conflict(before, conflict="scope")
+    round_state_dir = state_dir / "orchestrator" / "review-rounds"
+    unrelated = make_round_id("deep_review", review_cwd=tmp_path / "unrelated-worktree")
+    write_round(round_state_dir, {"round_id": unrelated, "status": "completed"})
+    load_round = review.load_round
+
+    def read_followup(directory, round_id):
+        assert round_id != unrelated, "opened unrelated worktree review history"
+        return load_round(directory, round_id)
+
+    monkeypatch.setattr(review, "load_round", read_followup)
     if checkpoint in {"running", "unconsumed"}:
-        write_round(state_dir / "orchestrator" / "review-rounds", {
-            "round_id": "unconsumed",
+        write_round(round_state_dir, {
+            "round_id": make_round_id("base_review", review_cwd=repo),
             "review_scope": {
                 "source_round_id": "automatic",
                 "cycle_key": before["cycle_key"],
