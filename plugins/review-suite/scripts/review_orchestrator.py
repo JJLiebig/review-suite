@@ -94,6 +94,7 @@ from review_suite_core.orchestrator_state import (
     DESLOP_STATUS_DONE,
     DESLOP_STATUS_CLOSED,
     DESLOP_STATUS_SKIPPED,
+    can_advance_or_anchor,
     create_cycle,
     deslop_is_ready,
     mark_deslop_closed,
@@ -111,7 +112,6 @@ from review_suite_core.orchestrator_state import (
     green_review_head_change_summary,
     HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER,
     mark_review_step_retry,
-    abort_cycle,
     convergence_summary,
     correct_inferred_followup_decision,
     reject_automatic_findings,
@@ -125,11 +125,13 @@ from review_suite_core.orchestrator_store import (
     cycles_dir,
     existing_contract_link,
     link_cycle_successor,
+    link_github_fallback,
     load_cycle_by_key,
     load_cycle_by_public_id,
     orchestrator_store_lock,
     reserve_cycle_successor,
     save_cycle,
+    superseding_cycle,
     UnknownReviewIdError,
 )
 from review_suite_local import (
@@ -191,6 +193,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--link-successor",
         metavar="ID",
         help="Link an existing review for an approved contract change. Requires --contract-conflict and --reason.",
+    )
+    parser.add_argument(
+        "--link-github-fallback",
+        metavar="ID",
+        help="Link the approved deep fallback named in the GitHub waiver after it passes for the current head. Requires --reason.",
     )
     parser.add_argument(
         "--contract-conflict",
@@ -2735,18 +2742,10 @@ def _reserve_successor_cycle(
     )
     saved_replacement, _ = reserve_cycle_successor(
         state_dir,
-        source=_superseding_cycle(state, mode=target_mode, reason=reason, kind=kind),
+        source=superseding_cycle(state, mode=target_mode, reason=reason, kind=kind),
         successor=replacement,
     )
     return saved_replacement
-
-
-def _superseding_cycle(
-    state: dict[str, Any], *, mode: str, reason: str, kind: str,
-) -> dict[str, Any]:
-    superseded = abort_cycle(state, reason=reason)
-    superseded["superseded_by"] = {"mode": mode, "reason": reason, "kind": kind}
-    return superseded
 
 
 def _resume_reserved_successor(
@@ -2899,18 +2898,23 @@ def _reserve_review_brief_restart(
     )
 
 
-def _check_link_identity(source: dict[str, Any], successor: dict[str, Any]) -> str:
+def _check_link_worktree(source: dict[str, Any], successor: dict[str, Any]) -> None:
     old = source["identity"]
     new = successor["identity"]
     for field in ("cwd", "base", "branch"):
         if old.get(field) != new.get(field):
             raise ValueError(f"successor review must have the same {field} as the source review")
+
+
+def _check_link_identity(source: dict[str, Any], successor: dict[str, Any]) -> str:
+    _check_link_worktree(source, successor)
     mode = _current_mode(source)
     if _current_mode(successor) != mode:
         raise ValueError(f"successor review must have the same mode as the source review ({mode})")
     brief = successor.get("review_brief")
     if not brief or brief == source.get("review_brief"):
         raise ValueError("successor review must have a different review brief")
+    old, new = source["identity"], successor["identity"]
     review_root = cwd_path_from_normalized(old["cwd"])
     for field, label in (("head", "head"), ("merge_base", "merge-base")):
         if old[field] != new[field] and not is_ancestor(review_root, old[field], new[field]):
@@ -2938,10 +2942,90 @@ def _link_existing_successor(args: argparse.Namespace) -> int:
             mode = _check_link_identity(current, successor)
             link_cycle_successor(
                 state_dir,
-                source=_superseding_cycle(replanned, mode=mode, reason=reason, kind="contract-replan"),
+                source=superseding_cycle(replanned, mode=mode, reason=reason, kind="contract-replan"),
                 successor=successor,
             )
     emit_toon({"status": "linked", "review": state["public_id"], "superseded_by": {"review": successor_id}})
+    return 0
+
+
+def _check_github_fallback(
+    source: dict[str, Any], *, state_dir: Path, fallback_id: str,
+) -> list[dict[str, Any]]:
+    if (
+        _current_mode(source) not in {"base", "deep"}
+        or source.get("stage") not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}
+        or not can_advance_or_anchor(source)
+        or convergence_summary(source)["status"] != "ACTIVE"
+    ):
+        raise ValueError("GitHub fallback requires a green base or deep review with no active findings")
+    waiver = source.get("github_review") or {}
+    waived_head = waiver.get("reviewed_head")
+    if (
+        waiver.get("status") != GITHUB_RESULT_WAIVED
+        or not waived_head
+        or fallback_id not in re.findall(r"\brvw_[a-z0-9]+\b", waiver.get("note") or "")
+    ):
+        raise ValueError("the recorded GitHub waiver must name the approved deep fallback review")
+
+    chain: list[dict[str, Any]] = []
+    visited = {source["public_id"]}
+    review_id: str | None = fallback_id
+    while review_id:
+        if review_id in visited:
+            raise ValueError("cycle in the GitHub fallback review chain")
+        visited.add(review_id)
+        candidate = load_cycle_by_public_id(state_dir, review_id)
+        if _current_mode(candidate) != "deep":
+            raise ValueError("the GitHub fallback chain must contain only deep reviews")
+        _check_link_worktree(source, candidate)
+        chain.append(candidate)
+        review_id = (candidate.get("superseded_by") or {}).get("review")
+
+    # The first round still records the handoff head after fixes amend the cycle's head.
+    first_round = (chain[0].get("rounds") or [{}])[0]
+    start_head = first_round.get("reviewed_head") or chain[0]["identity"]["head"]
+    if start_head != waived_head:
+        handoff = review_ladder_summary(source, recorded=True)
+        if handoff.get("accepted_head") != start_head or (handoff.get("base_interaction") or {}).get("check"):
+            raise ValueError("the deep fallback must start on the head recorded in the GitHub waiver or its accepted equivalent")
+    terminal = chain[-1]
+    _, _, _, head, _ = _current_restart_identity(terminal, require_exact=False)
+    if (
+        terminal.get("active_findings")
+        or convergence_summary(terminal)["status"] != "ACTIVE"
+        or any(
+            not summary["done"] or summary.get("accepted_head") != head
+            for summary in (
+                review_ladder_summary(terminal, recorded=True),
+                review_ladder_summary(terminal, current_head=head),
+            )
+        )
+    ):
+        raise ValueError("the final deep review and validation must pass for the current head")
+    return chain
+
+
+def _link_github_fallback(args: argparse.Namespace) -> int:
+    allowed = {"id", "cd", "link_github_fallback", "reason"}
+    if any(value not in (None, False) for key, value in vars(args).items() if key not in allowed):
+        raise ValueError("--link-github-fallback cannot be combined with other review actions or creation flags")
+    if not args.id:
+        raise ValueError("--link-github-fallback requires --id")
+    reason = _restart_reason(args, option="--link-github-fallback")
+    fallback_id = args.link_github_fallback.strip()
+    if not fallback_id or fallback_id == args.id.strip():
+        raise ValueError("--link-github-fallback requires a different review id")
+    state_dir, state = _load_cycle_and_state_dir(Path(default_state_dir()).resolve(strict=False), args.id)
+    _reject_id_creation_args(args, state)
+    with _lock_brief_source(state, state_dir=state_dir) as current:
+        redirect = current.get("superseded_by") or {}
+        if not redirect:
+            chain = _check_github_fallback(current, state_dir=state_dir, fallback_id=fallback_id)
+            link_github_fallback(state_dir, source=current, chain=chain, reason=reason)
+        elif (redirect.get("review"), redirect.get("kind")) != (fallback_id, "github-fallback"):
+            raise ValueError("source review already has a different successor or link reason")
+    emit_toon({"status": "linked", "review": state["public_id"], "superseded_by": {"review": fallback_id}})
     return 0
 
 
@@ -3774,6 +3858,8 @@ def main() -> int:
         args = parser.parse_args()
         if args.link_successor is not None:
             return _link_existing_successor(args)
+        if args.link_github_fallback is not None:
+            return _link_github_fallback(args)
         if args.check_base_interaction or args.accept_base_interaction:
             if not args.id:
                 raise ValueError("base interaction actions require --id")
