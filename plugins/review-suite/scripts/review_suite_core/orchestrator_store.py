@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 import uuid
 from copy import deepcopy
@@ -23,6 +24,7 @@ from .cycle_store import (
     read_json,
     read_public_id_lookup,
 )
+from .orchestrator_state import abort_cycle
 
 if os.name == "nt":
     import msvcrt
@@ -309,12 +311,21 @@ def existing_contract_link(
     return True
 
 
-def link_cycle_successor(
+def superseding_cycle(
+    state: dict[str, Any], *, mode: str, reason: str, kind: str,
+) -> dict[str, Any]:
+    superseded = abort_cycle(state, reason=reason)
+    superseded["superseded_by"] = {"mode": mode, "reason": reason, "kind": kind}
+    return superseded
+
+
+@contextmanager
+def _lock_unlinked_successor(
     state_dir: Path,
     *,
     source: dict[str, Any],
     successor: dict[str, Any],
-) -> None:
+) -> Iterator[None]:
     # Serialize competing links without holding the cycle save lock during the scan.
     with orchestrator_store_lock(state_dir=state_dir, name="orchestrator-links"):
         for path in cycles_dir(state_dir).glob("*.json"):
@@ -330,7 +341,47 @@ def link_cycle_successor(
                 raise ValueError(
                     f"successor review {successor['public_id']} is already linked from {predecessor}"
                 )
+        yield
+
+
+def link_cycle_successor(
+    state_dir: Path,
+    *,
+    source: dict[str, Any],
+    successor: dict[str, Any],
+) -> None:
+    with _lock_unlinked_successor(state_dir, source=source, successor=successor):
         _reserve_cycle_successor(state_dir, source=source, successor=successor, existing=True)
+
+
+def link_github_fallback(
+    state_dir: Path,
+    *,
+    source: dict[str, Any],
+    chain: list[dict[str, Any]],
+    reason: str,
+) -> None:
+    fallback = chain[0]
+    with (
+        _lock_unlinked_successor(state_dir, source=source, successor=fallback),
+        orchestrator_store_lock(state_dir=state_dir, name=ORCHESTRATOR_CYCLES_LOCK),
+    ):
+        if any(load_cycle_by_key(state_dir, state["cycle_key"]) != state for state in (source, *chain)):
+            raise ValueError("review state changed while linking the GitHub fallback; inspect its status and retry")
+        if predecessor := (fallback.get("restart") or {}).get("supersedes"):
+            raise ValueError(f"fallback review {fallback['public_id']} is already linked from {predecessor}")
+        retired = superseding_cycle(source, mode="deep", reason=reason, kind="github-fallback")
+        _save_successor_link(state_dir, source=retired, successor=fallback)
+
+
+def _save_successor_link(
+    state_dir: Path, *, source: dict[str, Any], successor: dict[str, Any],
+) -> None:
+    redirect = dict(source.get("superseded_by") or {})
+    redirect["review"] = str(successor["public_id"])
+    redirect["cycle_key"] = str(successor["cycle_key"])
+    source["superseded_by"] = redirect
+    _save_cycle_unlocked(state_dir, source)
 
 
 def _reserve_cycle_successor(
@@ -397,9 +448,5 @@ def _reserve_cycle_successor(
             saved_source[key] = deepcopy(source.get(key))
         if replanned is not None:
             saved_source["convergence"] = deepcopy(replanned["convergence"])
-        redirect = dict(saved_source.get("superseded_by") or {})
-        redirect["review"] = str(saved_successor["public_id"])
-        redirect["cycle_key"] = str(saved_successor["cycle_key"])
-        saved_source["superseded_by"] = redirect
-        _save_cycle_unlocked(state_dir, saved_source)
+        _save_successor_link(state_dir, source=saved_source, successor=saved_successor)
         return saved_successor, True

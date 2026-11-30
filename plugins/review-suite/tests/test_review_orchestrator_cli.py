@@ -4130,6 +4130,159 @@ def test_link_refuses_a_preexisting_redirect_without_an_approved_contract_replan
     assert _cycle_payload(state_dir, source_id) == archived
 
 
+@pytest.fixture
+def github_fallback_chain(monkeypatch, tmp_path, request):
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    monkeypatch.setattr(review, "default_state_dir", lambda **_kwargs: state_dir)
+    _init_repo(repo)
+    base = _commit_file(repo, "app.txt", "base\n", "base")
+    _git(repo, "checkout", "-b", "feature/github-fallback")
+    head = _commit_file(repo, "feature.txt", "initial\n", "initial")
+
+    def start(public_id, mode, brief):
+        args = review.build_parser().parse_args([
+            "--mode", mode, "--no-arena", "--skip-deslop", "--cd", str(repo),
+            "--base", "main", "--review-brief", brief,
+        ])
+        return review._create_or_resume_cycle(args=args, state_dir=state_dir, public_id=public_id)
+
+    def finish_local(state):
+        steps = state["review_plan"]["steps"]
+        for index in range(state["review_progress"]["next_step_index"], len(steps)):
+            round_id = f"{state['public_id']}-step-{index}"
+            lane = "review_base" if state["mode"]["effective"] == "base" else "review_deep"
+            state = mark_review_step_pending(
+                state, round_id=round_id, lane=lane, step_index=index, step_name=steps[index]["name"],
+            )
+            state = review.record_clean_decision(state, round_id=round_id, lane=lane)
+        return state
+
+    source = finish_local(start("rvw_quotaorig", "base", "Original scope"))
+    source = review.save_cycle(state_dir, review.record_github_result(
+        source, result="waived", note="GitHub usage limit. Replaced by deep review rvw_quotadeep.",
+    ))
+    fallback = start("rvw_quotadeep", "deep", "Original scope")
+    history = getattr(request, "param", "replanned")
+    if history != "direct":
+        fallback = mark_review_step_pending(
+            fallback, round_id="fallback-findings", lane="review_deep", step_index=0,
+            step_name=fallback["review_plan"]["steps"][0]["name"], reviewed_head=head,
+        )
+        fallback = review.save_cycle(state_dir, review.record_findings_decision(
+            fallback, round_id="fallback-findings", lane="review_deep", reviewed_head=head,
+        ))
+        head = _commit_file(repo, "feature.txt", "fixed\n", "fix a fallback finding")
+    if history == "replanned":
+        terminal = start("rvw_quotanext", "deep", "Approved revised scope")
+        code, _ = _run_review(monkeypatch, [
+            "--id", fallback["public_id"], "--link-successor", terminal["public_id"],
+            "--contract-conflict", "scope", "--reason", "Caller approved revised scope",
+        ])
+        assert code == 0
+    elif history == "fixed":
+        terminal = review.record_fixes_validated(fallback, head=head, note="Focused checks passed")
+        terminal = review._with_current_identity(terminal, head=head, merge_base_head=base)
+    else:
+        terminal = fallback
+    terminal = review.record_github_result(
+        finish_local(terminal), result="waived", note="Local deep review replaces unavailable GitHub review.",
+    )
+    terminal = review.save_cycle(state_dir, review.record_validation_statuses(
+        terminal, full_suite="passed", ci="passed",
+    ))
+    fallback = _cycle_payload(state_dir, fallback["public_id"])
+    return repo, state_dir, source, fallback, terminal, head
+
+
+@pytest.mark.windows_cli
+@pytest.mark.parametrize("github_fallback_chain", ["direct", "fixed", "replanned"], indirect=True)
+def test_link_github_fallback_preserves_completed_review_chain(monkeypatch, capsys, github_fallback_chain):
+    _, state_dir, source, fallback, terminal, head = github_fallback_chain
+    source_id, fallback_id, terminal_id = (cycle["public_id"] for cycle in (source, fallback, terminal))
+    args = [
+        "--id", source_id, "--link-github-fallback", fallback_id,
+        "--reason", "Caller approved the recorded quota fallback",
+    ]
+    _assert_link_rejected(monkeypatch, capsys, args[:4], "--reason is required")
+    _assert_link_rejected(monkeypatch, capsys, [*args, "--contract-conflict", "scope"], "cannot be combined")
+    _assert_link_rejected(monkeypatch, capsys, [
+        "--id", source_id, "--link-successor", terminal_id,
+        "--contract-conflict", "scope", *args[4:],
+    ], "contract replan requires findings")
+    before_keys = set(orchestrator_store.cycles_dir(state_dir).glob("*.json"))
+    code, result = _run_review(monkeypatch, args)
+    assert code == 0
+    assert result["superseded_by"] == {"review": fallback_id}
+    archived = _cycle_payload(state_dir, source_id)
+    for field in ("identity", "rounds", "decisions", "convergence", "validation", "github_review"):
+        assert archived[field] == source[field]
+    assert archived["superseded_by"]["reason"] == args[-1]
+    assert _run_review(monkeypatch, args)[0] == 0
+    assert _cycle_payload(state_dir, source_id) == archived
+    assert _cycle_payload(state_dir, fallback_id) == fallback
+    assert _cycle_payload(state_dir, terminal_id) == terminal
+    assert set(orchestrator_store.cycles_dir(state_dir).glob("*.json")) == before_keys
+
+    review_id = source_id
+    for expected in dict.fromkeys((source_id, fallback_id, terminal_id)):
+        assert review_id == expected
+        monkeypatch.setattr(sys, "argv", ["review.py", "--id", review_id, "--show-status", "--json"])
+        assert review.main() == 0
+        status = json.loads(capsys.readouterr().out)
+        assert status["branch"] == source["identity"]["branch"]
+        review_id = status.get("superseded_by", {}).get("review")
+    assert review_id is None
+    assert status["mode"] == "deep"
+    assert status["done"] is True
+    assert status["accepted_head"] == head
+
+
+@pytest.mark.parametrize(("problem", "message"), [
+    ("waiver", "recorded GitHub waiver"),
+    ("findings", "green base or deep review"),
+    ("mode", "deep reviews"),
+    ("branch", "the same branch"),
+    ("start", "start on the head"),
+    ("cycle", "cycle in the GitHub fallback"),
+    ("predecessor", "already linked"),
+    ("stale", "current head"),
+    ("ci", "current head"),
+])
+def test_link_github_fallback_rejects_unqualified_lineage(
+    monkeypatch, capsys, github_fallback_chain, problem, message,
+):
+    repo, state_dir, source, fallback, terminal, _ = github_fallback_chain
+    match problem:
+        case "waiver":
+            source["github_review"]["note"] = "Replaced by deep review rvw_quotadeepp."
+        case "findings":
+            source["active_findings"] = {"status": "fix-pending"}
+        case "mode":
+            fallback["mode"]["effective"] = "base"
+        case "branch":
+            terminal["identity"]["branch"] = "different-branch"
+        case "start":
+            fallback["rounds"][0]["reviewed_head"] = terminal["identity"]["head"]
+        case "cycle":
+            fallback["superseded_by"]["review"] = source["public_id"]
+        case "predecessor":
+            fallback["restart"] = {"supersedes": "rvw_earlier1"}
+        case "stale":
+            _commit_file(repo, "feature.txt", "changed after signoff\n", "new head")
+        case "ci":
+            terminal["validation"]["ci"] = "pending"
+    for cycle in (source, fallback, terminal):
+        _write_cycle_payload(state_dir, cycle["public_id"], cycle)
+    _assert_link_rejected(monkeypatch, capsys, [
+        "--id", source["public_id"], "--link-github-fallback", fallback["public_id"],
+        "--reason", "Caller approved the recorded quota fallback",
+    ], message)
+    assert _cycle_payload(state_dir, source["public_id"]) == source
+    assert _cycle_payload(state_dir, fallback["public_id"]) == fallback
+    assert _cycle_payload(state_dir, terminal["public_id"]) == terminal
+
+
 def test_contract_conflict_and_one_use_continue_are_durable(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
