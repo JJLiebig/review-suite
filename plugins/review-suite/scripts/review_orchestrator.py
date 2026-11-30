@@ -2638,7 +2638,7 @@ def _create_successor_cycle(
     )
     if (
         not require_exact_identity
-        and convergence_restart_decision(state) != "RESLICE"
+        and convergence_restart_decision(state) is None
         and merge_base_head != state["identity"]["merge_base"]
     ):
         raise ValueError(

@@ -3606,7 +3606,8 @@ def test_restart_brief_cannot_reset_accepted_findings(
         ("reslice", "unchanged", 3, None),
         ("reslice", "rewound-base", 3, "merge-base must descend"),
         ("reslice", "rewritten-head", 3, "head must descend"),
-        ("replan", "forward", 3, "cannot replace review brief after merge-base changed"),
+        ("replan", "forward", 4, None),
+        ("replan", "rewound-base", 3, "merge-base must descend"),
     ],
 )
 def test_decided_convergence_brief_restart_requires_compatible_lineage(
@@ -3616,7 +3617,7 @@ def test_decided_convergence_brief_restart_requires_compatible_lineage(
     monkeypatch.setenv("REVIEW_SUITE_STATE_DIR", str(state_dir))
     deslop_calls = _stub_deslop(monkeypatch)
     review_calls = _stub_review(monkeypatch, "base-round", "finding-1", "successor-round")
-    followup_calls = _stub_followup(monkeypatch, "finding-2", "finding-3")
+    followup_calls = _stub_followup(monkeypatch, "finding-2", "finding-3", "finding-4")
     _init_repo(repo)
     initial = _commit_file(repo, "initial.txt", "initial\n", "initial")
     _commit_file(repo, "api.txt", "base\n", "base")
@@ -3634,6 +3635,8 @@ def test_decided_convergence_brief_restart_requires_compatible_lineage(
     for index in range(findings_count):
         _run_review(monkeypatch, [*args, "--decision", "findings"])
         if index < findings_count - 1:
+            if index == 2:
+                _run_review(monkeypatch, [*args, "--convergence-decision", "continue"])
             _commit_file(repo, "feature.txt", f"fix {index}\n", f"fix {index}")
             _run_review_after_cleanup(monkeypatch, args)
     if findings_count == 1:
@@ -3644,6 +3647,7 @@ def test_decided_convergence_brief_restart_requires_compatible_lineage(
     assert before["convergence"]["status"] == "DECIDED"
     assert before["convergence"]["decision"] == decision.upper()
     assert len(before["convergence"]["accepted_findings_heads"]) == findings_count
+    assert before["convergence"]["continue_used"] == (findings_count == 4)
     assert before["deslop"]["status"] == "closed"
     assert len(deslop_calls) == 1
     assert len(review_calls) == 2
