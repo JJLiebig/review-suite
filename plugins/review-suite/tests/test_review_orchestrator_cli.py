@@ -7217,7 +7217,7 @@ def test_validated_fixes_close_checkpoints_without_spending_or_bypassing_review(
     if checkpoint == "contract":
         before = review.record_contract_conflict(before, conflict="scope")
     round_state_dir = state_dir / "orchestrator" / "review-rounds"
-    unrelated = make_round_id("deep_review", review_cwd=tmp_path / "unrelated-worktree")
+    unrelated = make_round_id("deep_review", review_cwd=tmp_path / "other-project" / repo.name)
     write_round(round_state_dir, {"round_id": unrelated, "status": "completed"})
     load_round = review.load_round
 

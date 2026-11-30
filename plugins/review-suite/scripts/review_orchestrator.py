@@ -151,7 +151,9 @@ from review_suite_local import (
 
 
 FOLLOWUP_LANE = "review-followup"
-ROUND_WORKTREE_NAME = re.compile(r"[a-z_]+-([a-z0-9-]+)-[0-9a-f]{6}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
+ROUND_WORKTREE_TOKEN = re.compile(
+    r"[a-z_]+-(?P<token>(?P<name>[a-z0-9-]+)-[0-9a-f]{6})-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}"
+)
 ARENA_REROLL_SLOTS = set(PUBLIC_REVIEWER_LABELS)
 DECISION_COMMANDS = {DECISION_CLEAN, DECISION_FINDINGS}
 NO_DECISION_PENDING_MESSAGE = "no decision is pending for this review cycle"
@@ -1107,14 +1109,17 @@ def _followup_rounds(
     recorded_ids.update(item.get("round_id") for item in state.get("rounds") or [])
     cwd = (state.get("identity") or {}).get("cwd")
     token = repo_token(cwd_path_from_normalized(cwd)) if cwd else None
-    worktree_name = token.rsplit("-", 1)[0] if token else None
+    match_group = "token"
+    if token and cwd.startswith("wsl:"):
+        # Older native and UNC launches hashed different paths for the same WSL checkout.
+        token = token.rsplit("-", 1)[0]
+        match_group = "name"
     for directory in state_dirs:
         for path in rounds_dir(directory).glob("*.json"):
             round_id = path.stem
-            generated = ROUND_WORKTREE_NAME.fullmatch(round_id)
+            generated = ROUND_WORKTREE_TOKEN.fullmatch(round_id)
             # Recorded rounds and legacy names still use the scope checks below.
-            # The name is stable across native and WSL path spellings.
-            if worktree_name and generated and generated[1] != worktree_name and round_id not in recorded_ids:
+            if token and generated and generated[match_group] != token and round_id not in recorded_ids:
                 continue
             payload = load_round(directory, round_id)
             scope = payload.get("review_scope") or {}
