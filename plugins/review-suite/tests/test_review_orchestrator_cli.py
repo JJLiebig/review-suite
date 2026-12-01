@@ -4132,7 +4132,7 @@ def test_link_refuses_a_preexisting_redirect_without_an_approved_contract_replan
 
 
 @pytest.fixture
-def github_fallback_chain(monkeypatch, tmp_path, request):
+def github_fallback_chain(monkeypatch, tmp_path, request, source_mode):
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
     monkeypatch.setattr(review, "default_state_dir", lambda **_kwargs: state_dir)
@@ -4152,7 +4152,7 @@ def github_fallback_chain(monkeypatch, tmp_path, request):
         steps = state["review_plan"]["steps"]
         for index in range(state["review_progress"]["next_step_index"], len(steps)):
             round_id = f"{state['public_id']}-step-{index}"
-            lane = "review_base" if state["mode"]["effective"] == "base" else "review_deep"
+            lane = steps[index]["lane"]
             state = mark_review_step_pending(
                 state, round_id=round_id, lane=lane, step_index=index, step_name=steps[index]["name"],
             )
@@ -4160,7 +4160,7 @@ def github_fallback_chain(monkeypatch, tmp_path, request):
         return state
 
     history = getattr(request, "param", "replanned")
-    source = review.save_cycle(state_dir, finish_local(start("rvw_quotaorig", "base", "Original scope")))
+    source = review.save_cycle(state_dir, finish_local(start("rvw_quotaorig", source_mode, "Original scope")))
     reviewed = head
     if history == "equivalent-handoff":
         _git(repo, "commit", "--allow-empty", "-m", "equivalent handoff head")
@@ -4210,7 +4210,9 @@ def github_fallback_chain(monkeypatch, tmp_path, request):
 
 @pytest.mark.windows_cli
 @pytest.mark.parametrize(
-    "github_fallback_chain", ["direct", "fixed", "equivalent-handoff", "replanned"], indirect=True,
+    ("source_mode", "github_fallback_chain"),
+    [("base", "direct"), ("base", "fixed"), ("base", "equivalent-handoff"), ("base", "replanned"), ("fast", "direct")],
+    indirect=["github_fallback_chain"],
 )
 def test_link_github_fallback_preserves_completed_review_chain(monkeypatch, capsys, github_fallback_chain):
     _, state_dir, source, fallback, terminal, head = github_fallback_chain
@@ -4245,17 +4247,19 @@ def test_link_github_fallback_preserves_completed_review_chain(monkeypatch, caps
         monkeypatch.setattr(sys, "argv", ["review.py", "--id", review_id, "--show-status", "--json"])
         assert review.main() == 0
         status = json.loads(capsys.readouterr().out)
+        assert status["review"] == expected
         assert status["branch"] == source["identity"]["branch"]
         review_id = status.get("superseded_by", {}).get("review")
     assert review_id is None
     assert status["mode"] == "deep"
     assert status["done"] is True
-    assert status["accepted_head"] == head
+    assert status["head"] == status["current_head"] == status["accepted_head"] == head
 
 
+@pytest.mark.parametrize("source_mode", ["base", "fast"])
 @pytest.mark.parametrize(("problem", "message"), [
     ("waiver", "recorded GitHub waiver"),
-    ("findings", "green base or deep review"),
+    ("findings", "with no active findings"),
     ("mode", "deep reviews"),
     ("branch", "the same branch"),
     ("start", "start on the head"),
@@ -4274,7 +4278,7 @@ def test_link_github_fallback_rejects_unqualified_lineage(
         case "findings":
             source["active_findings"] = {"status": "fix-pending"}
         case "mode":
-            fallback["mode"]["effective"] = "base"
+            fallback["mode"]["effective"] = source["mode"]["effective"]
         case "branch":
             terminal["identity"]["branch"] = "different-branch"
         case "start":
