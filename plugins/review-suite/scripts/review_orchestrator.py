@@ -2966,12 +2966,12 @@ def _check_github_fallback(
     source: dict[str, Any], *, state_dir: Path, fallback_id: str,
 ) -> list[dict[str, Any]]:
     if (
-        _current_mode(source) not in {"base", "deep"}
+        _current_mode(source) not in SUPPORTED_MODES
         or source.get("stage") not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}
         or not can_advance_or_anchor(source)
         or convergence_summary(source)["status"] != "ACTIVE"
     ):
-        raise ValueError("GitHub fallback requires a green base or deep review with no active findings")
+        raise ValueError("GitHub fallback requires a green fast, base, or deep review with no active findings")
     waiver = source.get("github_review") or {}
     waived_head = waiver.get("reviewed_head")
     if (
