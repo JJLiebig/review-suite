@@ -48,6 +48,9 @@ their ratings remain in history. The [1017 update](https://api-docs.deepseek.com
 keeps the API name and pricing unchanged, so the OpenCode route remains
 `opencode-go/deepseek-v4.1-flash`.
 
+GLM 5.4 uses the OpenCode Go route `opencode-go/glm-5.4`, running at
+low/high/max effort in base reviews and only max in deep reviews.
+
 ## Automatic retirement
 
 Arena automatically keeps the newest **two released model generations per

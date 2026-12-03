@@ -18,7 +18,7 @@ model = "opencode::opencode-go/glm-5.3-flash"
 reasoning = "high"
 ```
 
-OpenCode maps `reasoning` to the `provider/model#variant` model suffix. The OpenCode Go models expose `low`, `high`, and `max` thinking levels (`opencode-go/deepseek-v4.1-flash` is DeepSeek V4.1 Flash, `opencode-go/glm-5.3-flash` is GLM-5.3-Flash). An explicit `reasoning` outside that set is rejected with the supported values; an unsupported level inherited from settings is normalized to the model's default (`high`). Models without a known mapping run at the provider's default reasoning behavior without a variant suffix.
+OpenCode maps `reasoning` to the `provider/model#variant` model suffix. The OpenCode Go models expose `low`, `high`, and `max` thinking levels (`opencode-go/deepseek-v4.1-flash` is DeepSeek V4.1 Flash, `opencode-go/glm-5.3-flash` is GLM-5.3-Flash, `opencode-go/glm-5.4` is GLM 5.4). An explicit `reasoning` outside that set is rejected with the supported values; an unsupported level inherited from settings is normalized to the model's default (`high`). Models without a known mapping run at the provider's default reasoning behavior without a variant suffix.
 
 ## Runtime contract
 
