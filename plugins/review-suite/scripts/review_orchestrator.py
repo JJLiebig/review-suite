@@ -3686,6 +3686,37 @@ def _run_github_review(state: dict[str, Any], *, state_dir: Path, force: bool) -
     return subprocess.run(command, check=False).returncode
 
 
+def _inconclusive_base_interaction_round(
+    state: dict[str, Any], pending: dict[str, Any], *, state_dir: Path
+) -> str:
+    round_id = str(pending.get("round_id") or "")
+    refusal = "cannot override a pending base interaction unless its round finished without a verdict"
+    if (
+        not round_id
+        or state["stage"] != STAGE_DECISION_PENDING
+        or _pending_decision(state) != (round_id, "base-interaction")
+    ):
+        raise ValueError(refusal)
+    payload = load_round(_orchestrator_review_state_dir(state_dir), round_id)
+    runs = payload.get("runs") or []
+    if (
+        payload.get("status") != "completed"
+        or (payload.get("review_scope") or {}).get("base_interaction") != pending["binding"]
+        or payload_has_blocked_runs(payload)
+        or payload.get("terminal_command") in DECISION_COMMANDS
+        or not runs
+        or any(
+            (run.get("review_status") or run.get("status")) != "completed"
+            or not (output := str(run.get("reviewer_output") or "").strip())
+            or run.get("terminal_command") in DECISION_COMMANDS
+            or terminal_review_command(output) is not None
+            for run in runs
+        )
+    ):
+        raise ValueError(refusal)
+    return round_id
+
+
 def _check_base_interaction(
     state: dict[str, Any], *, state_dir: Path, reason: str | None
 ) -> int:
@@ -3729,27 +3760,48 @@ def _check_base_interaction(
                 raise ValueError(
                     "PR patch changed; continue the existing review before checking base interaction"
                 )
-            binding = pending.get("binding") or {
+            current_binding = {
                 "head": head,
                 "base": accepted["accepted_base"],
                 "patch": accepted["patch"],
-            }
+            } if accepted else None
+            binding = pending.get("binding") or current_binding
             if pending:
                 head = binding["head"]
             if reason:
-                if pending or state.get("active_findings"):
+                if state.get("active_findings"):
+                    raise ValueError("cannot override active findings")
+                if binding != current_binding:
                     raise ValueError(
-                        "cannot override a pending check or active findings"
+                        "cannot override a base interaction for a different head, base or patch"
                     )
-                state = record_acceptance(state, accepted)
-                state.setdefault("base_interaction_overrides", []).append({
-                    "binding": deepcopy(binding), "reason": reason.strip()})
-                state["base_interaction_receipt"] = {
+                override = {
                     "binding": binding,
-                    "status": "overridden",
                     "reason": reason.strip(),
                 }
-                return _show_status(save_cycle(state_dir, state, preserve_validation=True), state_dir=state_dir)
+                if pending:
+                    override["round_id"] = _inconclusive_base_interaction_round(
+                        state, pending, state_dir=state_dir
+                    )
+                    state.update(
+                        stage=pending["stage"],
+                        pending_action=pending["pending_action"],
+                        review_heads=pending["review_heads"],
+                    )
+                    state.pop("base_interaction_pending")
+                else:
+                    prior = state.get("base_interaction_receipt") or {}
+                    if prior.get("status") == "overridden" and all(
+                        prior.get(key) == value for key, value in override.items()
+                    ):
+                        return _show_status(state, state_dir=state_dir)
+                state = record_acceptance(state, accepted)
+                state.setdefault("base_interaction_overrides", []).append(deepcopy(override))
+                state["base_interaction_receipt"] = {**override, "status": "overridden"}
+                saved = save_cycle(
+                    state_dir, state, preserve_validation=True, pending_base_round=override.get("round_id")
+                )
+                return _show_status(saved, state_dir=state_dir)
             if not pending:
                 observed = record_acceptance(state, accepted)
                 if not bound_interaction(observed, accepted, recorded=True)["check"]:
@@ -3841,6 +3893,10 @@ def _check_base_interaction(
                 )
             refresh_git_reads()
             state = load_cycle_by_key(state_dir, state["cycle_key"]) or state
+            current_pending = state.get("base_interaction_pending")
+            if not current_pending or current_pending.get("round_id") != result["round_id"]:
+                raise ValueError("base interaction round is no longer pending; inspect the current review status")
+            decision_round = current_pending["round_id"] if state["stage"] == STAGE_DECISION_PENDING else None
             state = mark_decision_pending(
                 state,
                 round_id=str(result["round_id"]),
@@ -3855,7 +3911,8 @@ def _check_base_interaction(
             state["review_heads"] = deepcopy(state["base_interaction_pending"]["review_heads"])
             state = _attach_review_result(state, result)
             state = _auto_record_structured_decision(state, state_dir=state_dir)
-            return _show_status(save_cycle(state_dir, state, preserve_validation=True), state_dir=state_dir)
+            saved = save_cycle(state_dir, state, preserve_validation=True, pending_base_round=decision_round)
+            return _show_status(saved, state_dir=state_dir)
     except TimeoutError:
         return _show_status(
             load_cycle_by_key(state_dir, state["cycle_key"]) or state,
@@ -4273,6 +4330,11 @@ def main() -> int:
                 _render(saved, state_dir=state_dir)
                 return 0
             if args.decision:
+                base_round = (state.get("base_interaction_pending") or {}).get("round_id")
+                save_options = (
+                    {"pending_base_round": base_round, "preserve_validation": not has_validation_status}
+                    if base_round else {}
+                )
                 if args.reason:
                     latest_round = (state.get("rounds") or [{}])[-1]
                     reasoned_clean = (
@@ -4287,7 +4349,7 @@ def main() -> int:
                     )
                     if has_validation_status:
                         state = _record_validation_status(state, args)
-                    saved = save_cycle(state_dir, state)
+                    saved = save_cycle(state_dir, state, **save_options)
                     _render(saved, state_dir=state_dir)
                     return 0
                 if has_validation_status:
@@ -4303,11 +4365,14 @@ def main() -> int:
                         recovery_state = _record_validation_status(recovery_state, args)
                         should_save = True
                     if should_save:
-                        recovery_state = save_cycle(state_dir, recovery_state)
+                        recovery_state = save_cycle(state_dir, recovery_state, **save_options)
                     _render_stale_decision_recovery(
                         recovery_state, state_dir=state_dir, decision=str(args.decision)
                     )
                     return 0
+                saved = save_cycle(state_dir, state, **save_options)
+                _render(saved, state_dir=state_dir)
+                return 0
             if has_validation_status and not args.decision:
                 resumed = (
                     _resume_progress(state, state_dir=state_dir)
