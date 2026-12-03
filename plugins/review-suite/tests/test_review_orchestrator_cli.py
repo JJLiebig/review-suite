@@ -8130,13 +8130,26 @@ def test_equivalent_github_receipt_survives_return_to_original_head(monkeypatch,
 def test_base_interaction_findings_enter_fix_flow(monkeypatch, tmp_path):
     _, state_dir, public_id = _interaction_cycle(tmp_path)
     _stub_interaction(monkeypatch, verdict="findings")
-    original_receipt = _cycle_payload(state_dir, public_id)["review_patch"]
+    initial = _cycle_payload(state_dir, public_id)
+    original_receipt = initial["review_patch"]
+    initial["validation"]["ci"] = "pending"
+    _write_cycle_payload(state_dir, public_id, initial)
     code, status = _run_review(
         monkeypatch,
         ["--id", public_id, "--state-dir", str(state_dir), "--check-base-interaction"],
     )
     assert code == 0
     assert _cycle_payload(state_dir, public_id)["stage"] == "decision-pending"
+    real_save = review.save_cycle
+
+    def save_after_ci_finishes(directory, incoming, **kwargs):
+        if incoming.get("stage") == "fix-pending":
+            latest = _cycle_payload(directory, public_id)
+            latest["validation"]["ci"] = "passed"
+            real_save(directory, latest, validation_only=True)
+        return real_save(directory, incoming, **kwargs)
+
+    monkeypatch.setattr(review, "save_cycle", save_after_ci_finishes)
     code, _ = _run_review(monkeypatch, ["--id", public_id, "--state-dir", str(state_dir), "--decision", "findings"])
     assert code == 0
     state = _cycle_payload(state_dir, public_id)
@@ -8145,6 +8158,8 @@ def test_base_interaction_findings_enter_fix_flow(monkeypatch, tmp_path):
     assert state["review_patch"] == original_receipt
     assert state["identity"]["head"] == state["active_findings"]["reviewed_head"]
     assert state["pending_action"]["kind"] == "fix-findings"
+    assert state["validation"]["review_green"] == "unknown"
+    assert state["validation"]["ci"] == "passed"
 
 
 def test_base_interaction_override_reason_and_status(monkeypatch, tmp_path, capsys):

@@ -190,7 +190,12 @@ def save_cycle(
             payload = deepcopy(current)
             payload["validation"] = deepcopy(validation)
         if preserve_validation and current is not None:
-            payload["validation"] = deepcopy(current.get("validation") or {})
+            validation = deepcopy(current.get("validation") or {})
+            review_green = (payload.get("validation") or {}).get("review_green")
+            if pending_base_round is not None and review_green is not None:
+                # The decision owns signoff. Validation commands own the other fields.
+                validation["review_green"] = review_green
+            payload["validation"] = validation
         if current and (prior_rounds := current.get("prior_followup_round_ids")):
             payload["prior_followup_round_ids"] = list(prior_rounds)
         if claim_followup and current is not None:
