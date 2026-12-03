@@ -3690,7 +3690,7 @@ def _inconclusive_base_interaction_round(
     state: dict[str, Any], pending: dict[str, Any], *, state_dir: Path
 ) -> str:
     round_id = str(pending.get("round_id") or "")
-    refusal = "cannot override a pending base interaction that has not completed without a verdict"
+    refusal = "cannot override a pending base interaction unless its round finished without a verdict"
     if (
         not round_id
         or state["stage"] != STAGE_DECISION_PENDING
@@ -3798,7 +3798,10 @@ def _check_base_interaction(
                 state = record_acceptance(state, accepted)
                 state.setdefault("base_interaction_overrides", []).append(deepcopy(override))
                 state["base_interaction_receipt"] = {**override, "status": "overridden"}
-                return _show_status(save_cycle(state_dir, state, preserve_validation=True), state_dir=state_dir)
+                saved = save_cycle(
+                    state_dir, state, preserve_validation=True, pending_base_round=override.get("round_id")
+                )
+                return _show_status(saved, state_dir=state_dir)
             if not pending:
                 observed = record_acceptance(state, accepted)
                 if not bound_interaction(observed, accepted, recorded=True)["check"]:
@@ -3890,6 +3893,10 @@ def _check_base_interaction(
                 )
             refresh_git_reads()
             state = load_cycle_by_key(state_dir, state["cycle_key"]) or state
+            current_pending = state.get("base_interaction_pending")
+            if not current_pending or current_pending.get("round_id") != result["round_id"]:
+                raise ValueError("base interaction round is no longer pending; inspect the current review status")
+            decision_round = current_pending["round_id"] if state["stage"] == STAGE_DECISION_PENDING else None
             state = mark_decision_pending(
                 state,
                 round_id=str(result["round_id"]),
@@ -3904,7 +3911,8 @@ def _check_base_interaction(
             state["review_heads"] = deepcopy(state["base_interaction_pending"]["review_heads"])
             state = _attach_review_result(state, result)
             state = _auto_record_structured_decision(state, state_dir=state_dir)
-            return _show_status(save_cycle(state_dir, state, preserve_validation=True), state_dir=state_dir)
+            saved = save_cycle(state_dir, state, preserve_validation=True, pending_base_round=decision_round)
+            return _show_status(saved, state_dir=state_dir)
     except TimeoutError:
         return _show_status(
             load_cycle_by_key(state_dir, state["cycle_key"]) or state,
@@ -4322,6 +4330,11 @@ def main() -> int:
                 _render(saved, state_dir=state_dir)
                 return 0
             if args.decision:
+                base_round = (state.get("base_interaction_pending") or {}).get("round_id")
+                save_options = (
+                    {"pending_base_round": base_round, "preserve_validation": not has_validation_status}
+                    if base_round else {}
+                )
                 if args.reason:
                     latest_round = (state.get("rounds") or [{}])[-1]
                     reasoned_clean = (
@@ -4336,7 +4349,7 @@ def main() -> int:
                     )
                     if has_validation_status:
                         state = _record_validation_status(state, args)
-                    saved = save_cycle(state_dir, state)
+                    saved = save_cycle(state_dir, state, **save_options)
                     _render(saved, state_dir=state_dir)
                     return 0
                 if has_validation_status:
@@ -4352,11 +4365,14 @@ def main() -> int:
                         recovery_state = _record_validation_status(recovery_state, args)
                         should_save = True
                     if should_save:
-                        recovery_state = save_cycle(state_dir, recovery_state)
+                        recovery_state = save_cycle(state_dir, recovery_state, **save_options)
                     _render_stale_decision_recovery(
                         recovery_state, state_dir=state_dir, decision=str(args.decision)
                     )
                     return 0
+                saved = save_cycle(state_dir, state, **save_options)
+                _render(saved, state_dir=state_dir)
+                return 0
             if has_validation_status and not args.decision:
                 resumed = (
                     _resume_progress(state, state_dir=state_dir)

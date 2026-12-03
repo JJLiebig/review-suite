@@ -8225,6 +8225,45 @@ def test_base_interaction_cannot_accept_other_pending_rounds(monkeypatch, tmp_pa
     assert _cycle_payload(state_dir, public_id) == pending
 
 
+@pytest.mark.parametrize("first", ["findings", "override"])
+def test_base_interaction_resolution_cannot_overwrite_concurrent_decision(monkeypatch, tmp_path, first, capsys):
+    _, state_dir, public_id = _interaction_cycle(tmp_path)
+    _stub_interaction(monkeypatch, verdict=None)
+    args = ["--id", public_id, "--state-dir", str(state_dir)]
+    assert _run_review(monkeypatch, [*args, "--check-base-interaction"])[0] == 0
+    real_save = review.save_cycle
+    reason = "Owner inspected the exact base delta"
+    inject = True
+
+    def concurrent_save(directory, incoming, **kwargs):
+        nonlocal inject
+        if inject and "base_interaction_pending" not in incoming:
+            inject = False
+            latest = _cycle_payload(directory, public_id)
+            if first == "findings":
+                decided = review._apply_decision_to_ready_state(latest, "findings", state_dir=directory)
+                real_save(directory, decided)
+            else:
+                assert review._check_base_interaction(latest, state_dir=directory, reason=reason) == 0
+        return real_save(directory, incoming, **kwargs)
+
+    monkeypatch.setattr(review, "save_cycle", concurrent_save)
+    losing = ["--accept-base-interaction", "--reason", reason] if first == "findings" else ["--decision", "findings"]
+    monkeypatch.setattr(sys, "argv", ["review.py", *_without_state_dir_args(monkeypatch, [*args, *losing])])
+    assert review.main() != 0
+    assert "base interaction round is no longer pending" in capsys.readouterr().out
+    state = _cycle_payload(state_dir, public_id)
+    if first == "findings":
+        assert state["active_findings"]["round_id"] == "interaction-round"
+        assert state["stage"] == "fix-pending"
+        assert "base_interaction_overrides" not in state
+    else:
+        assert state["base_interaction_receipt"]["status"] == "overridden"
+        assert state["base_interaction_receipt"]["round_id"] == "interaction-round"
+        assert state["stage"] == "review-green"
+        assert not state.get("active_findings")
+
+
 def test_base_interaction_resume_collects_existing_round(monkeypatch, tmp_path):
     _, state_dir, public_id = _interaction_cycle(tmp_path)
     calls = _stub_interaction(monkeypatch, interrupt=True)

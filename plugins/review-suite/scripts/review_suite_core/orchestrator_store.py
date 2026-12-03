@@ -171,11 +171,19 @@ def create_cycle_with_public_id(
 
 
 def save_cycle(
-    state_dir: Path, state: dict[str, Any], *, claim_followup: bool = False, preserve_validation: bool = False, validation_only: bool = False
+    state_dir: Path, state: dict[str, Any], *, claim_followup: bool = False,
+    preserve_validation: bool = False, validation_only: bool = False,
+    pending_base_round: str | None = None,
 ) -> dict[str, Any]:
     with orchestrator_store_lock(state_dir=state_dir, name=ORCHESTRATOR_CYCLES_LOCK):
         cycle_key = str(state.get("cycle_key") or "").strip()
         current = load_cycle_by_key(state_dir, cycle_key) if cycle_key else None
+        if pending_base_round is not None and (
+            current is None
+            or current.get("stage") != "decision-pending"
+            or (current.get("base_interaction_pending") or {}).get("round_id") != pending_base_round
+        ):
+            raise ValueError("base interaction round is no longer pending; inspect the current review status")
         payload = deepcopy(state)
         if validation_only and current is not None:
             validation = payload.get("validation")
