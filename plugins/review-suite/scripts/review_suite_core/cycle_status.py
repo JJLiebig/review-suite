@@ -467,6 +467,8 @@ def bound_interaction(
                 "head": binding["head"],
                 "base": binding["base"],
             }
+            if round_id := receipt.get("round_id"):
+                result["override"]["round_id"] = round_id
         else:
             result["receipt"] = receipt
     else:

@@ -7966,7 +7966,7 @@ def _interaction_cycle(tmp_path: Path) -> tuple[Path, Path, str]:
     return repo, state_dir, state["public_id"]
 
 
-def _stub_interaction(monkeypatch: pytest.MonkeyPatch, *, verdict: str = "clean", interrupt: bool = False) -> list:
+def _stub_interaction(monkeypatch: pytest.MonkeyPatch, *, verdict: str | None = "clean", interrupt: bool = False) -> list:
     calls = []
     def run(**kwargs):
         calls.append(kwargs)
@@ -7979,7 +7979,7 @@ def _stub_interaction(monkeypatch: pytest.MonkeyPatch, *, verdict: str = "clean"
         result = {"round_id": "interaction-round", "status": "completed", "blocked": False,
                 "reviewed_head": _git(kwargs["review_cwd"], "rev-parse", "HEAD"),
                 "runs": [{"status": "completed", "review_status": "completed", "terminal_command": verdict,
-                          "reviewer_output": f"Review result: {verdict}"}]}
+                          "reviewer_output": f"Review result: {verdict}" if verdict else "The diff was not inspected."}]}
         result["review_scope"] = kwargs.get("review_scope") or {"reviewed_head": result["reviewed_head"]}
         write_round(kwargs["state_dir"] / "orchestrator" / "review-rounds", result)
         return result
@@ -8171,6 +8171,58 @@ def test_base_interaction_override_reason_and_status(monkeypatch, tmp_path, caps
     assert status["base_interaction"]["status"] == "overridden"
     assert status["base_interaction"]["check"] is False
     assert status["base_interaction"]["override"]["reason"] == "Owner approved"
+
+
+def test_base_interaction_accepts_completed_inconclusive_round(monkeypatch, tmp_path):
+    repo, state_dir, public_id = _interaction_cycle(tmp_path)
+    calls = _stub_interaction(monkeypatch, verdict=None)
+    args = ["--id", public_id, "--state-dir", str(state_dir)]
+    assert _run_review(monkeypatch, [*args, "--check-base-interaction"])[0] == 0
+    pending = _cycle_payload(state_dir, public_id)
+    assert pending["stage"] == "decision-pending"
+    accept = [*args, "--accept-base-interaction", "--reason", "Owner inspected the exact base delta"]
+    code, status = _run_review(monkeypatch, accept)
+    assert code == 0
+    interaction = status["base_interaction"]
+    assert interaction["status"] == "overridden"
+    assert interaction["check"] is False
+    assert interaction["override"] == {
+        "reason": "Owner inspected the exact base delta",
+        "head": _git(repo, "rev-parse", "HEAD"),
+        "base": _git(repo, "rev-parse", "main"),
+        "round_id": "interaction-round",
+    }
+    resolved = _cycle_payload(state_dir, public_id)
+    assert resolved["stage"] == "review-green"
+    assert "base_interaction_pending" not in resolved
+    for key in ("rounds", "decisions", "convergence", "validation"):
+        assert resolved[key] == pending[key]
+    assert resolved["base_interaction_overrides"][-1]["round_id"] == "interaction-round"
+    assert _run_review(monkeypatch, accept)[0] == 0
+    assert _cycle_payload(state_dir, public_id)["base_interaction_overrides"] == resolved["base_interaction_overrides"]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("condition", ["running", "findings", "changed-head"])
+def test_base_interaction_cannot_accept_other_pending_rounds(monkeypatch, tmp_path, condition, capsys):
+    repo, state_dir, public_id = _interaction_cycle(tmp_path)
+    _stub_interaction(
+        monkeypatch, verdict="findings" if condition == "findings" else None, interrupt=condition == "running"
+    )
+    args = ["--id", public_id, "--state-dir", str(state_dir)]
+    if condition == "running":
+        with pytest.raises(RuntimeError, match="interrupted"):
+            _run_review(monkeypatch, [*args, "--check-base-interaction"])
+    else:
+        assert _run_review(monkeypatch, [*args, "--check-base-interaction"])[0] == 0
+    if condition == "changed-head":
+        _git(repo, "commit", "--allow-empty", "-m", "new head")
+    pending = _cycle_payload(state_dir, public_id)
+    accept = [*args, "--accept-base-interaction", "--reason", "Owner inspected the base delta"]
+    monkeypatch.setattr(sys, "argv", ["review.py", *_without_state_dir_args(monkeypatch, accept)])
+    assert review.main() != 0
+    assert "cannot override" in capsys.readouterr().out
+    assert _cycle_payload(state_dir, public_id) == pending
 
 
 def test_base_interaction_resume_collects_existing_round(monkeypatch, tmp_path):
