@@ -52,9 +52,9 @@ finished, or waiting on the caller. An unknown id exits with code 2 and prints
 
 An unsuperseded decided `reslice` cycle (or a budget-exhausted `replan` with
 active findings) reports `done: false` and `next_action: "restart_brief"` in
-both status modes. Use the linked-successor command shown in text status;
-for `--restart-brief`, only RESLICE accepts a merge-base that has advanced by
-ancestry.
+both status modes. Use the linked-successor command shown in text status.
+For any supported `--restart-brief`, the current head and merge-base must
+equal or descend from the corresponding recorded commits.
 
 When a supported restart links cycles, the predecessor includes
 `superseded_by: {"review": "<successor id>"}` and the successor includes

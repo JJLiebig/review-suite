@@ -2656,14 +2656,6 @@ def _create_successor_cycle(
     review_root, base, branch, head, merge_base_head = _current_restart_identity(
         state, require_exact=require_exact_identity
     )
-    if (
-        not require_exact_identity
-        and convergence_restart_decision(state) is None
-        and merge_base_head != state["identity"]["merge_base"]
-    ):
-        raise ValueError(
-            "cannot replace review brief after merge-base changed; start a new review instead"
-        )
     model_override = dict(state.get("model_override") or {})
     config = _config_with_model_override(load_config(state_dir), model_override)
     arena_disabled = state.get("arena_disabled") == "cli" or _repo_has_no_arena(
