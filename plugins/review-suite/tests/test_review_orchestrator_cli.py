@@ -3477,7 +3477,10 @@ def test_restart_brief_supersedes_invalid_cycle_with_fresh_same_mode_ladder(
         "ci": "passed",
     }
     old_rounds = deepcopy(old_state["rounds"])
-    _git(repo, "commit", "--allow-empty", "-m", "audit review input")
+    _git(repo, "checkout", "main")
+    current_base = _commit_file(repo, "prerequisite.txt", "ready\n", "land prerequisite")
+    _git(repo, "checkout", "feature/restart-brief")
+    _git(repo, "merge", "--no-edit", "main")
     current_head = _git(repo, "rev-parse", "HEAD")
     replacement_brief = "# Goal\n\nReview the complete contract."
 
@@ -3516,7 +3519,7 @@ def test_restart_brief_supersedes_invalid_cycle_with_fresh_same_mode_ladder(
     assert new_state["review_brief"] == replacement_brief
     assert new_state["mode"] == {"requested": "deep", "effective": "deep"}
     assert new_state["identity"]["head"] == current_head
-    assert new_state["identity"]["merge_base"] == old_state["identity"]["merge_base"]
+    assert new_state["identity"]["merge_base"] == current_base
     assert new_state["validation"] == {
         "review_green": "unknown",
         "focused": "unknown",
@@ -3782,6 +3785,10 @@ def test_approved_contract_replan_preserves_findings_and_starts_fresh_successor(
     )
     old_id = str(created["review"])
     _run_review(monkeypatch, ["--id", old_id, "--decision", "findings"])
+    _git(repo, "checkout", "main")
+    current_base = _commit_file(repo, "prerequisite.txt", "ready\n", "land prerequisite")
+    _git(repo, "checkout", "feature/contract-replan")
+    _git(repo, "merge", "--no-edit", "main")
     head = _commit_file(repo, "app.txt", "approved contract\n", "approved product change")
     before = _cycle_payload(state_dir, old_id)
     if checkpoint in {"conflict", "replan"}:
@@ -3897,6 +3904,7 @@ def test_approved_contract_replan_preserves_findings_and_starts_fresh_successor(
     assert new_saved["review_brief"] == "Approved contract"
     assert new_saved["mode"] == before["mode"]
     assert new_saved["identity"]["head"] == _git(repo, "rev-parse", "HEAD")
+    assert new_saved["identity"]["merge_base"] == current_base
     assert new_saved["restart"]["supersedes"] == old_id
     assert new_saved["restart"]["kind"] == "contract-replan"
     assert new_saved["validation"] == dict.fromkeys(
@@ -4013,11 +4021,7 @@ def test_link_eligible_predecessor_to_running_successor(
         write_round(round_dir, round_payload)
 
     start_args = review.build_parser().parse_args(start)
-    if checkpoint == "between-steps":
-        _assert_link_rejected(monkeypatch, capsys, [
-            "--id", source_id, "--restart-brief", "Revised contract", *argv[4:],
-        ], "cannot replace review brief after merge-base changed")
-    else:
+    if checkpoint != "between-steps":
         with pytest.raises(ValueError, match="multiple active review cycles"):
             review._create_or_resume_cycle(args=start_args, state_dir=state_dir)
     successor_path = orchestrator_store.cycle_path(state_dir, successor["cycle_key"])
