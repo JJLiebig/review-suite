@@ -6,13 +6,13 @@ Shipped defaults, without personal overrides. Arena is optional and **disabled b
 
 ```text
 Review Fast:
-Final signoff (2x gpt-6.2-sol medium) -> Done
+Review (2x gpt-6.2-sol medium) -> Done
 
 Review Base:
-Optional Arena (43 variants / 13 loops) -> Cleanup once (gpt-6.2-astra high) -> Final signoff (2x gpt-6.2-sol medium) -> GitHub review -> Done
+Optional Arena (43 variants / 13 loops) -> Review (2x gpt-6.2-sol medium) -> Cleanup once (gpt-6.2-astra high) -> Final signoff (1x gpt-6.2-astra xhigh) -> GitHub review -> Done
 
 Review Deep:
-Review (2x gpt-6.2-sol medium) -> Optional Arena (58 variants / 13 loops) -> Cleanup once (gpt-6.2-astra high) -> Final signoff (2x gpt-6.2-astra high) -> GitHub review -> Done
+Review (2x gpt-6.2-sol medium) -> Optional Arena (58 variants / 13 loops) -> Review (2x gpt-6.2-astra high) -> Cleanup once (gpt-6.2-astra high) -> Final signoff (1x gpt-6.2-astra xhigh) -> GitHub review -> Done
 
 ```
 

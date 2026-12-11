@@ -280,8 +280,8 @@ def test_runner_runs_cleanup_before_final_correctness_and_waits_for_acknowledgme
     ("mode", "expected"),
     [
         ("fast", ["review"]),
-        ("base", ["arena", "deslop", "review"]),
-        ("deep", ["review", "arena", "deslop", "review"]),
+        ("base", ["arena", "review", "deslop", "review"]),
+        ("deep", ["review", "arena", "review", "deslop", "review"]),
     ],
 )
 def test_configured_profiles_run_cleanup_once_between_arena_and_final_signoff(
@@ -300,7 +300,7 @@ def test_configured_profiles_run_cleanup_once_between_arena_and_final_signoff(
     profile = resolve_orchestrator_profile(config, mode=mode)
     state = _cycle(tmp_path, mode=mode)
     state["review_plan"]["steps"] = [asdict(step) for step in profile.steps]
-    reviews = _stub_review(monkeypatch, "review-1", "review-2")
+    reviews = _stub_review(monkeypatch, "review-1", "review-2", "review-3")
     _stub_arena(monkeypatch, "arena-1")
     monkeypatch.setattr(
         orchestrator_runner,
@@ -330,13 +330,21 @@ def test_configured_profiles_run_cleanup_once_between_arena_and_final_signoff(
                 reviewed_head="head-1",
             )
     assert observed == expected
-    assert reviews[-1]["reviewer_count"] == 2
-    assert reviews[-1]["reasoning_effort"] == ("medium" if mode == "deep" else "xhigh")
-    assert [(call["lane"], call["task_class"]) for call in reviews] == (
-        [("review_base", "base_review"), ("review_deep", "deep_review")]
-        if mode == "deep"
-        else [("review_base", "base_review")]
-    )
+    expected_reviews = [
+        ("base-signoff", 2, "xhigh", "review_base", "base_review"),
+    ]
+    if mode == "deep":
+        expected_reviews.append(
+            ("deep-signoff", 2, "medium", "review_deep", "deep_review")
+        )
+    if mode != "fast":
+        expected_reviews.append(
+            ("final-signoff", 1, "xhigh", "review_base", "base_review")
+        )
+    assert [
+        (call["step_name"], call["reviewer_count"], call["reasoning_effort"],
+         call["lane"], call["task_class"]) for call in reviews
+    ] == expected_reviews
     assert not orchestrator_runner.run_one_expensive_step(state).ran_step
 
 

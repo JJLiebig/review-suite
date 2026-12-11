@@ -44,14 +44,22 @@ def test_default_stable_profiles_cover_all_modes(tmp_path: Path) -> None:
     assert config["orchestrator"]["calibration"]["auto_promotion_enabled"] is False
     assert [_step_summary(step) for step in profiles["stable"]["base"].steps] == [
         ("review", "base-signoff", 2, True),
+        ("review", "final-signoff", 1, True),
     ]
     assert [step.name for step in profiles["stable"]["deep"].steps] == [
         "base-signoff",
         "deep-signoff",
+        "final-signoff",
     ]
     assert profiles["stable"]["base"].steps[-1].rerun_on_findings is True
     assert profiles["stable"]["deep"].steps[0].rerun_on_findings is True
-    assert profiles["stable"]["deep"].steps[-1].rerun_on_findings is True
+    assert profiles["stable"]["deep"].steps[-2].count == 2
+    assert profiles["stable"]["deep"].steps[-2].rerun_on_findings is True
+    for mode in ("base", "deep"):
+        final = profiles["stable"][mode].steps[-1]
+        assert (final.name, final.count, final.model, final.reasoning_effort) == (
+            "final-signoff", 1, "gpt-6.2-astra", "xhigh"
+        )
     assert [_step_summary(step) for step in profiles["stable"]["fast"].steps] == [
         ("review", "base-signoff", 2, False)
     ]
@@ -113,6 +121,7 @@ def test_arena_disabled_omits_all_multi_model_steps(
 
     assert [step.name for step in profiles["stable"]["base"].steps] == [
         "base-signoff",
+        "final-signoff",
     ]
     assert all(
         "arena-phase" not in step.name for step in profiles["stable"]["deep"].steps
@@ -170,6 +179,7 @@ def test_arena_enabled_inserts_only_configured_arena_steps(
         ("arena", "arena-base-review-1", "review_base", "base_review"),
         ("arena", "arena-base-review-2", "review_base", "base_review"),
         ("review", "base-signoff", "review_base", "base_review"),
+        ("review", "final-signoff", "review_base", "base_review"),
     ]
     assert [step.reporting_pool for step in base if step.kind == "arena"] == [
         True,
@@ -183,6 +193,7 @@ def test_arena_enabled_inserts_only_configured_arena_steps(
         ("arena", "arena-deep-review-2", "review_deep", "deep_review"),
         ("arena", "arena-deep-review-3", "review_deep", "deep_review"),
         ("review", "deep-signoff", "review_deep", "deep_review"),
+        ("review", "final-signoff", "review_base", "base_review"),
     ]
 
 

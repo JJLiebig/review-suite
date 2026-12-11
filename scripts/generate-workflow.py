@@ -77,7 +77,7 @@ def render(config: dict) -> str:
                 label = model_label(
                     step.model, step.reasoning_effort, step.service_tier
                 )
-                title = "Final signoff" if index == len(steps) - 1 else "Review"
+                title = "Final signoff" if step.name == "final-signoff" else "Review"
                 labels.append(f"{title} ({step.count}x {label})")
                 index += 1
         if _github_review_required(state):

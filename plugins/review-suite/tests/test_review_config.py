@@ -16,7 +16,7 @@ from review_suite_core.config import load_config
 from review_suite_core.orchestrator_profiles import load_orchestrator_profiles
 
 
-def test_deep_model_is_reserved_for_final_signoff(tmp_path: Path) -> None:
+def test_final_signoff_model_is_independent_of_correctness_models(tmp_path: Path) -> None:
     (tmp_path / "settings.toml").write_text(
         '[base]\nmodel = "gpt-5.6-sol"\nreasoning = "medium"\n'
         '[deep]\nmodel = "gpt-6-astra"\nreasoning = "xhigh"\n',
@@ -27,7 +27,23 @@ def test_deep_model_is_reserved_for_final_signoff(tmp_path: Path) -> None:
     assert [(step.model, step.reasoning_effort) for step in signoffs] == [
         ("gpt-5.6-sol", "medium"),
         ("gpt-6-astra", "xhigh"),
+        ("gpt-6.2-astra", "xhigh"),
     ]
+
+
+@pytest.mark.parametrize("mode", ["base", "deep"])
+def test_final_signoff_job_override(tmp_path: Path, mode: str) -> None:
+    (tmp_path / "settings.toml").write_text(
+        '[jobs.final_signoff]\nmodel = "gpt-5.6-sol"\n'
+        'reasoning = "high"\nservice_tier = "flex"\n',
+        encoding="utf-8",
+    )
+    steps = load_orchestrator_profiles(load_config(tmp_path))["stable"][mode].steps
+    step = steps[-1]
+    assert (step.name, step.count, step.model, step.reasoning_effort, step.service_tier) == (
+        "final-signoff", 1, "gpt-5.6-sol", "high", "flex"
+    )
+    assert steps[0].reasoning_effort == "medium"
 
 
 def test_legacy_migration_preserves_non_model_settings_only(tmp_path: Path) -> None:
@@ -123,7 +139,7 @@ def test_existing_settings_migrate_once_without_losing_overrides(tmp_path: Path)
     assert config["base"] == {
         "model": "gpt-5.6-sol", "reasoning": "high", "service_tier": "flex"
     }
-    step = load_orchestrator_profiles(config)["stable"]["base"].steps[-1]
+    step = load_orchestrator_profiles(config)["stable"]["base"].steps[0]
     assert (step.model, step.reasoning_effort, step.service_tier) == (
         "gpt-5.6-sol", "low", "flex"
     )

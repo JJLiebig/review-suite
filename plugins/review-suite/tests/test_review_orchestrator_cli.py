@@ -371,7 +371,7 @@ def _use_compact_base_profile(
             "count": 1,
             "model_ref": "signoff_base_model",
         },
-        *profiles["base"]["steps"],
+        *(step for step in profiles["base"]["steps"] if step["name"] != "final-signoff"),
     ]
     if include_deep:
         profiles["deep"]["steps"] = [
@@ -386,7 +386,7 @@ def _use_compact_base_profile(
                 "count": 1,
                 "model_ref": "signoff_base_model",
             },
-            profiles["deep"]["steps"][-1],
+            next(step for step in profiles["deep"]["steps"] if step["name"] == "deep-signoff"),
         ]
     monkeypatch.setattr(review, "load_config", lambda state_dir: config)
     return config
@@ -3620,7 +3620,7 @@ def test_decided_convergence_brief_restart_requires_compatible_lineage(
     repo, state_dir = tmp_path / "repo", tmp_path / "state"
     monkeypatch.setenv("REVIEW_SUITE_STATE_DIR", str(state_dir))
     deslop_calls = _stub_deslop(monkeypatch)
-    review_calls = _stub_review(monkeypatch, "base-round", "finding-1", "successor-round")
+    review_calls = _stub_review(monkeypatch, "base-round", "deep-round", "finding-1", "successor-round")
     followup_calls = _stub_followup(monkeypatch, "finding-2", "finding-3", "finding-4")
     _init_repo(repo)
     initial = _commit_file(repo, "initial.txt", "initial\n", "initial")
@@ -3634,6 +3634,8 @@ def test_decided_convergence_brief_restart_requires_compatible_lineage(
     ])
     old_id = str(opened["review"])
     args = ["--id", old_id]
+    _run_review(monkeypatch, [*args, "--decision", "clean"])
+    _run_review(monkeypatch, args)
     _run_review(monkeypatch, [*args, "--decision", "clean"])
     _run_review_after_cleanup(monkeypatch, args)
     for index in range(findings_count):
@@ -3654,7 +3656,7 @@ def test_decided_convergence_brief_restart_requires_compatible_lineage(
     assert before["convergence"]["continue_used"] == (findings_count == 4)
     assert before["deslop"]["status"] == "closed"
     assert len(deslop_calls) == 1
-    assert len(review_calls) == 2
+    assert len(review_calls) == 3
     assert len(followup_calls) == findings_count - 1
 
     if lineage == "forward":
@@ -3692,7 +3694,7 @@ def test_decided_convergence_brief_restart_requires_compatible_lineage(
         assert exit_code == 2
         assert error in restarted["error"]
         assert _cycle_payload(state_dir, old_id) == before
-        assert len(review_calls) == 2
+        assert len(review_calls) == 3
         assert len(list((state_dir / "orchestrator" / "cycles").glob("*.json"))) == 1
     else:
         assert exit_code == 0, restarted
@@ -3718,7 +3720,7 @@ def test_decided_convergence_brief_restart_requires_compatible_lineage(
         assert successor["decisions"] == []
         assert successor["active_findings"] is None
         assert [item["round_id"] for item in successor["rounds"]] == ["successor-round"]
-        assert len(review_calls) == 3
+        assert len(review_calls) == 4
         assert len(deslop_calls) == 1
 
         code, _ = _run_review(monkeypatch, restart)
@@ -4966,7 +4968,7 @@ def test_closure_dismissal_persists_without_bypassing_gates_or_identity(
     changed_identity: str,
 ) -> None:
     deslop_calls = _stub_deslop(monkeypatch)
-    review_calls = _stub_review(monkeypatch, "phase_review-round-1")
+    review_calls = _stub_review(monkeypatch, "phase_review-round-1", "final-round")
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
     _init_repo(repo)
@@ -5024,7 +5026,7 @@ def test_closure_dismissal_persists_without_bypassing_gates_or_identity(
     assert dismissed["done"] is False
     assert dismissed["conformance"] == "MATERIALLY_DRIFTED"
     assert dismissed["closure_dismissal_reason"] == reason
-    assert review_calls == []
+    assert [call["step_name"] for call in review_calls] == ["base-signoff"]
     assert (
         _cycle_payload(state_dir, public_id)["validation"]["review_green"] == "unknown"
     )
@@ -5069,7 +5071,7 @@ def test_closure_dismissal_persists_without_bypassing_gates_or_identity(
     assert state["deslop"]["status"] == "closed"
     assert state["deslop"]["dismissal_reason"] == reason
     assert len(deslop_calls) == 1
-    assert len(review_calls) == 1
+    assert [call["step_name"] for call in review_calls] == ["base-signoff", "final-signoff"]
 
 
 @pytest.mark.parametrize(
@@ -7516,6 +7518,7 @@ def test_validation_flags_do_not_run_expensive_resume(
     followup_calls = _stub_followup(monkeypatch, "followup-round-1")
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
+    _use_single_step_base_profile(monkeypatch, state_dir)
     _init_repo(repo)
     _commit_file(repo, "app.txt", "base\n", "base")
     _git(repo, "checkout", "-b", "feature/validation-only")
