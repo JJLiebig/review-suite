@@ -145,8 +145,8 @@ def test_main_uses_recorded_anchor_and_records_new_followup_anchor(
     assert exit_code == 0
     assert "Fixer root-cause note:" in str(captured["prompt"])
     assert "abc123" in str(captured["prompt"])
-    assert "prioritize impact and validity over finding count" in str(captured["prompt"])
-    assert "unbounded agent-context injection" in str(captured["prompt"])
+    assert "Prioritize material findings caused or exposed by the diff" in str(captured["prompt"])
+    assert "smallest repair that restores the contract" in str(captured["prompt"])
     assert "=== BEGIN DIFF ===" not in str(captured["prompt"])
     assert captured["review_base"] == "abc123"
     assert captured["anchor"]["state_dir"] == tmp_path / "state"

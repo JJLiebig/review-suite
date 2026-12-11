@@ -349,6 +349,9 @@ def test_opencode_review_env_is_read_only(monkeypatch: pytest.MonkeyPatch) -> No
 
     assert config["share"] == "disabled"
     assert agent["mode"] == "primary"
+    assert "caller in the stated deployment" in agent["prompt"]
+    assert "non-blocking scope questions without severity" in agent["prompt"]
+    assert "smallest repair" in agent["prompt"]
     assert permission["edit"] == "deny"
     assert permission["bash"] == "deny"
     assert permission["task"] == "deny"
@@ -451,6 +454,7 @@ def test_opencode_prompt_preserves_review_suite_contract() -> None:
     assert "attaches the exact target diff" in prompt
     assert "CUSTOM CONTRACT" in prompt
     assert "Review Suite instructions:" in prompt
+    assert "name the tradeoff for the owner to decide" in prompt
     assert "Do not modify files" in prompt
 
 

@@ -42,20 +42,25 @@ ISOLATED_RUNTIME_USER_CONFIG_ROOTS = (
 TECHNICAL_REVIEW_CHARTER_TOOLS = {"review-suite"}
 TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS = (
     "Review only for concrete technical merge-readiness risks caused or exposed by the target diff. "
-    "Do not invent product requirements, broad guardrails, fallback or compatibility promises, or live browser/editor behavior "
-    "unless required by the task, docs, tests, API contracts, security boundaries, or existing code invariants.\n\n"
-    "Every finding must state its trigger path: how realistic input or state reaches the affected code in normal operation, starting at the data entry point or caller. "
-    "Omit concerns without a reachable path, or list them under `Scope questions / suggestions (non-findings)` without severity. "
-    "If repository instructions reference a data entry or architecture map, use it to determine where data enters. "
-    "Flag over-validation when a check, limit or strict parse rejects valid realistic input or re-checks a guarantee the producer, contract or type system already provides; suggest removing or loosening it. "
-    "Never flag authentication, authorization, idempotency, data-integrity constraints, output encoding or other security boundaries for removal. "
-    "For AI calls, model outputs, prompts, summaries, classifications, or generated content, do not demand extra safety filters, "
-    "validation layers, confidence gates, fallback rewrites, human-review flows, prompt restrictions, or output guardrails merely "
-    "because AI is involved.\n\n"
-    "Flag only concrete render, accessibility, data-integrity, security, injection, contract, regression, or operational failure modes "
-    "introduced by this diff. Missing-validation findings must name the changed path, the specific narrow evidence needed, and the "
-    "concrete reachable regression; missing tests alone are not a finding."
+    "Trace each realistic trigger from the entry point or caller in the stated deployment. "
+    "Use the repository's data entry map when available. Cite evidence and the violated requirement, contract, or invariant. "
+    "Keep concerns that depend on unstated scope or unsupported behavior under non-blocking scope questions, without severity. "
+    "Do not invent compatibility, fallback, or validation requirements. "
+    "Do not demand extra safeguards merely because AI is involved. "
+    "Reachable material contract, money, security, and data-integrity failures still block. "
+    "Suggest the smallest repair that restores the contract. If it needs broader design work, name the tradeoff for the owner to decide. "
+    "Flag checks that reject valid realistic input or duplicate an upstream guarantee. "
+    "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries. "
+    "Missing tests alone are not a finding. Show the reachable regression."
 )
+
+
+def findings_file_instruction(command: str) -> str:
+    return (
+        f"At the end of the review, call `{command}` once with a single array of findings. "
+        "Each item is an object with `severity`, `path`, `line`, and `text`. Pass an empty array when there are no findings. "
+        "Keep non-blocking scope questions out of the array."
+    )
 
 
 @dataclass(frozen=True)

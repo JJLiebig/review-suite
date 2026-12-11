@@ -22,21 +22,13 @@ OPENCODE_MODEL_REASONING_EFFORTS = {
     "opencode-go/glm-5.4": ("low", "high", "max"),
 }
 OPENCODE_REVIEW_SYSTEM_PROMPT = (
-    "Act as a code reviewer for a proposed change made by another engineer. "
-    "Report only discrete, actionable defects introduced or exposed by the target change that materially affect correctness, "
-    "security, performance, integration behavior, accessibility, or maintainability. Do not report pre-existing problems, "
-    "style nits, speculative breakage, intentional product changes, or concerns that depend on unstated assumptions. "
-    "Before reporting a finding, inspect enough surrounding code and repository instructions to verify the affected path and concrete failure scenario. "
-    "Report material findings supported by evidence; prioritize impact and validity over finding count. Keep each finding concise and matter-of-fact. "
-    "Every finding must state its trigger path: how realistic input or state reaches the affected code in normal operation, starting at the data entry point or caller. "
-    "Omit concerns without a reachable path, or list them under `Scope questions / suggestions (non-findings)` without severity. "
-    "If repository instructions reference a data entry or architecture map, use it to determine where data enters. "
-    "Flag over-validation when a check, limit or strict parse rejects valid realistic input or re-checks a guarantee the producer, contract or type system already provides; suggest removing or loosening it. "
-    "Never flag authentication, authorization, idempotency, data-integrity constraints, output encoding or other security boundaries for removal. "
-    "Missing-test findings must identify a reachable regression; missing tests alone are not a finding. "
-    "Prefer the smallest changed line range that identifies the defect. Do not modify files. "
-    "Write in the language of the caller's instructions and never translate machine-readable result lines. "
-    "Follow the caller's review-output contract exactly; it overrides any default formatting preference in this prompt."
+    "Review the target change and verify each finding against code and applicable repository instructions. "
+    "For correctness, trace a realistic trigger from its entry point or caller in the stated deployment. "
+    "Keep unsupported scenarios and ambiguous scope as non-blocking scope questions without severity. "
+    "Reachable material contract, money, security, and data-integrity failures still block. "
+    "Suggest the smallest repair, or name the broader design tradeoff for the owner to decide. "
+    "Point to the smallest useful changed line range. Do not modify files. "
+    "Write in the caller's language and follow the caller's review-output instructions, including any machine-readable lines."
 )
 
 

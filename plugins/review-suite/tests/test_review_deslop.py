@@ -32,12 +32,13 @@ def test_cleanup_owns_cycle_without_launcher_and_refuses_superseded_cycle(
     ))
     monkeypatch.setenv("REVIEW_SUITE_STATE_DIR", str(state_dir))
     monkeypatch.setattr(review_deslop, "resolve_repo_root", lambda _: tmp_path)
+    monkeypatch.setattr(review_deslop, "_start_static_cleanup_scan", lambda **kwargs: None)
     monkeypatch.setattr(
         review_orchestrator, "orchestrator_store_lock",
         lambda **kwargs: orchestrator_store_lock(**(kwargs | {"timeout_seconds": 0})),
     )
     monkeypatch.setattr(sys, "argv", [
-        "review_deslop.py", "--commit", "head", "--conformance-only", "--output-only",
+        "review_deslop.py", "--commit", "head", "--output-only",
         "--orchestrator-cycle", str(state_dir), source["cycle_key"],
     ])
 
@@ -424,7 +425,11 @@ def test_main_uses_generic_read_only_deslop_review(
     assert captured["run_codex"]["review_root"] == tmp_path
     prompt = str(captured["run_codex"]["prompt"])
     assert "base branch `origin/main`" in prompt
-    assert "review over-engineering, including over-validation, not general correctness" in prompt
+    assert "over-engineered or carrying garbage or slop" in prompt
+    assert "entire mechanisms or simpler ownership" in prompt
+    assert "preserve required behavior" in prompt
+    assert "Conformance: NOT_APPLICABLE" in prompt
+    assert "Review decision: findings" in prompt
     assert all(
         f"`{tag}`" in prompt
         for tag in ("delete", "stdlib", "native", "yagni", "shrink", "overcheck")
@@ -432,6 +437,19 @@ def test_main_uses_generic_read_only_deslop_review(
     assert "=== BEGIN DIFF ===" not in prompt
     assert "diff --git" not in prompt
     assert order == ["start", "review", "collect"]
+
+
+def test_deslop_finding_tool_prompt_uses_frozen_brief_without_legacy_protocol() -> None:
+    command = "review.py findings file --id rvw_test1234"
+    prompt = review_deslop.build_prompt(
+        base="main", commit=None, commit_end=None, focus=None,
+        review_brief="Preserve standalone review.", findings_command=command,
+    )
+
+    assert "Preserve standalone review." in prompt
+    assert f"call `{command}` once" in prompt
+    assert "Conformance:" not in prompt
+    assert "Review decision:" not in prompt
 
 
 def test_main_stops_static_scan_when_review_launch_fails(
