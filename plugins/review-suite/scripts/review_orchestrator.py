@@ -2422,8 +2422,6 @@ def _continue_worker_review(state, *, state_dir, advance=True):
     if state.get("base_interaction_pending") and state["stage"] in {
         STAGE_DECISION_PENDING, STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF,
     }:
-        if fast_retry_capped(state):
-            return state
         return _check_base_interaction(state, state_dir=state_dir)
     if advance:
         state = _drive_review(state, state_dir=state_dir)
@@ -2822,6 +2820,8 @@ def _check_base_interaction(
                 return save_cycle(
                     state_dir, state, preserve_validation=True, pending_base_round=override.get("round_id")
                 )
+            if pending and binding == current_binding and fast_retry_capped(state):
+                return state
             if state["stage"] in conversation.STAGES:
                 return state
             if not pending and state["stage"] not in {

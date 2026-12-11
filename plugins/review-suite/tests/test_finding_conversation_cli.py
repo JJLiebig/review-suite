@@ -770,7 +770,10 @@ def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
 
 
 @pytest.mark.parametrize(
-    "outcome", ["clean", "reply_clean", "finding", "retry_clean", "retry_blocked", "retry_no_drift"],
+    "outcome", [
+        "clean", "reply_clean", "finding", "retry_clean", "retry_blocked",
+        "retry_no_drift", "retry_capped_no_drift", "retry_capped_changed_patch",
+    ],
 )
 def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome):
     cli = flow["cli"]
@@ -823,13 +826,28 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome
 
         flow["after_start"].append(check_pending_retry)
         flow["before_collection"].append(check_pending_retry)
-        flow["responses"].append([None] if outcome == "retry_blocked" else [[]])
+        exhausted = outcome == "retry_blocked" or outcome.startswith("retry_capped")
+        flow["responses"].append([None] if exhausted else [[]])
         assert "--check-base-interaction" not in result["Action"]["cmd"]
         assert len(flow["rounds"]) == 2
         result = cli()
         flow["after_start"].clear()
         flow["before_collection"].clear()
         assert len(flow["rounds"]) == 3
+        if outcome == "retry_capped_no_drift":
+            _git(repo, "rebase", "--onto", "main^", "main")
+            assert "--restart-mode" not in cli(raw=True)
+            assert "base_interaction_pending" not in flow["state"]()
+            assert len(flow["rounds"]) == 3
+            return
+        if outcome == "retry_capped_changed_patch":
+            _commit_file(repo, "app.txt", "changed patch", "change the patch")
+            flow["responses"].append([[], []])
+            assert "--restart-mode" not in cli(raw=True)
+            assert "base_interaction_pending" not in flow["state"]()
+            assert len(flow["rounds"]) == 4
+            assert "base_interaction" not in flow["rounds"][-1]["review_scope"]
+            return
         if outcome == "retry_blocked":
             for status in (result, cli(), cli("--show-status")):
                 assert (status["status"], status["next_action"], status["done"]) == (
