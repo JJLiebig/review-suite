@@ -664,19 +664,41 @@ def test_capped_reply_can_close_at_a_confirmed_head_after_rebase(flow):
     assert result["done"] and result["accepted_head"] == fix
 
 
-def test_paid_confirmation_without_receipt_is_accounted_for_without_a_verdict(flow):
+@pytest.mark.parametrize("lost_session", [False, True])
+def test_paid_confirmation_without_receipt_is_accounted_for_without_a_verdict(flow, monkeypatch, lost_session):
     cli = flow["cli"]
     flow["responses"].append([[FINDING], []])
     flow["start"]()
+    record = flow["state"]()["rounds"][0]
+    payload = review.conversation.read_round(record)
+    run = payload["runs"][0]
+    run.update(model="gpt-6.2-sol", usage={"output_tokens": 100})
+    write_round(Path(record["round_state_dir"]), payload)
+    session = run["session_id"]
+    usage = {"output_tokens": 7 if lost_session else 107}
+    error = "codex reviewer turn failed or lost its session" if lost_session else "Missing resolve receipt"
+    if lost_session:
+        launch = review.conversation.launch_captured_child_process
+
+        def launch_with_wrong_session_stdout(**kwargs):
+            child = launch(**kwargs)
+            (child.stdout_path.parent / "stdout.json").write_text("\n".join(map(json.dumps, [
+                {"type": "thread.started", "thread_id": "other-session"},
+                {"type": "turn.completed", "usage": usage},
+            ])))
+            return child
+
+        monkeypatch.setattr(review.conversation, "launch_captured_child_process", launch_with_wrong_session_stdout)
     cli("findings", "reply", '[[1,"rejected","Outside the scenario"]]')
-    flow["resolves"]["round-1-alpha"] = reviewer_runtime.ReviewerTurnError(
-        "Missing resolve receipt",
+    flow["resolves"][session] = reviewer_runtime.ReviewerTurnError(
+        error,
         {
             "turn_dir": "turn-without-receipt",
-            "usage": {"output_tokens": 7},
+            "session_id": session,
+            "usage": usage,
         },
     )
-    with pytest.warns(UserWarning, match="Missing resolve receipt"):
+    with pytest.warns(UserWarning, match=error):
         assert cli()["status"] == "fast_cap"
     state = flow["state"]()
     assert [event["kind"] for event in state["comments"]["items"][0]["thread"]] == [
@@ -687,8 +709,9 @@ def test_paid_confirmation_without_receipt_is_accounted_for_without_a_verdict(fl
     )
     (turn,) = record["confirmation_turns"]
     assert turn["review_status"] == "failed"
+    assert turn["session_id"] == ("other-session" if lost_session else session)
     assert turn["usage"] == {"output_tokens": 7}
-    assert turn["cost_usd"] == review_suite_local.compute_cost_usd(turn, turn["usage"])
+    assert turn["cost_usd"] == 0.00007
 
 
 def test_deslop_confirmed_fix_keeps_one_session_then_final_signoff_can_restart(flow):
@@ -984,6 +1007,7 @@ def test_claude_confirmation_accounts_for_prior_paid_failure_in_same_session():
     attempt = {"slot": "alpha", "session_id": "native", "confirmation_id": "confirm-2"}
     run = {
         "model": "claude::claude-opus-5-5",
+        "session_id": "native",
         "usage": dict(input_tokens=20108, output_tokens=503, cached_input_tokens=16619,
                       cache_write_tokens=3483, total_tokens=20611),
         "cost_usd": 0.0206359,
