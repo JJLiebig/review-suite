@@ -19,6 +19,8 @@ from review_suite_core.cycle_status import (
     _public_status_payload,
     convergence_restart_decision,
     conversation_next_action,
+    conversation_status_fields,
+    fast_retry_capped,
     json_status_payload,
     review_status_details,
     route_convergence,
@@ -373,7 +375,7 @@ def _orchestrator_action(
             action = {"cmd": _review_command(public_id)}
     elif stage == "confirming":
         action = {"note": "Wait for the reviewer confirmations. Continue this id if interrupted."}
-    elif stage == "fast_cap":
+    elif stage == "fast_cap" or fast_retry_capped(state):
         action = {"cmd": _review_command(public_id, extra=("--restart-mode", "base", "--reason", "REASON"))}
     elif stage in {"awaiting_reply", "deadlock"}:
         action = {"cmd": format_command([sys.executable, _script_path("review.py"), "findings", "list", "--id", public_id])}
@@ -502,6 +504,7 @@ def _orchestrator_status_override(
         "mode": _orchestrator_mode_label(state),
     }
     payload.update(review_status_details(state, state_dir=state_dir))
+    payload.update(conversation_status_fields(state))
     convergence = convergence_summary(state)
     if convergence.get("status") != "ACTIVE" or convergence.get(
         "accepted_findings_heads"

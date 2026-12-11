@@ -11,7 +11,7 @@ from review_costs import apply_review_cost_delta_best_effort
 from review_suite_local import compute_cost_usd, write_round
 
 from . import comments, reviewer_runtime
-from .cycle_status import _effective_mode
+from .cycle_status import cap_reached
 from .paths import utc_now_iso
 from .round_store import load_round
 from .workflow_state import has_committed_diff, is_ancestor, resolve_ref
@@ -123,10 +123,6 @@ def reply(state, replies, *, root, head, equivalent_head=None):
             item["thread"][-1]["sha"] = sha
     state["comments"] = ledger
     update_stage(state, record, head=head, equivalent_head=equivalent_head)
-
-
-def cap_reached(state):
-    return _effective_mode(state) == "fast" and state.get("conversation_rounds", 0) >= 2
 
 
 def update_stage(state, record, *, head=None, equivalent_head=None):

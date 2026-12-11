@@ -10,7 +10,7 @@ from test_review_orchestrator_cli import _git, _commit_file, _init_repo, _run_re
 import review_orchestrator as review
 import review_suite_arena
 import review_suite_local
-from review_suite_core import orchestrator_runner, reviewer_runtime
+from review_suite_core import orchestrator_runner, review_branch_status, reviewer_runtime
 from review_suite_core.orchestrator_store import load_cycle_by_public_id
 from review_suite_local import write_round
 
@@ -39,6 +39,7 @@ def flow(monkeypatch, tmp_path, capsys):
     resolves = {}
     closed = []
     during_turn = []
+    before_collection = []
     arena = {"enabled": False}
 
     def run_step(**kwargs):
@@ -53,7 +54,8 @@ def flow(monkeypatch, tmp_path, capsys):
         )
         kwargs["on_round_started"](info)
         runs = []
-        for slot, findings in zip(("alpha", "bravo"), responses.pop(0), strict=False):
+        response = responses.pop(0)
+        for slot, findings in zip(("alpha", "bravo"), response, strict=False):
             slot_dir = round_dir / "sessions" / round_id / slot
             slot_dir.mkdir(parents=True)
             runs.append(
@@ -61,8 +63,9 @@ def flow(monkeypatch, tmp_path, capsys):
                     slot=slot,
                     reviewer_slot_dir=str(slot_dir),
                     session_id=f"{round_id}-{slot}",
-                    review_status="completed",
-                    submissions={"file": findings},
+                    review_status="failed" if findings is None else "completed",
+                    blocked=findings is None,
+                    submissions={} if findings is None else {"file": findings},
                     model=kwargs["model"],
                     reasoning_effort=kwargs["reasoning_effort"],
                 )
@@ -80,10 +83,13 @@ def flow(monkeypatch, tmp_path, capsys):
                 "grading_required": arena["enabled"],
             },
         )
+        for check in before_collection:
+            check()
         return {
             **info,
             "status": "completed",
             "runs": [],
+            "blocked": any(findings is None for findings in response),
             "arena_round": arena["enabled"],
             "grading_required": arena["enabled"],
         }
@@ -115,6 +121,7 @@ def flow(monkeypatch, tmp_path, capsys):
         if (
             args[:2] == ("findings", "list")
             or args[:2] == ("--show-status", "--json")
+            or args[0:1] == ("--show-findings",)
             or code
         ):
             monkeypatch.setattr(sys, "argv", ["review.py", "--id", REVIEW_ID, *args])
@@ -132,6 +139,20 @@ def flow(monkeypatch, tmp_path, capsys):
         assert actual == code
         return payload
 
+    def branch_status(*, as_json=True):
+        # A separate checkout launcher can defer unrelated Windows migration
+        # tests because their process check cannot inspect its isolated state env.
+        with monkeypatch.context() as patch:
+            patch.setattr(review_branch_status, "default_state_dir", lambda: state_dir)
+            patch.setattr(sys, "argv", [
+                "review.py",
+                "--status", "--cd", str(repo), "--base", "main",
+                *(("--json",) if as_json else ()),
+            ])
+            capsys.readouterr()
+            assert review.main() == 0
+            return capsys.readouterr().out
+
     return {
         "repo": repo,
         "responses": responses,
@@ -141,6 +162,8 @@ def flow(monkeypatch, tmp_path, capsys):
         "resolves": resolves,
         "closed": closed,
         "during_turn": during_turn,
+        "before_collection": before_collection,
+        "branch_status": branch_status,
         "arena": arena,
         "state_dir": state_dir,
         "state": lambda: load_cycle_by_public_id(state_dir, REVIEW_ID),
@@ -157,6 +180,14 @@ def flow(monkeypatch, tmp_path, capsys):
     }
 
 
+def assert_branch_status(flow, by_id, *fields):
+    branch = json.loads(flow["branch_status"]())
+    keys = ("status", "next_action", "done", "comments", *fields)
+    assert {key: branch[key] for key in keys} == {key: by_id[key] for key in keys}
+    assert branch["branch"] == "change"
+    assert branch["head"] == _git(flow["repo"], "rev-parse", "HEAD")
+
+
 def test_combined_round_waits_and_only_comment_bearing_slot_resumes(flow):
     cli = flow["cli"]
     flow["responses"].append([[], [FINDING]])
@@ -171,6 +202,8 @@ def test_combined_round_waits_and_only_comment_bearing_slot_resumes(flow):
         False,
         1,
     )
+    assert status["next_action"] == "findings_reply"
+    assert_branch_status(flow, status)
     cli(
         "findings",
         "reply",
@@ -226,6 +259,8 @@ def test_deadlock_exposes_caller_command_and_records_decision(flow, choice):
         False,
         1,
     )
+    assert status["next_action"] == "caller_decision"
+    assert_branch_status(flow, status)
     error = cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
     assert "Resolve deadlocked findings" in error
     listed = cli("findings", "list")
@@ -262,22 +297,32 @@ def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_repl
 ):
     cli = flow["cli"]
     low = {**FINDING, "severity": "P2"}
-    flow["responses"].extend([[[FINDING], []], [[FINDING, low], []]])
+    flow["responses"].extend([[[FINDING], []], [[FINDING, FINDING, low], []]])
     flow["start"]()
     fix = _commit_file(flow["repo"], "app.txt", "first fix", "fix")
     cli("findings", "reply", json.dumps([[1, "fixed", fix, "First fix"]]))
     assert cli()["status"] == "awaiting_reply"
-    cli(
-        "findings",
-        "reply",
-        '[[2,"rejected","Outside the deployment"],[3,"rejected","Intentional behavior"]]',
-    )
+    second_fix = _commit_file(flow["repo"], "app.txt", "second fix", "fix")
+    cli("findings", "reply", json.dumps([
+        [2, "rejected", "Outside the deployment"],
+        [3, "fixed", second_fix[:9], "Correct second result"],
+        [4, "rejected", "Intentional behavior"],
+    ]))
     status = json.loads(cli("--show-status", "--json"))
     assert (status["status"], status["next_action"], status["done"]) == (
         "fast_cap",
         "restart_mode",
         False,
     )
+    assert_branch_status(flow, status)
+    listed = cli("findings", "list")
+    assert listed == cli("--show-findings")
+    assert f"#2 P1 app.txt:1 — {FINDING['text']}" in listed
+    assert "Worker rejected: Outside the deployment" in listed
+    assert f"#3 P1 app.txt:1 — {FINDING['text']}" in listed
+    assert f"Worker fixed at {second_fix}: Correct second result" in listed
+    assert "#1 " not in listed and "#4 " not in listed
+    assert "findings reply" not in listed and "--restart-mode base" in listed
     error = cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
     assert "Resolve blocking findings" in error
     result = cli()
@@ -287,7 +332,7 @@ def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_repl
     assert not flow["turns"]
     items = flow["state"]()["comments"]["items"]
     assert items[1]["status"] == "replied"
-    assert [event["kind"] for event in items[2]["thread"]] == ["rejected", "round_cap"]
+    assert [event["kind"] for event in items[3]["thread"]] == ["rejected", "round_cap"]
     flow["responses"].append([[], []])
     arguments = result["Action"]["cmd"].split("--restart-mode ", 1)[1].split()
     successor = cli("--restart-mode", *arguments[:-1], "Fast review reached its cap")[
@@ -313,6 +358,40 @@ def test_low_severity_confirmation_uses_committed_interdiff(flow):
     assert [(turn["base"], turn["commit_end"]) for turn in flow["turns"]] == [
         (prior, fixed)
     ]
+
+
+@pytest.mark.parametrize("second_response", [[None, []], [[], []]])
+def test_second_fast_round_can_be_collected_before_capping_failed_retry(
+    flow, second_response,
+):
+    cli = flow["cli"]
+    flow["responses"].extend([[None, []], second_response])
+    first = flow["start"]()
+    assert first["next_action"] == "continue"
+    assert json.loads(flow["branch_status"]())["next_action"] == "continue"
+    assert json.loads(cli("--show-status", "--json"))["next_action"] == "continue"
+
+    def check_before_collection():
+        status = json.loads(cli("--show-status", "--json"))
+        assert (status["status"], status["next_action"]) == ("running", "continue")
+        branch = json.loads(flow["branch_status"]())
+        assert branch.get("status") != "fast_cap"
+        assert branch["next_action"] == "continue"
+
+    flow["before_collection"].append(check_before_collection)
+    second = cli()
+    recorded = json.loads(cli("--show-status", "--json"))
+    if second_response[0] is None:
+        assert (second["status"], second["next_action"]) == ("fast_cap", "restart_mode")
+        assert "--restart-mode base" in second["Action"]["cmd"]
+        assert (recorded["status"], recorded["next_action"]) == ("fast_cap", "restart_mode")
+        assert_branch_status(flow, recorded)
+        assert "--restart-mode base" in flow["branch_status"](as_json=False)
+        assert cli()["next_action"] == "restart_mode"
+    else:
+        assert (second["done"], second["next_action"]) == (True, "none")
+        assert_branch_status(flow, recorded, "accepted_head")
+    assert len(flow["rounds"]) == 2
 
 
 def test_three_fresh_fixes_pause_and_continue_is_available_once(flow):
@@ -491,6 +570,7 @@ def test_ready_and_confirming_status_and_resume_cost_receipt(flow):
             "wait",
             False,
         )
+        assert_branch_status(flow, status)
 
     flow["during_turn"].append(read_during_confirmation)
     flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "withdraw"]]}
@@ -522,6 +602,9 @@ def test_fast_cap_leaves_unrelated_tip_unaccepted(flow):
     assert cli()["status"] == "fast_cap"
     status = json.loads(cli("--show-status", "--json"))
     assert not status["done"] and status.get("accepted_head") != unrelated
+    listed = cli("findings", "list")
+    assert "#2 P2 app.txt:1" in listed
+    assert f"Worker fixed at {fix}: Second fix" in listed
 
 
 def test_legacy_fast_cycle_can_restart_in_base_mode_with_the_same_brief(flow):
@@ -604,6 +687,8 @@ def test_deslop_confirmed_fix_keeps_one_session_then_final_signoff_can_restart(f
     assert "conformance" not in json.loads(cli("--show-status", "--json"))
 
     assert cli()["conformance"] == "MATERIALLY_DRIFTED"
+    status = json.loads(cli("--show-status", "--json"))
+    assert_branch_status(flow, status, "conformance", "deslop_comments")
     deslop = flow["rounds"][-1]
     assert (deslop["reviewer_count"], deslop["model"], deslop["reasoning_effort"]) == (
         1, "gpt-5.6-sol", "medium",
@@ -617,6 +702,9 @@ def test_deslop_confirmed_fix_keeps_one_session_then_final_signoff_can_restart(f
     assert [turn["session_id"] for turn in flow["turns"]] == ["round-2-alpha"]
     payload = json.loads(cli("--show-status", "--json"))
     assert payload["deslop_comments"]["addressed"] == 1
+    branch = json.loads(flow["branch_status"]())
+    assert branch["conformance"] == "CONFORMS"
+    assert branch["deslop_comments"] == payload["deslop_comments"]
     assert "final sign-off" in payload["current"]
     record = flow["state"]()["rounds"][1]
     assert review.conversation.read_round(record)["confirmation_turns"][0]["cost_usd"] == 0.02
