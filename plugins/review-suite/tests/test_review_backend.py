@@ -65,7 +65,7 @@ def test_claude_launch_is_explicit_and_subscription_scoped(
     assert launch.command[launch.command.index("--model") + 1] == "claude-sonnet-5-5"
     assert launch.command[launch.command.index("--effort") + 1] == "xhigh"
     assert "ANTHROPIC_API_KEY" not in launch.env
-    assert "Review Suite instructions:" in launch.stdin_text
+    assert "Review instructions:" in launch.stdin_text
     assert launch.effective_reasoning_effort == "xhigh"
 
 
@@ -350,7 +350,7 @@ def test_opencode_review_env_is_read_only(monkeypatch: pytest.MonkeyPatch) -> No
     assert config["share"] == "disabled"
     assert agent["mode"] == "primary"
     assert "caller in the stated deployment" in agent["prompt"]
-    assert "non-blocking scope questions without severity" in agent["prompt"]
+    assert "non-blocking scope questions, without severity" in agent["prompt"]
     assert "smallest repair" in agent["prompt"]
     assert permission["edit"] == "deny"
     assert permission["bash"] == "deny"
@@ -443,7 +443,6 @@ def test_unavailable_output_catalogue_warns_without_inventing_a_limit(
 
 def test_opencode_prompt_preserves_review_suite_contract() -> None:
     prompt = _opencode_review_prompt(
-        tool_name="review-suite",
         prompt="CUSTOM CONTRACT\nReview result: clean",
         base="main",
         commit=None,
@@ -453,8 +452,8 @@ def test_opencode_prompt_preserves_review_suite_contract() -> None:
     assert "compare the current checkout against base ref `main`" in prompt
     assert "attaches the exact target diff" in prompt
     assert "CUSTOM CONTRACT" in prompt
-    assert "Review Suite instructions:" in prompt
-    assert "name the tradeoff for the owner to decide" in prompt
+    assert "Review instructions:" in prompt
+    assert "name the tradeoff for the owner to decide" not in prompt
     assert "Do not modify files" in prompt
 
 
@@ -484,7 +483,7 @@ def test_prepare_opencode_review_launch_uses_driver_and_no_final_message_file(
     assert launch.final_message_path is None
     assert launch.cwd == tmp_path.resolve()
     assert launch.effective_reasoning_effort == "high"
-    assert "Review Suite instructions:" in str(launch.stdin_text)
+    assert "Review instructions:" in str(launch.stdin_text)
 
 
 def test_opencode_normalizes_inherited_reasoning_to_default(tmp_path: Path) -> None:

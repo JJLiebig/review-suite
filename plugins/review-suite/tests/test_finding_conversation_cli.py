@@ -769,7 +769,12 @@ def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
     assert flow["closed"] == ["round-1-bravo"]
 
 
-@pytest.mark.parametrize("outcome", ["clean", "finding", "retry_clean", "retry_blocked"])
+@pytest.mark.parametrize(
+    "outcome", [
+        "clean", "reply_clean", "finding", "retry_clean", "retry_blocked",
+        "retry_no_drift", "retry_capped_no_drift", "retry_capped_changed_patch",
+    ],
+)
 def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome):
     cli = flow["cli"]
     repo = flow["repo"]
@@ -783,13 +788,27 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome
     _git(repo, "commit", "-m", "rename shared contract")
     _git(repo, "switch", "change")
     _git(repo, "rebase", "main")
-    result = cli("--check-base-interaction")
+    if outcome == "reply_clean":
+        result = cli("reply", "[]", "--full-suite", "passed", "--ci", "passed")
+    elif outcome == "finding":
+        output = cli(raw=True).splitlines()
+        assert output[0] == "#1 P1 app.txt:1 — The result is incorrect."
+        assert len(output) == 2 and f"reply --id {REVIEW_ID}" in output[1]
+        result = cli("--show-status")
+    else:
+        result = cli()
     if outcome.startswith("retry"):
         assert result["next_action"] == "continue"
         assert "--restart-mode" not in result["Action"]["cmd"]
         recorded = json.loads(cli("--show-status", "--json"))
         assert recorded["next_action"] == "continue"
         assert json.loads(flow["branch_status"]())["next_action"] == "continue"
+        if outcome == "retry_no_drift":
+            _git(repo, "rebase", "--onto", "main^", "main")
+            cli()
+            assert "base_interaction_pending" not in flow["state"]()
+            assert len(flow["rounds"]) == 2
+            return
 
         def check_pending_retry():
             recorded = json.loads(cli("--show-status", "--json"))
@@ -807,13 +826,28 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome
 
         flow["after_start"].append(check_pending_retry)
         flow["before_collection"].append(check_pending_retry)
-        flow["responses"].append([None] if outcome == "retry_blocked" else [[]])
-        assert "--check-base-interaction" in cli(raw=True)
+        exhausted = outcome == "retry_blocked" or outcome.startswith("retry_capped")
+        flow["responses"].append([None] if exhausted else [[]])
+        assert "--check-base-interaction" not in result["Action"]["cmd"]
         assert len(flow["rounds"]) == 2
-        result = cli("--check-base-interaction")
+        result = cli()
         flow["after_start"].clear()
         flow["before_collection"].clear()
         assert len(flow["rounds"]) == 3
+        if outcome == "retry_capped_no_drift":
+            _git(repo, "rebase", "--onto", "main^", "main")
+            assert "--restart-mode" not in cli(raw=True)
+            assert "base_interaction_pending" not in flow["state"]()
+            assert len(flow["rounds"]) == 3
+            return
+        if outcome == "retry_capped_changed_patch":
+            _commit_file(repo, "app.txt", "changed patch", "change the patch")
+            flow["responses"].append([[], []])
+            assert "--restart-mode" not in cli(raw=True)
+            assert "base_interaction_pending" not in flow["state"]()
+            assert len(flow["rounds"]) == 4
+            assert "base_interaction" not in flow["rounds"][-1]["review_scope"]
+            return
         if outcome == "retry_blocked":
             for status in (result, cli(), cli("--show-status")):
                 assert (status["status"], status["next_action"], status["done"]) == (
@@ -872,9 +906,9 @@ def test_interrupted_base_checks_use_fast_escalation_after_two_failed_receipts(f
         patch.setattr(review_suite_arena, "run_receipt_review_step", interrupted)
         for _ in range(2):
             with pytest.raises(KeyboardInterrupt):
-                cli("--check-base-interaction")
+                cli()
 
-    output = cli("--check-base-interaction", raw=True)
+    output = cli(raw=True)
     assert "--restart-mode base" in output == cli(raw=True)
     assert len(flow["rounds"]) == 3
 
@@ -893,7 +927,7 @@ def test_base_interaction_convergence_decision_routes_to_restart(flow):
     _git(repo, "commit", "-m", "rename shared contract")
     _git(repo, "switch", "change")
     _git(repo, "rebase", "main")
-    cli("--check-base-interaction")
+    cli()
     fix = _commit_file(repo, "app.txt", "base interaction fix", "fix")
     assert cli("reply", json.dumps([[3, "fixed", fix, "Corrected the base interaction"]]))["status"] == "convergence_pause"
 
@@ -902,7 +936,8 @@ def test_base_interaction_convergence_decision_routes_to_restart(flow):
     assert len(flow["rounds"]) == 5
 
 
-def test_start_routes_an_interrupted_base_check_to_recovery(flow, monkeypatch):
+@pytest.mark.parametrize(("retry", "reply"), [(False, False), (True, False), (False, True)])
+def test_continue_routes_an_interrupted_base_check_to_recovery(flow, monkeypatch, retry, reply):
     cli = flow["cli"]
     repo = flow["repo"]
     flow["responses"].append([[], []])
@@ -912,6 +947,9 @@ def test_start_routes_an_interrupted_base_check_to_recovery(flow, monkeypatch):
     _git(repo, "commit", "-m", "rename shared contract")
     _git(repo, "switch", "change")
     _git(repo, "rebase", "main")
+    if retry:
+        flow["responses"].append([None])
+        assert cli()["next_action"] == "continue"
 
     def interrupted(**kwargs):
         raise KeyboardInterrupt
@@ -919,13 +957,17 @@ def test_start_routes_an_interrupted_base_check_to_recovery(flow, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(review_suite_arena, "run_receipt_review_step", interrupted)
         with pytest.raises(KeyboardInterrupt):
-            cli("--check-base-interaction")
+            cli()
     assert "round_id" not in flow["state"]()["base_interaction_pending"]
 
     _commit_file(repo, "app.txt", "changed patch", "change the patch")
-    assert cli(raw=True).rstrip().endswith("--check-base-interaction")
-    assert "PR patch changed" in cli("--check-base-interaction", code=2)
+    flow["responses"].append([[], []])
+    if reply:
+        cli("reply", "[]", "--full-suite", "passed", "--ci", "passed")
+    else:
+        cli()
     assert "base_interaction_pending" not in flow["state"]()
+    assert "base_interaction" not in flow["rounds"][-1]["review_scope"]
 
 
 def test_fast_cap_accepts_only_the_head_with_recorded_low_severity_fixes(flow):

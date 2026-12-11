@@ -26,7 +26,7 @@ from review_suite_runtime_bootstrap import launcher_script_path
 from review_suite_core.comments import short_commit_ref
 from review_suite_core.costing import MODEL_PRICING_PER_MILLION
 from review_suite_core.git_reads import refresh_git_reads, with_git_reads
-from review_suite_core.lens_runtime import findings_file_instruction
+from review_suite_core.findings_tool import findings_file_instruction
 from review_suite_core.review_backend import split_review_backend_model
 from review_suite_core.reviewer_runtime import read_reviewer_turn_artifacts
 from review_suite_core.round_store import (
@@ -279,27 +279,14 @@ def terminal_review_result_instruction() -> str:
 def build_correctness_review_contract(
     *, findings_command: str | None = None, receipt_backed: bool = False
 ) -> str:
-    output_instruction = (
-        findings_file_instruction(findings_command)
-        if findings_command
-        else (
-            "If there are no findings, say 'No findings.'\n"
-            f"{terminal_review_result_instruction()}"
-        )
-    )
+    if receipt_backed:
+        return ""
+    if findings_command:
+        return findings_file_instruction(findings_command)
     return (
-        "Prioritize material findings caused or exposed by the diff. Give severity, file and line when available, "
-        "trigger path, expected and actual behavior, and the violated requirement or invariant. "
-        "Trace the trigger from the entry point or caller in the stated deployment and cite code or test evidence. "
-        "Use the repository's data entry map when available. Cite the applicable instruction and line range for repository rules.\n"
-        "Put unsupported scenarios and ambiguous product scope under `Scope questions / suggestions (non-findings)`. "
-        "These questions are non-blocking and have no severity. Do not invent compatibility, fallback, or validation requirements.\n"
-        "Block on concrete reachable material failures of contracts, money, security, or data integrity. "
-        "Suggest the smallest repair that restores the contract. If it needs a broader design, name the tradeoff for the owner to decide. "
-        "Respect explicit product intent. Flag over-validation that rejects valid input or duplicates a guarantee. "
-        "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n"
-        "Skip style-only comments. Report missing coverage only for a concrete reachable regression.\n"
-        f"{'' if receipt_backed else output_instruction}"
+        "Give severity, file and line for each finding when available. "
+        "If there are no findings, say 'No findings.'\n"
+        f"{terminal_review_result_instruction()}"
     )
 
 

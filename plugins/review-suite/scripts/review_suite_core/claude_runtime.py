@@ -40,7 +40,7 @@ def prepare_claude_review_launch(
     output_prefix: str | None = None,
     allow_unsafe_windows_wsl_fallback: bool,
 ) -> CodexReviewLaunch:
-    del title, output_prefix, allow_unsafe_windows_wsl_fallback
+    del title, output_prefix, allow_unsafe_windows_wsl_fallback, tool_name
     if service_tier:
         raise ValueError("service_tier is only supported by the Codex review backend")
     if model not in {"claude-opus-5-5", "claude-sonnet-5-5"}:
@@ -55,7 +55,6 @@ def prepare_claude_review_launch(
             review_root, base, commit_end, label="Claude commit-range review launch"
         )
     stdin_text = _opencode_review_prompt(
-        tool_name=tool_name,
         prompt=prompt,
         base=base,
         commit=commit,

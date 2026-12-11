@@ -356,7 +356,7 @@ def _orchestrator_action(
         if summary["review_ladder"] == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER:
             return {"cmd": _review_command(public_id), "note": "Review only the changed PR patch on this id."}
         if (summary.get("base_interaction") or {}).get("check"):
-            action = {"cmd": _review_command(public_id, extra=("--check-base-interaction",))}
+            action = {"cmd": _review_command(public_id)}
         elif blockers := validation_blockers(state, current_head=current_head):
             action = _orchestrator_validation_blocker_action(public_id, blockers)
         else:

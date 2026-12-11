@@ -34,6 +34,12 @@ FILE_RECORD_SCHEMA = {
     },
     "required": ["severity", "path", "line", "text"],
 }
+FILE_RECORDS_DESCRIPTION = (
+    "Submit one complete array of every actionable P0–P3 finding before final output. "
+    "Pass [] if clean and omit non-blocking scope questions. "
+    "A successful filing is final. If rejected as invalid, correct and resubmit the full array."
+)
+FINAL_PROSE_INSTRUCTION = "End with at most one line of prose."
 FILE_RETRY = "Correct the records and call file again with the full array."
 RESOLVE_RECORD_SCHEMA = {
     "type": "array",
@@ -224,6 +230,15 @@ def submit(turn: Path, name: str, records: list, confirmation: dict | None) -> s
     return f"Accepted {len(records)} records"
 
 
+def findings_file_instruction(command: str) -> str:
+    return (
+        f"File through `{command}`. {FILE_RECORDS_DESCRIPTION} "
+        "Each record has a severity (P0–P3), a file path, a positive integer line, and finding text "
+        "in the fields `severity`, `path`, `line`, and `text`. "
+        f"{FINAL_PROSE_INSTRUCTION}"
+    )
+
+
 def respond(turn: Path, request: dict) -> dict:
     method = request["method"]
     params = request.get("params", {})
@@ -238,10 +253,7 @@ def respond(turn: Path, request: dict) -> dict:
     if method == "tools/list":
         tools = [(
             "file",
-            "Finish reviewing, then submit one complete records array of every actionable P0–P3 finding "
-            "(new regressions only during resolution) before final output. "
-            "Do not leave actionable findings only in prose. Pass [] if clean; omit non-blocking scope questions. "
-            "A successful filing is final; if rejected as invalid, correct and resubmit the full array.",
+            FILE_RECORDS_DESCRIPTION + (" File only new regressions during resolution." if context.exists() else ""),
             FILE_RECORD_SCHEMA,
         )]
         if context.exists():

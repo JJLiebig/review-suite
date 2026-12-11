@@ -72,11 +72,10 @@ def test_published_tools_describe_the_records_for_each_turn(tmp_path):
     assert read_tool["inputSchema"]["required"] == ["operation", "number"]
     assert file_tool["name"] == "file"
     description = file_tool["description"]
-    assert "Finish reviewing, then submit one complete records array of every actionable P0–P3 finding" in description
+    assert "Submit one complete array of every actionable P0–P3 finding" in description
     assert "before final output" in description
-    assert "Do not leave actionable findings only in prose" in description
-    assert "Pass [] if clean; omit non-blocking scope questions" in description
-    assert "A successful filing is final; if rejected as invalid, correct and resubmit the full array" in description
+    assert "Pass [] if clean and omit non-blocking scope questions" in description
+    assert "A successful filing is final. If rejected as invalid, correct and resubmit the full array" in description
     schema = file_tool["inputSchema"]
     assert schema["required"] == ["records"]
     record_schema = schema["properties"]["records"]["items"]
@@ -86,7 +85,7 @@ def test_published_tools_describe_the_records_for_each_turn(tmp_path):
 
     (tmp_path / "confirmation.json").touch()
     _, confirmation_file_tool, resolve_tool = respond(tmp_path, request)["tools"]
-    assert "new regressions only during resolution" in confirmation_file_tool["description"]
+    assert "only new regressions during resolution" in confirmation_file_tool["description"]
     assert resolve_tool["name"] == "resolve"
     assert resolve_tool["inputSchema"]["properties"]["records"]["items"]["type"] == "array"
     for example in ('[[7, "addressed"]]', '[[7, "withdraw"]]', '[[7, "maintain", "reason"]]'):
@@ -266,8 +265,8 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             assert "mcp__findings__resolve" in kwargs["input"]
             assert not _call(turn, "resolve", []).get("isError")
         else:
-            assert "P0, P1, P2, or P3" in kwargs["input"]
-            assert "positive integer" in kwargs["input"]
+            assert "File through `mcp__findings__file`" in kwargs["input"]
+        assert "End with at most one line of prose" in kwargs["input"]
         if submit:
             assert not _call(turn, "file", [finding]).get("isError")
         output = "\n".join(map(json.dumps, [
@@ -444,8 +443,9 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
         assert all("unrelated" not in path.read_text() for path in files)
         assert all(str(path) in kwargs["input"] for path in files)
         assert kwargs["input"].count(global_rules) == (0 if session_id else 1)
-        assert "one complete array of every actionable P0–P3 finding before final output" in kwargs["input"]
-        assert "Do not leave actionable findings only in prose" in kwargs["input"]
+        command_prefix = "findings_" if backend == "opencode" else "mcp__findings__"
+        assert f"File through `{command_prefix}file`" in kwargs["input"]
+        assert "End with at most one line of prose" in kwargs["input"]
         if backend == "opencode":
             assert ("--session" in command) == bool(session_id)
             assert all(command[command.index(str(path)) - 1] == "--file" for path in files)

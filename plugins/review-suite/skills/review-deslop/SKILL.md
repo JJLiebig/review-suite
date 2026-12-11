@@ -13,7 +13,7 @@ Use only for an explicit cleanup pass. Base and deep reviews include one deslop 
 <python> <review-suite-plugin-root>/scripts/review_deslop.py --commit <from-sha> <to-sha> --cd <repo-root>
 ```
 
-Use the installed launcher. Both seven-character and full commit SHAs are accepted.
+Use the installed launcher.
 
 Rules:
 - The wrapper returns structured findings. P0/P1 findings indicate material drift. P2/P3 findings propose simplifications.
