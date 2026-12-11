@@ -224,18 +224,28 @@ def _label(item: Comment) -> str:
     return f"{_location(item)} — {item['text']}"
 
 
-def render_findings_list(ledger: Ledger, *, round_id: str) -> str:
+def render_findings_list(
+    ledger: Ledger, *, round_id: str, include_replied: bool = False,
+) -> str:
+    def render(item: Comment) -> str:
+        if item["status"] == "replied":
+            reply = item["thread"][-1]
+            disposition = f"fixed at {reply['sha']}" if reply["kind"] == "fixed" else "rejected"
+            return f"{_label(item)}\n  Worker {disposition}: {reply['text']}"
+        lines = [_label(item)]
+        for event in item["thread"]:
+            if event["kind"] == "maintain":
+                lines.append(f"  Reviewer: {event['text']}")
+            elif event["kind"] == "decide_accept":
+                lines.append(f"  Caller requires a fix: {event['text']}")
+            elif event["kind"] == "rejected":
+                lines.append(f"  Worker rejected: {event['text']}")
+        return "\n".join(lines)
+
     return "\n".join(
-        "\n".join([
-            _label(item),
-            *(
-                f"  Reviewer: {event['text']}" if event["kind"] == "maintain"
-                else f"  Worker rejected: {event['text']}" if event["kind"] == "rejected"
-                else f"  Caller requires a fix: {event['text']}"
-                for event in item["thread"] if event["kind"] in ("maintain", "decide_accept", "rejected")
-            ),
-        ])
-        for item in _round_items(ledger, round_id) if item["status"] in PENDING | {"deadlock"}
+        render(item) for item in _round_items(ledger, round_id)
+        if item["status"] in PENDING | {"deadlock"}
+        or (include_replied and item["status"] == "replied")
     )
 
 

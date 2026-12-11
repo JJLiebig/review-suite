@@ -20,7 +20,7 @@ from review_suite_local import (
 
 from . import comments, reviewer_runtime
 from .codex_runtime import effective_execution_cwd
-from .cycle_status import _effective_mode
+from .cycle_status import cap_reached
 from .paths import utc_now_iso
 from .round_store import load_round
 from .workflow_state import has_committed_diff, is_ancestor, resolve_ref
@@ -134,10 +134,6 @@ def reply(state, replies, *, root, head, equivalent_head=None):
     if cap_reached(state):
         dispose_capped_replies(record, ledger, replies, head, equivalent_head)
     update_stage(state, record)
-
-
-def cap_reached(state):
-    return _effective_mode(state) == "fast" and state.get("conversation_rounds", 0) >= 2
 
 
 def dispose_capped_replies(record, ledger, replies, head, equivalent_head):
