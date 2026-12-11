@@ -23,13 +23,14 @@ Path rules:
 
 Mode:
 - Omit `--mode` for `base`, the default for ordinary changes.
-- Use `--mode fast` for UI-only, local presentation, and other small, well-tested changes. It runs dual signoff using the configured base model with no Arena or GitHub review; convergence and bounded closure match the other modes.
+- Use `--mode fast` for UI-only, local presentation, and other small, well-tested changes. It runs two correctness reviewers using the configured base model, with a two-round limit.
 - Use `--mode deep` for billing, login/authentication, authorization/security, business-critical systems, database integrity or migrations, concurrency, and similarly critical or high-blast-radius logic.
 - Treat those mappings as risk heuristics. A nominally UI-only change that crosses a trust or data-integrity boundary is not `fast`.
 
 Rules:
 - Run validation relevant to the changed surface before dispatch. Start any required slow checks after dispatch and track their final status. Run a full suite only when repository requirements or reachable effects justify it; record an explicit reason when waiving an unnecessary full-suite or CI gate.
-- Immediately before final correctness signoff, base and deep modes run one bounded pass for frozen-brief conformance and local cleanup. Fast mode currently excludes this pass. Handle or dismiss its output, then close it with `review.py --id <id> --deslop-done`. Accepted edits proceed to final signoff on the new exact head. Cleanup runs once per cycle and does not restart after final-review or GitHub fixes.
+- Base and deep run one deslop reviewer before the single final sign-off. Deslop checks the frozen brief and can propose removing whole mechanisms. The same reviewer confirms every fix, including P0/P1 fixes. Use `--skip-deslop` when creating a cycle to omit the pass. Fast omits deslop and final sign-off.
+- Accepted P0/P1 correctness fixes start a fresh round of the same step, including at final sign-off. Other replies go back to the original reviewer. At the convergence checkpoint, the caller records `CONTINUE`, `REPLAN`, or `RESLICE`. See [recovery](references/recovery.md).
 - Review orchestration expects committed review changes. If `git diff` is non-empty but `base..HEAD` is empty, commit intended changes or stash unrelated worktree changes before rerunning.
 - There is no `--allow-dirty` override.
 - Read `Output:`, then follow the emitted `Action`: run `cmd` when present, or classify the output and run exactly one matching `choices` command.
@@ -40,13 +41,10 @@ Rules:
 - Without an id, use `review.py --status --cd <repo-root>` for branch routing.
 - The default base is the repository's remote default branch. Use `--base <ref>` only as an explicit override.
 - To run under an id you already hold, start with `review.py --id <id> --mode <mode> --cd <repo-root>`. An unused id matching `rvw_[a-z0-9]{8,32}` creates a new cycle under that exact id; repeating the same command resumes it. An id that belongs to another worktree is refused.
-- Resume with `review.py --id <id>`. Once the round finishes, read `review.py findings list --id <id>`.
-- Reply to every pending finding together with `review.py findings reply --id <id> '[[1,"fixed","<commit>","<how>"],[2,"rejected","<why>"]]'`. Commit fixes on the review branch and run relevant validation before replying. Reject invalid findings with the evidence in the reply.
-- Rerun the same id after replying. An accepted P0/P1 fix starts a fresh correctness round. Other replies return to the reviewer who filed the finding.
-- Send a deadlock to the caller with the finding ID, rejection and reviewer response. The caller records their decision with `review.py --id <id> --decide <finding-id> accept|reject --reason "<why>"`.
-- At `convergence_pause`, ask the caller to choose `continue`, `replan`, or `reslice` using `--convergence-decision`. The caller can use `continue` once. Fast mode allows two rounds. Follow the action shown for unresolved findings.
-- Check each finding's trigger path from a data entry point or caller against the diff/repo before accepting or fixing it.
+- Resume with `review.py --id <id>`. Use `review.py findings list --id <id>` to inspect findings. Verify each trigger path, then commit and validate accepted fixes.
+- Reply with `review.py findings reply --id <id> '<JSON array>'`. Each entry is `[id, "fixed", "sha", "what changed"]` or `[id, "rejected", "why"]`. Continue the same review id after replying. Send deadlocks to the caller, who records a decision with `--decide <finding-id> accept|reject --reason "<why>"`.
+- Status reports `MATERIALLY_DRIFTED` while a P0/P1 deslop finding remains open and `CONFORMS` after a completed clean or resolved pass. Deslop disposition counts include caller rejections.
 - After GitHub review returns, record the result on the owning review id: `--github-result clean`, `--github-result findings`, or `--github-result waived --github-note "why"`. Do not start a new ladder for GitHub findings. If GitHub review cannot run, use the deep-review fallback in [review-github](../review-github/SKILL.md).
 - Do not call PR-final/merge-ready until required validation passes. Record full-suite/CI gates as passed or explicitly waived with a reason; follow the emitted validation commands.
 
-For status-only inspection, session recovery, changed-head recovery, closure dismissal, or escalation to deep mode, read [references/recovery.md](references/recovery.md) before acting.
+For status-only inspection, session recovery, changed-head recovery or escalation to deep mode, read [references/recovery.md](references/recovery.md) before acting.

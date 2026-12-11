@@ -22,6 +22,7 @@ from review_suite_runtime_bootstrap import (
 bootstrap_runtime(__file__)
 sys.dont_write_bytecode = _previous_dont_write_bytecode
 
+from review_suite_core.orchestrator_profiles import step_label
 from review_suite_core import (
     AxiArgumentParser,
     DEFAULT_PROGRESS_INTERVAL_SECONDS,
@@ -809,7 +810,7 @@ def _orchestrator_banner_task_name(
 ) -> str:
     name = str(step_name or "").strip()
     if step_position and step_total and step_position > 0 and step_total > 0 and name:
-        return f"review {step_position}/{step_total} {name}"
+        return f"review {step_position}/{step_total} {step_label(name)}"
     return "review"
 
 
@@ -1098,6 +1099,7 @@ def run_orchestrator_review_step(
     step_total: int | None = None,
     on_round_started: Callable[[dict[str, object]], None] | None = None,
     custom_instructions: str | None = None,
+    review_prompt: str | None = None,
 ) -> dict[str, object]:
     if reviewer_count <= 0:
         raise ValueError("reviewer_count must be > 0")
@@ -1116,6 +1118,8 @@ def run_orchestrator_review_step(
             custom_instructions=custom_instructions,
         )
         review_scope, prompt = request.review_scope, request.prompt
+        if review_prompt is not None:
+            prompt = "\n\n".join(part for part in (review_prompt, custom_instructions) if part)
     return run_receipt_review_step(
         lane=lane,
         task_class=task_class,

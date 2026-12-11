@@ -19,7 +19,7 @@ SUPPORTED_SELECTION_REASONS = (
     "explicit_stable",
     "auto_stable_profile",
 )
-SUPPORTED_STEP_KINDS = ("review", "arena")
+SUPPORTED_STEP_KINDS = ("review", "arena", "deslop")
 SUPPORTED_ARENA_LANES = ("review_base", "review_deep")
 SUPPORTED_ARENA_TASK_CLASSES = ("base_review", "deep_review")
 ARENA_LANES_BY_TASK_CLASS = {
@@ -63,6 +63,14 @@ class OrchestratorProfileResolution:
     @property
     def steps(self) -> tuple[OrchestratorProfileStep, ...]:
         return self.profile.steps
+
+
+def step_label(name: str) -> str:
+    return {
+        "base-signoff": "base review",
+        "deep-signoff": "deep review",
+        "final-signoff": "final sign-off",
+    }.get(name, name)
 
 
 def _non_empty_text(value: Any, *, field: str) -> str:

@@ -6,7 +6,6 @@ import json
 import re
 import subprocess
 import sys
-from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -55,6 +54,8 @@ from review_suite_core.orchestrator_profiles import (
 from review_suite_core.review_backend import split_review_backend_model
 from review_suite_core.review_branch_status import cmd_status as cmd_branch_status
 from review_suite_core.cycle_status import (
+    _current_label,
+    deslop_status,
     _mode_label,
     _public_convergence,
     _short_sha,
@@ -86,12 +87,8 @@ from review_suite_core.orchestrator_state import (
     STAGE_RETRY_REQUESTED,
     STAGE_REVIEW_GREEN,
     STAGE_ABORTED,
-    DESLOP_STATUS_DONE,
-    DESLOP_STATUS_CLOSED,
-    DESLOP_STATUS_SKIPPED,
     can_advance_or_anchor,
     create_cycle,
-    mark_deslop_closed,
     mark_latest_profile_step_rerun_needed,
     ORCHESTRATOR_STATE_SCHEMA_VERSION,
     queue_fresh_round,
@@ -219,7 +216,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--full-suite", choices=CLI_VALIDATION_STATUSES)
     parser.add_argument("--ci", choices=CLI_VALIDATION_STATUSES)
     parser.add_argument("--validation-note")
-    parser.add_argument("--deslop-done", action="store_true")
     parser.add_argument(
         "--status",
         action="store_true",
@@ -276,9 +272,6 @@ def _github_result_command(
         public_id, "--github-result", result, *extra, state_dir=state_dir
     )
 
-
-def _deslop_done_command(public_id: str, *, state_dir: Path) -> str:
-    return _review_command(public_id, "--deslop-done", state_dir=state_dir)
 
 
 def _arena_grade_command(
@@ -805,7 +798,6 @@ def _has_id_action(args: argparse.Namespace) -> bool:
         or args.github_result
         or args.github_note
         or _has_validation_status(args)
-        or args.deslop_done
         or args.show_findings
         or args.show_status
     )
@@ -861,7 +853,7 @@ def _reject_id_creation_args(args: argparse.Namespace, state: dict[str, Any]) ->
             ),
             (
                 "skip-deslop",
-                args.skip_deslop and not _cycle_cli_skips_deslop(state),
+                args.skip_deslop and not bool(state.get("skip_deslop")),
             ),
         )
         if changed
@@ -1062,15 +1054,6 @@ def _show_findings(state: dict[str, Any], *, state_dir: Path) -> int:
     if state["stage"] in conversation.STAGES:
         return _list_findings(state, state_dir=state_dir)
     public_id = str(state.get("public_id") or "").strip()
-    closure_findings = str(
-        dict(state.get("deslop") or {}).get("findings") or ""
-    ).strip()
-    if closure_findings and _deslop_is_open(state):
-        write_text(f"review: {public_id}")
-        write_text("")
-        write_text("Output:")
-        write_text(closure_findings)
-        return 0
     candidates = _output_round_candidates(state)
     if not candidates:
         write_text(f"review: {public_id}")
@@ -1157,8 +1140,6 @@ def _next_action_label(summary: dict[str, Any], action: dict[str, Any] | None) -
         return "github_review"
     if "--full-suite" in command or "--ci" in command:
         return "validation"
-    if "--deslop-done" in command:
-        return "deslop_done"
     if "--restart-brief" in command:
         return "restart_brief"
     return "continue"
@@ -1247,8 +1228,6 @@ def _identity_head(state: dict[str, Any]) -> str | None:
 
 
 def _base_drift_reviewed_head(state: dict[str, Any]) -> str | None:
-    if _deslop_is_open(state):
-        return str(dict(state.get("deslop") or {}).get("reviewed_head") or "") or None
     pending = dict(state.get("pending_action") or {})
     pending_round = _round_by_id(state, str(pending.get("round_id") or "").strip())
     reviewed_head = str(pending_round.get("reviewed_head") or "").strip()
@@ -1402,39 +1381,6 @@ def _resume_progress(
     state: dict[str, Any], *, state_dir: Path | None = None
 ) -> dict[str, Any]:
     stage = state.get("stage")
-    if stage == STAGE_CREATED and dict(state.get("deslop") or {}).get("status") in {
-        DESLOP_STATUS_DONE,
-        DESLOP_STATUS_CLOSED,
-    }:
-        identity = _current_cycle_identity_if_compatible(state)
-        if identity and identity["head"] != dict(state.get("identity") or {}).get(
-            "head"
-        ):
-            cleanup_head = str(
-                dict(state.get("deslop") or {}).get("reviewed_head") or ""
-            )
-            from review_suite_core.patch_identity import acceptance
-            unchanged_patch = bool(acceptance(state, identity["head"]))
-            fixes_applied = _is_material_fix_head(
-                state, head=identity["head"], reviewed_head=cleanup_head
-            ) and not unchanged_patch
-            state = _with_current_identity(
-                state,
-                head=identity["head"],
-                merge_base_head=identity["merge_base"],
-                base_drift=identity.get("base_drift"),
-            )
-            state = _with_equivalent_base_drift_review_head(
-                state, identity.get("base_drift")
-            )
-            state["validation"] = {
-                key: "unknown"
-                for key in ("focused", "full_suite", "ci", "review_green")
-            }
-            if _deslop_is_open(state) and fixes_applied:
-                return mark_deslop_closed(state, fixes_applied=True)
-            return state
-        return state
     if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         from review_suite_core.patch_identity import acceptance, record_acceptance
         live = _current_cycle_identity_if_compatible(state)
@@ -1515,7 +1461,10 @@ def _apply_profile_resolution(state: dict[str, Any], resolution: Any) -> dict[st
         return payload
 
     state["review_plan"] = {
-        "steps": [step_payload(step) for step in resolution.steps],
+        "steps": [
+            step_payload(step) for step in resolution.steps
+            if step.kind != "deslop" or not state.get("skip_deslop")
+        ],
     }
     return state
 
@@ -1563,13 +1512,6 @@ def _with_equivalent_base_drift_review_head(
     accepted = acceptance(state, str(head))
     return {**state, "accepted_review": accepted} if accepted else state
 
-
-def _cycle_cli_skips_deslop(state: dict[str, Any]) -> bool:
-    deslop = dict(state.get("deslop") or {})
-    if str(deslop.get("status") or "").strip() != DESLOP_STATUS_SKIPPED:
-        return False
-    source = str(deslop.get("source") or "cli").strip()
-    return source == "cli"
 
 
 def _green_cycle_needs_current_head_signoff(
@@ -1687,7 +1629,7 @@ def _compatible_continuation_cycle(
         )
         if state_arena_enabled != arena_enabled and not decision_pending:
             continue
-        if _cycle_cli_skips_deslop(state) != bool(skip_deslop) and not decision_pending:
+        if bool(state.get("skip_deslop")) != bool(skip_deslop) and not decision_pending:
             continue
         match_kind = _continuation_head_match_kind(
             state, head=head
@@ -1839,8 +1781,6 @@ def _create_or_resume_cycle(
         effective_mode=resolution.effective_mode,
         selection=resolution.requested_selection,
         effective_selection=resolution.effective_selection,
-        deslop_enabled=not skip_deslop,
-        deslop_skip_source="cli" if skip_deslop else None,
         cycle_token=",".join(
             token
             for token, enabled in (
@@ -1864,6 +1804,8 @@ def _create_or_resume_cycle(
         _reject_model_override_on_existing(model_override, existing)
         _reject_review_brief_replacement(existing, args.review_brief)
         return _apply_runtime_options(existing, args)
+    if skip_deslop:
+        state["skip_deslop"] = True
     state = _apply_profile_resolution(state, resolution)
     if arena_disabled:
         state["arena_disabled"] = "cli" if args.no_arena else "repository"
@@ -1968,13 +1910,6 @@ def _create_successor_cycle(
     resolution = resolve_orchestrator_profile(
         config, mode=target_mode, selection=selection
     )
-    source_deslop = dict(state.get("deslop") or {})
-    source_skipped_deslop = _cycle_cli_skips_deslop(state)
-    deslop_skip_source = (
-        str(source_deslop.get("source") or "cli").strip()
-        if source_skipped_deslop
-        else None
-    )
     restart_token = (
         f"{state.get('cycle_key')}:{target_mode}"
         if kind == "mode-restart"
@@ -1990,8 +1925,6 @@ def _create_successor_cycle(
         effective_mode=resolution.effective_mode,
         selection=resolution.requested_selection,
         effective_selection=resolution.effective_selection,
-        deslop_enabled=not source_skipped_deslop,
-        deslop_skip_source=deslop_skip_source,
         restart_token=restart_token,
         review_brief=review_brief,
     )
@@ -2020,6 +1953,8 @@ def _create_successor_cycle(
             "kind": kind,
         }
     )
+    if state.get("skip_deslop"):
+        replacement["skip_deslop"] = True
     return _apply_profile_resolution(replacement, resolution), False
 
 
@@ -2052,7 +1987,7 @@ def _reserve_successor_cycle(
         source=superseding_cycle(state, mode=target_mode, reason=reason, kind=kind),
         successor=replacement,
     )
-    if state.get("schema_version") == ORCHESTRATOR_STATE_SCHEMA_VERSION:
+    if "comments" in state:
         root = cwd_path_from_normalized(state["identity"]["cwd"])
         for record in state["rounds"]:
             if record.get("round_state_dir"):
@@ -2090,26 +2025,8 @@ def _restart_cycle(
 def _restart_review_brief(
     state: dict[str, Any], *, state_dir: Path, **kwargs: Any
 ) -> dict[str, Any]:
-    with _lock_brief_source(state, state_dir=state_dir) as current:
-        replacement = _reserve_review_brief_restart(current, state_dir=state_dir, **kwargs)
+    replacement = _reserve_review_brief_restart(state, state_dir=state_dir, **kwargs)
     return _resume_reserved_successor(replacement, state_dir=state_dir)
-
-
-@contextmanager
-def _lock_brief_source(
-    state: dict[str, Any], *, state_dir: Path,
-) -> Iterator[dict[str, Any]]:
-    cycle_key = state["cycle_key"]
-    try:
-        with orchestrator_store_lock(
-            state_dir=state_dir, name=f"cleanup-{cycle_key}", timeout_seconds=1,
-        ):
-            current = load_cycle_by_key(state_dir, cycle_key) or state
-            yield _copy_runtime_options(current, state)
-    except TimeoutError as exc:
-        raise ValueError(
-            "cannot replace the review brief while the review state is busy. Wait for the active command to finish."
-        ) from exc
 
 
 def _reserve_review_brief_restart(
@@ -2123,6 +2040,8 @@ def _reserve_review_brief_restart(
         raise ValueError("--restart-brief cannot be blank")
     if state.get("stage") == "convergence_pause":
         raise ValueError("Record a convergence decision before restarting the review brief")
+    if state.get("stage") == "deadlock":
+        raise ValueError("Resolve deadlocked findings before replacing the brief")
     if state.get("stage") in conversation.STAGES and comments.has_open_p1(state["comments"]):
         raise ValueError("Resolve blocking findings or restart in a stricter mode before replacing the brief")
     current_brief = state.get("review_brief")
@@ -2231,7 +2150,7 @@ def _link_github_fallback(args: argparse.Namespace) -> int:
         raise ValueError("--link-github-fallback requires a different review id")
     state_dir, state = _load_cycle_and_state_dir(Path(default_state_dir()).resolve(strict=False), args.id)
     _reject_id_creation_args(args, state)
-    with _lock_brief_source(state, state_dir=state_dir) as current:
+    with _lock_cycle(state_dir, state) as current:
         redirect = current.get("superseded_by") or {}
         if not redirect:
             chain = _check_github_fallback(current, state_dir=state_dir, fallback_id=fallback_id)
@@ -2674,25 +2593,10 @@ def _github_pending_head_change_identity(
         }
     head = str(identity.get("head") or "").strip()
     current_merge_base = str(identity.get("merge_base") or "").strip()
-    deslop = dict(state.get("deslop") or {})
-    signoff_head = str(
-        dict(state.get("review_heads") or {}).get("last_reviewed_head")
-        or dict(state.get("identity") or {}).get("head")
-        or ""
-    ).strip()
     from review_suite_core.patch_identity import acceptance
     if acceptance(state, head):
         return None
     if str(dict(state.get("identity") or {}).get("merge_base") or "") != current_merge_base:
-        return identity
-    terminal = _github_review_status(state) in {"clean", "waived"}
-    if (
-        str(deslop.get("status") or "").strip() != DESLOP_STATUS_SKIPPED or terminal
-    ) and (
-        signoff_head != head
-        or str(dict(state.get("identity") or {}).get("merge_base") or "").strip()
-        != current_merge_base
-    ):
         return identity
     if bool(dict(identity.get("base_drift") or {}).get("patch_equivalent")):
         return None
@@ -2719,49 +2623,6 @@ def _github_terminal_action(
     return None
 
 
-def _deslop_is_open(state: dict[str, Any]) -> bool:
-    deslop = dict(state.get("deslop") or {})
-    return (
-        bool(deslop.get("tracked"))
-        and str(deslop.get("status") or "").strip() == DESLOP_STATUS_DONE
-    )
-
-
-def _with_deslop_done_action(
-    state: dict[str, Any],
-    action: dict[str, Any] | None,
-    public_id: str,
-    *,
-    state_dir: Path,
-) -> dict[str, Any] | None:
-    if not _deslop_is_open(state):
-        return action
-    deslop = dict(state.get("deslop") or {})
-    if deslop.get("conformance") == "MATERIALLY_DRIFTED":
-        return {
-            "choices": {
-                "revise": _review_command(public_id, state_dir=state_dir),
-                "dismiss": _review_command(
-                    public_id,
-                    "--deslop-done",
-                    "--reason",
-                    "<why the findings are dismissed>",
-                    state_dir=state_dir,
-                ),
-            },
-            "note": "Revise valid findings and commit before rerunning, or dismiss them with a reason.",
-        }
-    findings = deslop.get("decision") == "findings"
-    return {
-        "cmd": _deslop_done_command(public_id, state_dir=state_dir),
-        "note": (
-            "Address or dismiss the closure findings, then acknowledge the exact-head result."
-            if findings
-            else "Acknowledge the exact-head closure before continuing."
-        ),
-    }
-
-
 def _action_payload(
     state: dict[str, Any], *, state_dir: Path, summary: dict[str, Any] | None = None,
     recorded: bool = False,
@@ -2769,7 +2630,7 @@ def _action_payload(
     public_id = str(state.get("public_id") or "").strip()
     action: dict[str, Any] | None = None
     stage = state.get("stage")
-    if state.get("schema_version") == 1 and stage not in {STAGE_ABORTED, STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
+    if state.get("schema_version") != ORCHESTRATOR_STATE_SCHEMA_VERSION and stage not in {STAGE_ABORTED, STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         return {
             "cmd": _review_command(public_id, "--restart-brief", "MARKDOWN", "--reason", "REASON", state_dir=state_dir),
             "note": "Restart this review under the current workflow.",
@@ -2803,16 +2664,12 @@ def _action_payload(
                 "cmd": _review_command(replacement_id, state_dir=state_dir),
                 "note": f"Review {public_id} was superseded by {replacement_id}.",
             }
-            return _with_deslop_done_action(
-                state, action, public_id, state_dir=state_dir
-            )
+            return action
     arena_recovery = None if recorded else _arena_recovery_action(
         state, state_dir=state_dir, public_id=public_id
     )
     if arena_recovery:
-        return _with_deslop_done_action(
-            state, arena_recovery, public_id, state_dir=state_dir
-        )
+        return arena_recovery
     if stage == STAGE_DECISION_PENDING:
         if state.get("base_interaction_pending") and conversation.cap_reached(state):
             return _fast_cap_action(public_id, state_dir=state_dir)
@@ -2820,9 +2677,7 @@ def _action_payload(
             state, state_dir=state_dir, public_id=public_id
         )
         if blocked_action:
-            return _with_deslop_done_action(
-                state, blocked_action, public_id, state_dir=state_dir
-            )
+            return blocked_action
         grade = _arena_grade_command(state, state_dir=state_dir)
         if grade:
             action = {
@@ -2830,9 +2685,7 @@ def _action_payload(
                 "note": "Grade the arena round, then rerun this review id to continue.",
                 "next": _review_command(public_id, state_dir=state_dir),
             }
-            return _with_deslop_done_action(
-                state, action, public_id, state_dir=state_dir
-            )
+            return action
         return {"cmd": _review_command(public_id, state_dir=state_dir)}
     if stage in conversation.STAGES:
         return _findings_action(state, state_dir=state_dir)
@@ -2845,17 +2698,8 @@ def _action_payload(
         return _fast_cap_action(public_id, state_dir=state_dir)
     if stage == STAGE_CREATED:
         action = {"cmd": _review_command(public_id, state_dir=state_dir)}
-        return _with_deslop_done_action(state, action, public_id, state_dir=state_dir)
+        return action
     if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
-        deslop = dict(state.get("deslop") or {})
-        if bool(deslop.get("tracked")) and str(deslop.get("status") or "") in {
-            "tracked",
-            "failed",
-        }:
-            return {
-                "cmd": _review_command(public_id, state_dir=state_dir),
-                "note": "Run the bounded exact-head closure before handoff.",
-            }
         if recorded:
             # The read already classified the stored record. Build only the
             # corresponding command, with the recorded validation head.
@@ -2867,7 +2711,7 @@ def _action_payload(
                 action = _github_terminal_action(state, public_id, state_dir=state_dir, current_head=recorded_head)
             elif next_action == "continue":
                 action = {"cmd": _review_command(public_id, state_dir=state_dir)}
-            return _with_deslop_done_action(state, action, public_id, state_dir=state_dir)
+            return action
         if summary is None:
             summary = review_ladder_summary(state, current_head=_identity_head(state))
         if summary.get("review_ladder") == "invalidated":
@@ -2887,13 +2731,8 @@ def _action_payload(
             action = None
         else:
             action = _github_handoff_action(state, state_dir=state_dir)
-        return _with_deslop_done_action(state, action, public_id, state_dir=state_dir)
-    return _with_deslop_done_action(
-        state,
-        {"cmd": _review_command(public_id, state_dir=state_dir)},
-        public_id,
-        state_dir=state_dir,
-    )
+        return action
+    return {"cmd": _review_command(public_id, state_dir=state_dir)}
 
 
 def _render(state: dict[str, Any], *, state_dir: Path) -> None:
@@ -2912,12 +2751,9 @@ def _render(state: dict[str, Any], *, state_dir: Path) -> None:
     github_status = str(github_review.get("status") or "").strip()
     if github_status and github_status != "unknown":
         payload["github_review"] = github_status
-    if conformance := str(
-        dict(state.get("deslop") or {}).get("conformance") or ""
-    ).strip():
-        payload["conformance"] = conformance
-    if reason := dict(state.get("deslop") or {}).get("dismissal_reason"):
-        payload["closure_dismissal_reason"] = reason
+    payload.update(deslop_status(state))
+    if current := _current_label(state):
+        payload["current"] = current
     if state.get("stage") in conversation.STAGES:
         payload["status"] = state["stage"]
     if convergence := _public_convergence(state):
@@ -2930,9 +2766,6 @@ def _render(state: dict[str, Any], *, state_dir: Path) -> None:
 def _require_local_green_for_github_review(state: dict[str, Any]) -> None:
     if state.get("stage") not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         raise ValueError("--github-review requires local green review state")
-    if bool(dict(state.get("deslop") or {}).get("tracked")):
-        raise ValueError("--github-review requires completed exact-head closure")
-
 
 def _github_review_subprocess_command(
     state: dict[str, Any], *, state_dir: Path, force: bool
@@ -3240,7 +3073,6 @@ def main() -> int:
                 or args.full_suite
                 or args.ci
                 or args.validation_note
-                or args.deslop_done
                 or args.skip_deslop
                 or args.review_brief
                 or args.model
@@ -3274,28 +3106,10 @@ def main() -> int:
         if args.reason and not (
             args.restart_mode
             or has_restart_brief
-            or args.deslop_done
             or args.decide
         ):
             raise ValueError(
-                "--reason requires --restart-mode, --restart-brief, --deslop-done, or --decide"
-            )
-        if args.deslop_done and not args.id:
-            raise ValueError("--deslop-done requires --id")
-        if args.deslop_done and (
-            args.restart_mode
-            or has_restart_brief
-            or args.github_review
-            or args.github_force
-            or args.github_result
-            or args.github_note
-            or has_validation_status
-            or args.show_findings
-            or args.show_status
-        ):
-            raise ValueError(
-                "--deslop-done cannot be combined with restart, decisions, GitHub review, GitHub results, "
-                "GitHub notes, validation status flags, show-findings, or show-status"
+                "--reason requires --restart-mode, --restart-brief, or --decide"
             )
         if args.restart_mode and (
             has_restart_brief
@@ -3419,20 +3233,6 @@ def main() -> int:
                 )
                 if str(args.convergence_decision).upper() == "CONTINUE":
                     state = _resume_progress(state, state_dir=state_dir)
-                saved = save_cycle(state_dir, state)
-                _render(saved, state_dir=state_dir)
-                return 0
-            if args.deslop_done:
-                resumed = _resume_progress(state, state_dir=state_dir)
-                if resumed != state:
-                    saved = save_cycle(state_dir, resumed)
-                    _render(saved, state_dir=state_dir)
-                    return 0
-                if _current_cycle_identity_if_compatible(state) is None:
-                    raise ValueError(
-                        "--deslop-done requires the exact clean branch, HEAD, and merge-base"
-                    )
-                state = mark_deslop_closed(state, reason=args.reason)
                 saved = save_cycle(state_dir, state)
                 _render(saved, state_dir=state_dir)
                 return 0

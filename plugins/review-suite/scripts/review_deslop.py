@@ -7,7 +7,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,27 +23,23 @@ sys.dont_write_bytecode = _previous_dont_write_bytecode
 
 from review_suite_core import (
     AxiArgumentParser,
-    DEFAULT_PROGRESS_INTERVAL_SECONDS,
-    DEFAULT_TIMEOUT_SECONDS,
     effective_base_ref,
     emit_error,
-    emit_result,
+    emit_toon,
     format_command,
     lens_model_config,
     resolve_repo_root,
     resolve_ref,
-    run_codex,
-    run_codex_review,
     validated_linear_review_range,
-    write_text,
 )
 from review_suite_local import ensure_clean_git_worktree
 from review_suite_core.config import override_model_config
-from review_suite_core.cycle_store import CYCLE_KEY_RE
-from review_suite_core.lens_runtime import findings_file_instruction
+from review_suite_core.comments import BLOCKING
+from review_suite_core.reviewer_runtime import (
+    ReviewerTurnError, close_reviewer_session, run_reviewer_turn,
+)
 from review_suite_core.model_labels import SUPPORTED_REASONING_EFFORTS
-from review_suite_core.orchestrator_store import load_cycle_by_key, orchestrator_store_lock
-from review_suite_core.review_backend import split_review_backend_model
+from review_suite_core.workflow_state import merge_base
 
 STATIC_CLEANUP_LIMIT = 20
 STATIC_CLEANUP_MIN_CONFIDENCE = 90
@@ -54,17 +49,6 @@ VULTURE_OUTPUT_RE = re.compile(
 )
 DIFF_FILE_RE = re.compile(r"^\+\+\+ b/(?P<path>.+)$")
 DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(?P<start>\d+)(?:,(?P<count>\d+))? @@")
-UNUSABLE_REVIEW_MARKERS = (
-    "could not inspect",
-    "couldn't inspect",
-    "couldn't perform the review",
-    "cannot inspect",
-    "local process execution is blocked",
-    "powershell and node repl failed",
-    "windows sandbox failed",
-    "spawn setup refresh",
-    "no mcp workspace resource",
-)
 
 
 @dataclass(frozen=True)
@@ -97,8 +81,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--reasoning", choices=sorted(SUPPORTED_REASONING_EFFORTS), help=argparse.SUPPRESS
     )
     parser.add_argument("--wsl", action="store_true")
-    parser.add_argument("--output-only", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--orchestrator-cycle", nargs=2, help=argparse.SUPPRESS)
     return parser
 
 
@@ -122,12 +104,11 @@ def normalize_commit_spec(
 
 def build_prompt(
     *,
-    base: str | None,
-    commit: str | None,
-    commit_end: str | None,
-    focus: str | None,
+    base: str | None = None,
+    commit: str | None = None,
+    commit_end: str | None = None,
+    focus: str | None = None,
     review_brief: str | None = None,
-    findings_command: str | None = None,
 ) -> str:
     focus_block = (
         f"\nPay extra attention to this focus area:\n- {focus.strip()}\n"
@@ -152,12 +133,6 @@ def build_prompt(
         f"Compare the implementation with the frozen review brief:\n<review_brief>\n{review_brief.strip()}\n</review_brief>\n"
         if review_brief else ""
     )
-    conformance = (
-        brief
-        + "Report CONFORMS unless the implementation materially changes the brief's goal or constraints; otherwise report MATERIALLY_DRIFTED.\n\n"
-        if review_brief
-        else "No frozen review brief is available; report NOT_APPLICABLE for conformance.\n\n"
-    )
     cleanup = (
         "Is this change over-engineered or carrying garbage or slop? Identify concrete cuts, including entire mechanisms "
         "or simpler ownership, that still meet the brief and preserve required behavior. "
@@ -165,18 +140,10 @@ def build_prompt(
         "For over-validation, name the valid input it rejects from its entry point or the guarantee it duplicates. "
         "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n"
     )
-    if findings_command:
-        return (
-            target_block + brief + cleanup + focus_block + "\n"
-            + findings_file_instruction(findings_command)
-        )
     return (
-        target_block + conformance + cleanup + focus_block
-        + "\nOne line per cleanup finding: `<file>:L<line>: <tag>: <what to cut>. <replacement>.` "
-        + "Tags: `delete` dead code, `stdlib` standard library, `native` platform replacements, "
-        + "`yagni` speculative machinery, `shrink` simpler implementation, `overcheck` excessive checks.\n"
-        + "Begin with exactly `Conformance: CONFORMS`, `Conformance: MATERIALLY_DRIFTED`, or `Conformance: NOT_APPLICABLE`.\n"
-        + "Finish with exactly `Review decision: clean` or `Review decision: findings`."
+        target_block + brief + cleanup + focus_block
+        + "\nFile P0/P1 only for material drift from the frozen brief or required behavior. "
+        "File useful simplification cuts that preserve required behavior as P2/P3."
     )
 
 
@@ -412,15 +379,6 @@ def _parse_static_cleanup_output(
     return suggestions
 
 
-def _render_static_cleanup_items(
-    suggestions: list[StaticCleanupSuggestion],
-) -> list[str]:
-    return [
-        f"Low - {suggestion.path}:{suggestion.line} - {suggestion.message}. Fix: {_static_cleanup_fix_suggestion(suggestion.message)}"
-        for suggestion in suggestions[:STATIC_CLEANUP_LIMIT]
-    ]
-
-
 def _static_cleanup_fix_suggestion(message: str) -> str:
     lowered = message.lower()
     if "unused import" in lowered:
@@ -432,216 +390,77 @@ def _static_cleanup_fix_suggestion(message: str) -> str:
     return "Remove the unused code if it is not required."
 
 
-def _render_static_cleanup_section(suggestions: list[StaticCleanupSuggestion]) -> str:
-    items = _render_static_cleanup_items(suggestions)
-    if not items:
-        return ""
-    return "Static cleanup suggestions:\n" + "\n".join(f"- {item}" for item in items)
-
-
-def _with_static_cleanup_output(
-    result: dict[str, object], suggestions: list[StaticCleanupSuggestion]
-) -> dict[str, object]:
-    section = _render_static_cleanup_section(suggestions)
-    if not section or _result_returncode(result) != 0:
-        return result
-    body = str(result.get("final_message") or "").strip()
-    if not body:
-        return result
-    protocol_decision = _deslop_protocol_decision(result)
-    conformance = ""
-    if protocol_decision:
-        conformance, _, body = body.partition("\n")
-        body = body.rpartition("\n")[0].strip()
-    elif _deslop_output_clean(result) and "conformance:" not in body.lower():
-        body = "No reviewer findings."
-    prefix = f"{conformance}\n\n" if conformance else ""
-    body = f"{prefix}{section}\n\nDeslop Results:\n{body}\nReview decision: findings"
-    return {**result, "final_message": body}
-
-
-def _review_output_text(result: dict[str, object]) -> str:
-    return "\n".join(
-        str(result.get(key) or "") for key in ("final_message", "stdout", "stderr")
-    )
-
-
-def _deslop_output_unusable(result: dict[str, object]) -> bool:
-    text = (
-        _review_output_text(result)
-        .lower()
-        .replace(chr(0x2019), "'")
-        .replace(chr(0xFFFD), "'")
-    )
-    return any(marker in text for marker in UNUSABLE_REVIEW_MARKERS)
-
-
-def _deslop_protocol_decision(result: dict[str, object]) -> str | None:
-    lines = [
-        line.strip()
-        for line in str(result.get("final_message") or "").splitlines()
-        if line.strip()
-    ]
-    conformance_lines = [line for line in lines if line.startswith("Conformance: ")]
-    decision_lines = [line for line in lines if line.startswith("Review decision: ")]
-    if lines[:1] != conformance_lines or len(decision_lines) != 1:
-        return None
-    if conformance_lines[0].removeprefix("Conformance: ") not in {
-        "CONFORMS",
-        "MATERIALLY_DRIFTED",
-        "NOT_APPLICABLE",
-    }:
-        return None
-    decision = decision_lines[0].removeprefix("Review decision: ")
-    if decision not in {"clean", "findings"} or lines[-1] != decision_lines[0]:
-        return None
-    return decision
-
-
-def _deslop_output_clean(result: dict[str, object]) -> bool:
-    text = (
-        _review_output_text(result).replace(chr(0x2019), "'").replace(chr(0xFFFD), "'")
-    )
-    compact = " ".join(text.lower().split()).rstrip(".")
-    return _deslop_protocol_decision(result) == "clean" or compact in {
-        "no findings",
-        "no concrete findings",
-    }
-
-
-def _with_effective_returncode(result: dict[str, object]) -> dict[str, object]:
-    if result.get("timed_out"):
-        return {**result, "returncode": int(result.get("returncode") or 1)}
-    if _deslop_protocol_decision(result):
-        return {**result, "returncode": 0}
-    if _deslop_output_unusable(result):
-        return {**result, "returncode": int(result.get("returncode") or 1)}
-    if _deslop_output_clean(result):
-        return {**result, "returncode": 0}
-    return result
-
-
-def _result_returncode(result: dict[str, object]) -> int:
-    value = result.get("returncode")
-    if value is None:
-        return 1
-    return int(value)
-
-
-def emit_output_only(*, tool_name: str, result: dict[str, object]) -> int:
-    result = _with_effective_returncode(result)
-    returncode = _result_returncode(result)
-    body = str(result.get("final_message") or "").strip()
-    if not body and returncode != 0:
-        body = (
-            f"{tool_name} run timed out"
-            if result.get("timed_out")
-            else f"{tool_name} run failed"
-        )
-    if body:
-        write_text(body)
-    return returncode
-
-
 def main() -> int:
     parser = build_parser()
-    cleanup_ownership = ExitStack()
     try:
         args = parser.parse_args()
-        if args.orchestrator_cycle:
-            state_dir_text, cycle_key = args.orchestrator_cycle
-            if not CYCLE_KEY_RE.fullmatch(cycle_key):
-                raise ValueError("invalid review cycle key")
-            state_dir = Path(state_dir_text)
-            # Own the cycle during review even if the parent launcher is interrupted.
-            cleanup_ownership.enter_context(orchestrator_store_lock(
-                state_dir=state_dir, name=f"cleanup-{cycle_key}", timeout_seconds=0,
-            ))
-            current = load_cycle_by_key(state_dir, cycle_key) or {}
-            if successor := (current.get("superseded_by") or {}).get("review"):
-                raise ValueError(f"review cycle was superseded. Continue with {successor}.")
         commit, commit_end = normalize_commit_spec(args.commit)
         if commit and args.base is not None:
             raise ValueError("use either --base or --commit")
         review_root = resolve_repo_root(args.cd)
-        model_config = override_model_config(
+        model = override_model_config(
             lens_model_config("review-deslop"),
             {"model": args.model, "reasoning": args.reasoning},
         )
-        if commit and commit_end:
+        if commit_end:
             validated_linear_review_range(
-                review_root,
-                commit,
-                commit_end,
-                label="commit-range deslop review",
+                review_root, commit, commit_end, label="commit-range deslop review"
             )
+        base = None if commit else str(effective_base_ref(review_root, args.base)["base"])
+        if base or commit_end:
             ensure_clean_git_worktree(review_root)
-            prompt_base = None
-        elif commit:
-            prompt_base = None
-        else:
-            prompt_base = str(effective_base_ref(review_root, args.base)["base"])
-            ensure_clean_git_worktree(review_root)
-        static_scan = _start_static_cleanup_scan(
-            review_root=review_root,
-            base=prompt_base,
-            commit=commit,
-            commit_end=commit_end,
-        )
-        prompt = build_prompt(
-            base=prompt_base,
-            commit=commit,
-            commit_end=commit_end,
-            focus=args.focus,
-            review_brief=args.review_brief,
+        scan = _start_static_cleanup_scan(
+            review_root=review_root, base=base, commit=commit, commit_end=commit_end,
         )
         try:
-            runner = run_codex
-            review_scope = {}
-            if split_review_backend_model(model_config.model)[0] != "codex":
-                runner = run_codex_review
-                review_scope = {
-                    "title": "review-deslop",
-                    "base": commit if commit_end else prompt_base,
-                    "commit": None if commit_end else commit,
-                    "commit_end": commit_end,
+            with tempfile.TemporaryDirectory(prefix="review-deslop-") as directory:
+                session = {
+                    "slot_dir": Path(directory) / "session",
+                    "review_root": review_root,
+                    "model": model.model,
                 }
-            result = runner(
-                tool_name="review-deslop",
-                prompt=prompt,
-                model=model_config.model,
-                reasoning_effort=model_config.reasoning_effort,
-                service_tier=model_config.service_tier,
-                review_root=review_root,
-                progress_interval_seconds=DEFAULT_PROGRESS_INTERVAL_SECONDS,
-                timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
-                allow_unsafe_windows_wsl_fallback=bool(args.wsl),
-                **review_scope,
-            )
-            result = _with_effective_returncode(result)
-            if static_scan is not None:
-                static_suggestions = _collect_static_cleanup_scan(static_scan)
-                static_scan = None
-                result = _with_static_cleanup_output(result, static_suggestions)
+                result = run_reviewer_turn(
+                    **session,
+                    base=merge_base(review_root, base, "HEAD") if base else commit if commit_end else None,
+                    commit=None if commit_end else commit,
+                    commit_end=commit_end or ("HEAD" if base else None),
+                    prompt=build_prompt(
+                        base=base, commit=commit, commit_end=commit_end,
+                        focus=args.focus, review_brief=args.review_brief,
+                    ),
+                    reasoning_effort=model.reasoning_effort,
+                    service_tier=model.service_tier,
+                    allow_unsafe_windows_wsl_fallback=bool(args.wsl),
+                )
+                close_reviewer_session(**session, session_id=result["session_id"])
+            findings = result["submissions"]["file"]
+            if scan is not None:
+                suggestions = _collect_static_cleanup_scan(scan)
+                scan = None
+                findings += [
+                    {
+                        "severity": "P2",
+                        "path": item.path,
+                        "line": item.line,
+                        "text": f"{item.message}. {_static_cleanup_fix_suggestion(item.message)}",
+                    }
+                    for item in suggestions[:STATIC_CLEANUP_LIMIT]
+                ]
         finally:
-            if static_scan is not None:
-                _stop_static_cleanup_scan(static_scan)
-        if args.output_only:
-            return emit_output_only(tool_name="review-deslop", result=result)
-        return emit_result(
-            tool_name="review-deslop",
-            result=_with_effective_returncode(result),
-        )
-    except TimeoutError:
-        return emit_error("cleanup could not start while the review state is busy")
+            if scan is not None:
+                _stop_static_cleanup_scan(scan)
+        emit_toon({
+            "status": "findings" if findings else "clean",
+            "conformance": "MATERIALLY_DRIFTED" if any(
+                item["severity"] in BLOCKING for item in findings
+            ) else "CONFORMS",
+            "findings": findings,
+        })
+        return 0
+    except (ReviewerTurnError, OSError, subprocess.SubprocessError) as exc:
+        return emit_error(str(exc))
     except ValueError as exc:
-        return emit_error(
-            str(exc),
-            status="usage_error",
-            help_items=[_help_command()],
-        )
-    finally:
-        cleanup_ownership.close()
+        return emit_error(str(exc), status="usage_error", help_items=[_help_command()])
 
 
 if __name__ == "__main__":

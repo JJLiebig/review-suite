@@ -17,8 +17,6 @@ from .cycle_status import (
     DECISION_CLEAN as DECISION_CLEAN,
     DECISION_COMMANDS as DECISION_COMMANDS,
     DECISION_FINDINGS as DECISION_FINDINGS,
-    DESLOP_STATUS_CLOSED as DESLOP_STATUS_CLOSED,
-    DESLOP_STATUS_DONE as DESLOP_STATUS_DONE,
     GITHUB_RESULT_CLEAN as GITHUB_RESULT_CLEAN,
     GITHUB_RESULT_WAIVED as GITHUB_RESULT_WAIVED,
     HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER as HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER,
@@ -38,7 +36,7 @@ from .orchestrator_profiles import SUPPORTED_MODES, SUPPORTED_SELECTIONS
 from .paths import normalize_cwd
 
 
-ORCHESTRATOR_STATE_SCHEMA_VERSION = 2
+ORCHESTRATOR_STATE_SCHEMA_VERSION = 3
 
 STAGE_CREATED = "created"
 STAGE_RUNNING = "running"
@@ -58,9 +56,6 @@ GITHUB_RESULT_COMMANDS = {
     GITHUB_RESULT_WAIVED,
 }
 
-DESLOP_STATUS_TRACKED = "tracked"
-DESLOP_STATUS_FAILED = "failed"
-DESLOP_STATUS_SKIPPED = "skipped"
 CONFORMANCE_VERDICTS = {"CONFORMS", "MATERIALLY_DRIFTED", "NOT_APPLICABLE"}
 NO_WORK_STAGES = {
     STAGE_DECISION_PENDING,
@@ -149,8 +144,6 @@ def create_cycle(
     effective_mode: str | None = None,
     selection: str = "auto",
     effective_selection: str | None = None,
-    deslop_enabled: bool | None = None,
-    deslop_skip_source: str | None = None,
     cycle_token: str | None = None,
     restart_token: str | None = None,
     review_brief: str | None = None,
@@ -164,16 +157,6 @@ def create_cycle(
     resolved_selection = _normalize_selection(
         effective_selection or requested_selection, field="effective_selection"
     )
-    deslop_tracked = bool(deslop_enabled) if deslop_enabled is not None else True
-    # Fast mode currently excludes cleanup/deslop; run correctness review only.
-    if effective == "fast":
-        deslop_tracked = False
-    if deslop_tracked:
-        deslop_status = DESLOP_STATUS_TRACKED
-        deslop_skip = None
-    else:
-        deslop_status = DESLOP_STATUS_SKIPPED
-        deslop_skip = _optional_text(deslop_skip_source) or "profile"
     fresh_token = _optional_text(cycle_token)
     restart = _optional_text(restart_token)
     if fresh_token is not None and restart is not None:
@@ -203,10 +186,6 @@ def create_cycle(
         "review_brief": review_brief,
         "stage": STAGE_CREATED,
         "pending_action": None,
-        "deslop": {
-            "tracked": deslop_tracked,
-            "status": deslop_status,
-        },
         "review_heads": {
             "head": identity["head"],
             "merge_base": identity["merge_base"],
@@ -239,8 +218,6 @@ def create_cycle(
         state["restart"] = {"token": restart}
     if fresh_token is not None:
         state["fresh"] = {"token": fresh_token}
-    if deslop_skip is not None:
-        state["deslop"]["source"] = deslop_skip
     return state
 
 
@@ -680,132 +657,6 @@ def mark_latest_profile_step_rerun_needed(
     action = _rewind_profile_step_action(next_state, profile_step)
     _set_review_green(next_state, "unknown")
     _set_stage(next_state, STAGE_CREATED, action)
-    return next_state
-
-
-def deslop_is_ready(state: dict[str, Any]) -> bool:
-    deslop = dict(state.get("deslop") or {})
-    if not bool(deslop.get("tracked")):
-        return True
-    return deslop.get("status") == DESLOP_STATUS_TRACKED and not deslop_should_run(
-        state
-    )
-
-
-def deslop_should_run(state: dict[str, Any]) -> bool:
-    deslop = dict(state.get("deslop") or {})
-    if not bool(deslop.get("tracked")):
-        return False
-    status = str(deslop.get("status") or "")
-    if status == DESLOP_STATUS_FAILED:
-        return (
-            state.get("stage") == STAGE_RETRY_REQUESTED
-            and dict(state.get("pending_action") or {}).get("kind") == "run-deslop"
-        )
-    steps = _review_plan_steps(state)
-    return (
-        status == DESLOP_STATUS_TRACKED
-        and state.get("stage") == STAGE_CREATED
-        and bool(steps)
-        and int(_review_progress(state)["next_step_index"]) == len(steps) - 1
-        and _profile_step_kind(steps[-1]) == "review"
-    )
-
-
-def mark_deslop_done(
-    state: dict[str, Any],
-    *,
-    command: str,
-    conformance: str,
-    reviewed_head: str,
-    decision: str | None = None,
-    findings: str | None = None,
-) -> dict[str, Any]:
-    next_state = _copy_state(state)
-    verdict = _required_text(conformance, field="conformance")
-    if verdict not in CONFORMANCE_VERDICTS:
-        raise ValueError("invalid deslop conformance verdict")
-    prior = dict(next_state.get("deslop") or {})
-    next_state["deslop"] = {
-        **prior,
-        "tracked": True,
-        "status": DESLOP_STATUS_DONE,
-        "command": _required_text(command, field="command"),
-        "returncode": 0,
-        "conformance": verdict,
-        "reviewed_head": _required_text(reviewed_head, field="reviewed_head"),
-    }
-    next_state["deslop"].pop("findings", None)
-    if decision is not None:
-        parsed_decision = _required_text(decision, field="decision")
-        if parsed_decision not in {"clean", "findings"}:
-            raise ValueError("invalid deslop review decision")
-        next_state["deslop"]["decision"] = parsed_decision
-        if parsed_decision == "findings" and _optional_text(findings):
-            next_state["deslop"]["findings"] = _optional_text(findings)
-    recovery = dict(next_state.get("recovery") or {})
-    next_state["recovery"] = {
-        "status": "none",
-        "retry_count": int(recovery.get("retry_count") or 0),
-    }
-    action = _next_profile_step_action(next_state)
-    _set_stage(next_state, STAGE_CREATED, action)
-    return next_state
-
-
-def mark_deslop_closed(
-    state: dict[str, Any], *, reason: str | None = None, fixes_applied: bool = False
-) -> dict[str, Any]:
-    next_state = _copy_state(state)
-    deslop = dict(next_state.get("deslop") or {})
-    if not bool(deslop.get("tracked")):
-        return next_state
-    if str(deslop.get("status") or "") != DESLOP_STATUS_DONE:
-        raise ValueError("cleanup can only close after the bounded closure pass")
-    dismissal_reason = (
-        _required_text(reason, field="closure dismissal reason")
-        if reason is not None
-        else None
-    )
-    if (
-        deslop.get("conformance") == "MATERIALLY_DRIFTED"
-        and not dismissal_reason
-        and not fixes_applied
-    ):
-        raise ValueError(
-            "materially drifted closure requires fixes or explicit dismissal; "
-            "use --deslop-done --reason '<why the findings are dismissed>'"
-        )
-    next_state["deslop"] = {
-        **deslop,
-        "tracked": False,
-        "status": DESLOP_STATUS_CLOSED,
-    }
-    if dismissal_reason:
-        next_state["deslop"]["dismissal_reason"] = dismissal_reason
-    return next_state
-
-
-def mark_deslop_failed(
-    state: dict[str, Any], *, command: str, returncode: int | None, reason: str
-) -> dict[str, Any]:
-    next_state = _copy_state(state)
-    next_state["deslop"] = {
-        **dict(next_state.get("deslop") or {}),
-        "tracked": True,
-        "status": DESLOP_STATUS_FAILED,
-        "command": _required_text(command, field="command"),
-        "returncode": returncode,
-    }
-    recovery = dict(next_state.get("recovery") or {})
-    next_state["recovery"] = {
-        **recovery,
-        "status": STAGE_RETRY_REQUESTED,
-        "reason": _required_text(reason, field="reason"),
-        "retry_count": int(recovery.get("retry_count") or 0) + 1,
-    }
-    action = {"kind": "run-deslop"}
-    _set_stage(next_state, STAGE_RETRY_REQUESTED, action)
     return next_state
 
 

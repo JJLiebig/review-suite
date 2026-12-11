@@ -3,10 +3,7 @@
 Review Suite gets a branch merge-ready: It runs local code review,
 tracks fixes and validation and also reviews for slop
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/review-workflow-dark.svg">
-  <img alt="Review Suite modes: the Fast, Base and Deep review steps and the models that run them" src="docs/review-workflow-light.svg">
-</picture>
+See the [generated review workflow](docs/review-workflow.md) for the steps and models in each mode.
 
 ## Install
 

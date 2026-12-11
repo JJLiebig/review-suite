@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import subprocess
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from review_suite_runtime_bootstrap import launcher_script_path
+from review_deslop import build_prompt as build_deslop_prompt
 from review_suite_arena import (
     resume_orchestrator_review_step,
     run_orchestrated_arena_round,
@@ -20,22 +19,13 @@ from review_suite_local import (
 )
 
 from .comments import render_ledger_for_prompt
-from .axi_output import format_command, write_text
 from .git_reads import git_read_scope, refresh_git_reads
-from .lens_runtime import (
-    DEFAULT_PROGRESS_INTERVAL_SECONDS,
-    DEFAULT_TIMEOUT_SECONDS,
-    progress_heartbeat_line,
-)
+from .lens_runtime import DEFAULT_PROGRESS_INTERVAL_SECONDS
 from .orchestrator_state import (
     STAGE_CREATED,
     STAGE_RETRY_REQUESTED,
     STAGE_RUNNING,
-    deslop_is_ready,
-    deslop_should_run,
     mark_arena_recovery_requested,
-    mark_deslop_done,
-    mark_deslop_failed,
     mark_recovery_resolved,
     mark_review_step_running,
     mark_review_step_pending,
@@ -43,19 +33,8 @@ from .orchestrator_state import (
     next_review_profile_step,
     review_profile_has_next_step,
 )
-from .orchestrator_store import load_cycle_by_key, orchestrator_store_lock, save_cycle
 from .paths import cwd_path_from_normalized
-from .process_runtime import (
-    CapturedChildProcess,
-    launch_captured_child_process,
-    wait_for_captured_child_process,
-)
-from .workflow_state import (
-    current_branch,
-    current_head,
-    has_worktree_changes,
-    merge_base,
-)
+from .workflow_state import current_head, merge_base
 
 
 INITIAL_REVIEW_LANE = "review_base"
@@ -76,10 +55,6 @@ class OrchestratorRunnerResult:
 StatePersister = Callable[[dict[str, Any]], dict[str, Any] | None]
 
 
-def _script_path(name: str) -> Path:
-    return launcher_script_path(Path(__file__).resolve().parents[1] / "review.py", name)
-
-
 def _identity_text(state: dict[str, Any], key: str) -> str:
     value = str(dict(state.get("identity") or {}).get(key) or "").strip()
     if not value:
@@ -93,240 +68,12 @@ def _allow_unsafe_windows_wsl_fallback(state: dict[str, Any]) -> bool:
     )
 
 
-def deslop_command(state: dict[str, Any]) -> list[str]:
-    cwd = cwd_path_from_normalized(_identity_text(state, "cwd"))
-    command = [
-        sys.executable,
-        str(_script_path("review_deslop.py")),
-        "--output-only",
-        "--cd",
-        str(cwd),
-        "--commit",
-        _identity_text(state, "merge_base"),
-        _identity_text(state, "head"),
-    ]
-    if brief := str(state.get("review_brief") or "").strip():
-        command.append(f"--review-brief={brief}")
-    for key, value in dict(state.get("model_override") or {}).items():
-        if key in {"model", "reasoning"}:
-            command.extend([f"--{key}", value])
-    if _allow_unsafe_windows_wsl_fallback(state):
-        command.append("--wsl")
-    return command
-
-
-def run_deslop_subprocess(
-    *,
-    command: list[str],
-    cwd: Path,
-    progress_interval_seconds: int = DEFAULT_PROGRESS_INTERVAL_SECONDS,
-    poll_interval_seconds: float = 1.0,
-) -> subprocess.CompletedProcess:
-    child: CapturedChildProcess | None = None
-    try:
-        child = launch_captured_child_process(
-            command=command,
-            cwd=cwd,
-            stdout_prefix="review-deslop-stdout-",
-            stderr_prefix="review-deslop-stderr-",
-            stdout_suffix=".txt",
-            stderr_suffix=".txt",
-        )
-        wait_result = wait_for_captured_child_process(
-            process=child.process,
-            started_monotonic=child.started_monotonic,
-            start_line="[review-suite] running review-deslop; waiting for result.",
-            heartbeat_line=lambda elapsed: progress_heartbeat_line(
-                "review-deslop", elapsed
-            ),
-            timeout_line=lambda elapsed: f"[review-deslop] timed out after {elapsed}s",
-            progress_interval_seconds=progress_interval_seconds,
-            timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
-            poll_interval_seconds=poll_interval_seconds,
-        )
-        stdout = (
-            child.stdout_path.read_text(encoding="utf-8", errors="replace")
-            if child.stdout_path.exists()
-            else ""
-        )
-        stderr = (
-            child.stderr_path.read_text(encoding="utf-8", errors="replace")
-            if child.stderr_path.exists()
-            else ""
-        )
-        return subprocess.CompletedProcess(
-            command, wait_result.returncode, stdout=stdout, stderr=stderr
-        )
-    finally:
-        if child is not None:
-            for path in (child.stdout_path, child.stderr_path):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-
-def _print_step_output(*, label: str, body: str, status: str = "completed") -> bool:
-    text = body.strip()
-    if not text:
-        return False
-    heading = f"{label}:" if status == "completed" else f"{label} [{status}]:"
-    write_text("Output:")
-    write_text(heading)
-    write_text(text)
-    return True
-
-
-def _process_output(proc: subprocess.CompletedProcess) -> str:
-    return str(proc.stdout or "").strip() or str(proc.stderr or "").strip()
-
-
-def _run_deslop_once(
-    state: dict[str, Any], *, state_dir: Path
-) -> OrchestratorRunnerResult:
-    cwd = cwd_path_from_normalized(_identity_text(state, "cwd"))
-    expected_head = _identity_text(state, "head")
-    expected_merge_base = _identity_text(state, "merge_base")
-    expected_branch = dict(state.get("identity") or {}).get("branch")
-    if current_branch(cwd) != expected_branch:
-        _print_step_output(
-            label="closure",
-            status="blocked",
-            body=f"expected {expected_branch or 'detached HEAD'}",
-        )
-        return OrchestratorRunnerResult(state, ran_step=False, step="blocked")
-    if has_worktree_changes(cwd):
-        _print_step_output(
-            label="closure", status="blocked", body="clean worktree required"
-        )
-        return OrchestratorRunnerResult(state, ran_step=False, step="blocked")
-    scope = _review_scope(state, cwd)
-    actual_head = str(scope["reviewed_head"])
-    actual_merge_base = str(scope["merge_base"])
-    if actual_head != expected_head or actual_merge_base != expected_merge_base:
-        state["identity"].update(head=actual_head, merge_base=actual_merge_base)
-        state["review_heads"].update(head=actual_head, merge_base=actual_merge_base)
-        state["validation"] = {
-            key: "unknown" for key in ("focused", "full_suite", "ci", "review_green")
-        }
-    command = deslop_command(state)
-    command_text = format_command(command)
-    try:
-        proc = run_deslop_subprocess(
-            command=[*command, "--orchestrator-cycle", str(state_dir), state["cycle_key"]],
-            cwd=cwd,
-        )
-    except OSError as exc:
-        _print_step_output(
-            label="review-deslop", status="failed", body=f"review-deslop failed: {exc}"
-        )
-        return OrchestratorRunnerResult(
-            mark_deslop_failed(
-                state,
-                command=command_text,
-                returncode=None,
-                reason=f"deslop failed: {exc}",
-            ),
-            ran_step=True,
-            step="deslop",
-        )
-    output = _process_output(proc)
-    if output:
-        has_brief = bool(str(state.get("review_brief") or "").strip())
-        allowed = (
-            {"CONFORMS", "MATERIALLY_DRIFTED"} if has_brief else {"NOT_APPLICABLE"}
-        )
-        lines = [line.strip() for line in output.splitlines() if line.strip()]
-        verdicts = [
-            line.removeprefix("Conformance: ")
-            for line in lines
-            if line.startswith("Conformance: ")
-        ]
-        decisions = [line for line in lines if line.startswith("Review decision: ")]
-        if (
-            int(proc.returncode) == 0
-            and len(verdicts) == len(decisions) == 1
-            and verdicts[0] in allowed
-            and lines[0] == f"Conformance: {verdicts[0]}"
-            and lines[-1] == decisions[0]
-            and decisions[0].partition(": ")[2] in {"clean", "findings"}
-        ):
-            _print_step_output(label="review-deslop", body=output)
-            protocol_lines = {f"Conformance: {verdicts[0]}", decisions[0]}
-            output_lines = output.splitlines()
-            findings = "\n".join(
-                line for line in output_lines if line not in protocol_lines
-            )
-            return OrchestratorRunnerResult(
-                mark_deslop_done(
-                    state,
-                    command=command_text,
-                    conformance=verdicts[0],
-                    reviewed_head=actual_head,
-                    decision=decisions[0].removeprefix("Review decision: "),
-                    findings=findings,
-                ),
-                ran_step=True,
-                step="deslop",
-            )
-    if int(proc.returncode) == 0:
-        _print_step_output(label="review-deslop", body=output)
-        return OrchestratorRunnerResult(
-            mark_deslop_failed(
-                state,
-                command=command_text,
-                returncode=0,
-                reason="deslop did not report valid conformance and a terminal decision",
-            ),
-            ran_step=True,
-            step="deslop",
-        )
-    _print_step_output(
-        label="review-deslop",
-        status="failed",
-        body=output or f"review-deslop failed with exit {int(proc.returncode)}",
-    )
-    return OrchestratorRunnerResult(
-        mark_deslop_failed(
-            state,
-            command=command_text,
-            returncode=int(proc.returncode),
-            reason=f"deslop failed with exit {int(proc.returncode)}",
-        ),
-        ran_step=True,
-        step="deslop",
-    )
-
-
-def _run_deslop_for_cycle(
-    state: dict[str, Any], *, state_dir: Path
-) -> OrchestratorRunnerResult:
-    # A cleanup pass leaves the cycle at "created" until its output is saved.
-    with orchestrator_store_lock(
-        state_dir=state_dir, name=f"cleanup-dispatch-{state['cycle_key']}", timeout_seconds=1
-    ):
-        current = load_cycle_by_key(state_dir, state["cycle_key"])
-        if current is not None and (
-            current.get("superseded_by") or current.get("deslop") != state.get("deslop")
-        ):
-            raise ValueError(
-                "cleanup state changed while the review was resuming. Follow the current review action."
-            )
-        result = _run_deslop_once(state, state_dir=state_dir)
-        if current is not None and result.ran_step:
-            return replace(result, state=save_cycle(state_dir, result.state))
-        return result
-
-
 def _review_should_run(state: dict[str, Any]) -> bool:
     if state.get("stage") != STAGE_CREATED:
-        return False
-    if not deslop_is_ready(state):
         return False
     pending_kind = dict(state.get("pending_action") or {}).get("kind")
     return pending_kind in (
         None,
-        "resume-after-deslop",
         "run-review-step",
     ) and review_profile_has_next_step(state)
 
@@ -360,9 +107,9 @@ def _next_profile_step(state: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         step["task_class"] = task_class
         step["lane"] = lane
         return step_index, step
-    if kind != "review":
+    if kind not in {"review", "deslop"}:
         raise ValueError(
-            f"state.review_plan.steps[{step_index}].kind must be review or arena"
+            f"state.review_plan.steps[{step_index}].kind must be review, deslop, or arena"
         )
     for key in ("count", "model", "reasoning_effort"):
         if not str(step.get(key) or "").strip():
@@ -430,14 +177,7 @@ def _review_step_position(
         for item in list(dict(state.get("review_plan") or {}).get("steps") or [])
         if isinstance(item, dict)
     ]
-    review_indices = [
-        index
-        for index, item in enumerate(steps)
-        if _step_kind(item) in {"review", "arena"}
-    ]
-    if step_index not in review_indices:
-        return None, None
-    return review_indices.index(step_index) + 1, len(review_indices)
+    return step_index + 1, len(steps)
 
 
 def _attach_review_result(
@@ -649,12 +389,15 @@ def _run_profile_review_once(
 ) -> OrchestratorRunnerResult:
     if step_index is None or step is None:
         step_index, step = _next_profile_step(state)
-    if _step_kind(step) != "review":
+    if _step_kind(step) not in {"review", "deslop"}:
         raise ValueError("profile step is not a review step")
     lane = str(step["lane"])
     cwd = _identity_cwd(state)
     scope = _review_scope(state, cwd)
     custom_instructions = _review_instructions(state)
+    review_prompt = {}
+    if _step_kind(step) == "deslop":
+        review_prompt["review_prompt"] = build_deslop_prompt(base=str(scope["base"]))
     step_position, step_total = _review_step_position(state, step_index)
     running_base_state = state
 
@@ -702,6 +445,7 @@ def _run_profile_review_once(
         allow_unsafe_windows_wsl_fallback=_allow_unsafe_windows_wsl_fallback(state),
         on_round_started=on_round_started,
         custom_instructions=custom_instructions,
+        **review_prompt,
     )
     round_id = str(review_result.get("round_id") or "").strip()
     if not round_id:
@@ -723,7 +467,7 @@ def _run_profile_review_once(
     return OrchestratorRunnerResult(
         _attach_review_result(next_state, review_result),
         ran_step=True,
-        step="review",
+        step=_step_kind(step),
     )
 
 
@@ -1074,9 +818,7 @@ def run_one_expensive_step(
     resolved_state_dir = state_dir or default_state_dir()
     # A new round binds its scope to the checkout after cycle selection.
     with git_read_scope():
-        if deslop_should_run(state):
-            result = _run_deslop_for_cycle(state, state_dir=resolved_state_dir)
-        elif state.get("stage") == STAGE_RUNNING:
+        if state.get("stage") == STAGE_RUNNING:
             result = _collect_running_review_once(state, state_dir=resolved_state_dir)
         elif (
             state.get("stage") == STAGE_RETRY_REQUESTED

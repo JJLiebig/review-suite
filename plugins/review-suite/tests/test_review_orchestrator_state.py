@@ -4,7 +4,6 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
 
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts"
@@ -14,11 +13,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from review_suite_core.orchestrator_state import (
     STAGE_CREATED,
     STAGE_REVIEW_GREEN,
-    STAGE_RETRY_REQUESTED,
     create_cycle,
-    mark_deslop_closed,
-    mark_deslop_done,
-    mark_deslop_failed,
     mark_review_step_pending,
     mark_review_step_retry,
     record_clean_decision,
@@ -83,36 +78,14 @@ def test_create_cycle_is_compact_json_state_keyed_by_normalized_inputs(
         effective_mode="fast",
         selection="stable",
     )
-    skipped = create_cycle(
-        cwd=repo,
-        base="main",
-        branch="feature/no-deslop",
-        head="head-1",
-        merge_base="base-1",
-        requested_mode="base",
-        effective_mode="base",
-        selection="stable",
-        deslop_enabled=False,
-    )
 
     assert json.loads(json.dumps(state)) == state
     assert state["cycle_key"] == same_state["cycle_key"]
     assert state["mode"] == {"requested": "base", "effective": "base"}
     assert state["selection"] == {"requested": "auto", "effective": "stable"}
-    assert state["deslop"] == {"tracked": True, "status": "tracked"}
     assert state["validation"]["review_green"] == "unknown"
     assert state["validation"]["full_suite"] == "unknown"
     assert fast["identity"]["branch"] is None
-    assert fast["deslop"] == {
-        "tracked": False,
-        "status": "skipped",
-        "source": "profile",
-    }
-    assert skipped["deslop"] == {
-        "tracked": False,
-        "status": "skipped",
-        "source": "profile",
-    }
 
 
 def test_create_cycle_preserves_exact_optional_review_brief(tmp_path: Path) -> None:
@@ -138,61 +111,6 @@ def test_create_cycle_preserves_exact_optional_review_brief(tmp_path: Path) -> N
 
     assert briefed["review_brief"] == brief
     assert briefless["review_brief"] is None
-
-
-def test_mark_deslop_closed_requires_completion_and_explicit_drift_dismissal(
-    tmp_path: Path,
-) -> None:
-    tracked = _cycle(tmp_path)
-    with pytest.raises(ValueError, match="only close after"):
-        mark_deslop_closed(tracked, reason="not completed")
-
-    done = mark_deslop_done(
-        tracked,
-        command="review-deslop",
-        conformance="CONFORMS",
-        reviewed_head="head-1",
-    )
-    closed = mark_deslop_closed(done)
-    closed_again = mark_deslop_closed(closed)
-
-    assert closed["deslop"]["status"] == "closed"
-    assert closed_again == closed
-    assert tracked["deslop"] == {"tracked": True, "status": "tracked"}
-
-    drifted = mark_deslop_done(
-        tracked,
-        command="review-deslop",
-        conformance="MATERIALLY_DRIFTED",
-        reviewed_head="head-1",
-        decision="findings",
-        findings="Reviewer claims the implementation violates scope.",
-    )
-    with pytest.raises(ValueError, match="materially drifted"):
-        mark_deslop_closed(drifted)
-    with pytest.raises(ValueError, match="dismissal reason is required"):
-        mark_deslop_closed(drifted, reason="  ")
-
-    dismissed = mark_deslop_closed(drifted, reason="  The contract permits this.  ")
-    assert dismissed["deslop"] == {
-        **drifted["deslop"],
-        "tracked": False,
-        "status": "closed",
-        "dismissal_reason": "The contract permits this.",
-    }
-    assert {**dismissed, "deslop": drifted["deslop"]} == drifted
-    assert mark_deslop_closed(dismissed, reason="another reason") == dismissed
-
-
-def test_failed_closure_cannot_be_skipped(tmp_path: Path) -> None:
-    failed = mark_deslop_failed(
-        _cycle(tmp_path), command="review-deslop", returncode=2, reason="deslop failed"
-    )
-
-    assert failed["stage"] == STAGE_RETRY_REQUESTED
-    assert failed["pending_action"] == {"kind": "run-deslop"}
-    with pytest.raises(ValueError, match="only close after"):
-        mark_deslop_closed(failed, reason="not completed")
 
 
 def test_clean_profile_steps_record_progress_until_final_review_green(

@@ -9,6 +9,7 @@ selection = "auto"
 steps = [
   { kind = "arena", name = "arena-base-review", lane = "review_base", task_class = "base_review", pool = "arena_base", loop_ref = "base_arena_loops", enabled_ref = "arena.enabled" },
   { name = "base-signoff", count = 2, model_ref = "signoff_base_model" },
+  { kind = "deslop", name = "deslop", count = 1, model_ref = "deslop_model" },
   { name = "final-signoff", count = 1, model_ref = "final_signoff_model" },
 ]
 
@@ -17,6 +18,7 @@ steps = [
   { name = "base-signoff", count = 2, model_ref = "signoff_base_model" },
   { kind = "arena", name = "arena-deep-review", lane = "review_deep", task_class = "deep_review", pool = "arena_deep", loop_ref = "deep_arena_loops", enabled_ref = "arena.enabled" },
   { name = "deep-signoff", count = 2, model_ref = "signoff_deep_model" },
+  { kind = "deslop", name = "deslop", count = 1, model_ref = "deslop_model" },
   { name = "final-signoff", count = 1, model_ref = "final_signoff_model" },
 ]
 

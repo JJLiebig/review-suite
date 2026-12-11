@@ -23,7 +23,7 @@ def test_final_signoff_model_is_independent_of_correctness_models(tmp_path: Path
         encoding="utf-8",
     )
     steps = load_orchestrator_profiles(load_config(tmp_path))["stable"]["deep"].steps
-    signoffs = [step for step in steps if step.kind != "arena"]
+    signoffs = [step for step in steps if step.kind == "review"]
     assert [(step.model, step.reasoning_effort) for step in signoffs] == [
         ("gpt-5.6-sol", "medium"),
         ("gpt-6-astra", "xhigh"),

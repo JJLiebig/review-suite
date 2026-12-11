@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from copy import deepcopy
-from dataclasses import asdict
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -12,13 +11,13 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugins/review-suite/scripts"))
 
-from review_suite_core.config import _job_model, load_config
+from review_suite_core.config import load_config
 from review_suite_core.orchestrator_profiles import (
     SUPPORTED_MODES,
     load_orchestrator_profiles,
+    step_label,
 )
 from review_suite_core.cycle_status import _github_review_required
-from review_suite_core.orchestrator_state import deslop_should_run
 
 
 def model_label(model: str, effort: str, tier: str | None = None) -> str:
@@ -32,10 +31,6 @@ def render(config: dict) -> str:
     # Show the optional Arena branch even when the shipped default disables it.
     config["arena"]["enabled"] = True
     profiles = load_orchestrator_profiles(config)["stable"]
-    cleanup = _job_model(config, "deslop")
-    cleanup_label = model_label(
-        cleanup["model"], cleanup["reasoning_effort"], cleanup["service_tier"]
-    )
     lines = [
         "# Review workflow",
         "",
@@ -48,18 +43,9 @@ def render(config: dict) -> str:
     ]
     for mode in SUPPORTED_MODES:
         steps = profiles[mode].steps
-        state = {
-            "stage": "created",
-            "mode": {"effective": mode},
-            "deslop": {"tracked": mode != "fast", "status": "tracked"},
-            "review_plan": {"steps": [asdict(step) for step in steps]},
-        }
         labels = []
         index = 0
         while index < len(steps):
-            state["review_progress"] = {"next_step_index": index}
-            if deslop_should_run(state):
-                labels.append(f"Cleanup once ({cleanup_label})")
             step = steps[index]
             if step.kind == "arena":
                 end = index + 1
@@ -77,10 +63,10 @@ def render(config: dict) -> str:
                 label = model_label(
                     step.model, step.reasoning_effort, step.service_tier
                 )
-                title = "Final signoff" if step.name == "final-signoff" else "Review"
+                title = step_label(step.name).capitalize()
                 labels.append(f"{title} ({step.count}x {label})")
                 index += 1
-        if _github_review_required(state):
+        if _github_review_required({"mode": {"effective": mode}}):
             labels.append("GitHub review")
         labels.append("Done")
         lines.extend([f"Review {mode.title()}:", " -> ".join(labels), ""])
@@ -88,11 +74,10 @@ def render(config: dict) -> str:
         [
             "```",
             "",
-            "Reviewers report findings; fixes require relevant validation. "
-            "Eligible docs/test-only or low-risk P2-or-lower fixes do not repeat review "
-            "(see [review strategy](review-strategy.md)). In base/deep modes, cleanup "
-            "runs once before final signoff and does not repeat after later fixes. "
-            "Required validation must pass before completion. "
+            "Reviewers file findings and workers reply after validating fixes. "
+            "Accepted P0/P1 correctness fixes start a fresh round. Deslop always "
+            "resumes its original reviewer, including after a P0/P1 fix. "
+            "The caller resolves deadlocks. Required validation must pass before completion. "
             "GitHub review uses its service-selected model.",
             "",
             "Regenerate with `uv run --locked python scripts/generate-workflow.py`. "

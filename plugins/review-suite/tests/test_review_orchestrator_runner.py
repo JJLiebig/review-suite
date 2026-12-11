@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -17,14 +16,11 @@ from review_suite_core import orchestrator_runner
 from review_suite_core.config import load_config
 from review_suite_core.orchestrator_profiles import resolve_orchestrator_profile
 from review_suite_core.orchestrator_state import (
-    STAGE_ABORTED,
     STAGE_CREATED,
     STAGE_DECISION_PENDING,
     STAGE_REVIEW_GREEN,
     STAGE_RETRY_REQUESTED,
-    abort_cycle,
     create_cycle,
-    mark_deslop_closed,
     mark_arena_recovery_requested,
     mark_review_step_pending,
     mark_review_step_running,
@@ -35,12 +31,6 @@ from review_suite_local import write_round
 
 @pytest.fixture
 def clean_worktree(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        orchestrator_runner, "current_branch", lambda cwd: "feature/orchestrator"
-    )
-    monkeypatch.setattr(
-        orchestrator_runner, "has_worktree_changes", lambda _: False
-    )
     monkeypatch.setattr(orchestrator_runner, "current_head", lambda cwd: "head-1")
     monkeypatch.setattr(
         orchestrator_runner, "merge_base", lambda cwd, base, head: "base-1"
@@ -51,7 +41,6 @@ def _cycle(
     tmp_path: Path,
     *,
     mode: str = "base",
-    deslop_enabled: bool = True,
     step_names: tuple[str, ...] = ("precision",),
 ) -> dict[str, object]:
     repo = tmp_path / "repo"
@@ -66,7 +55,6 @@ def _cycle(
         effective_mode=mode,
         selection="auto",
         effective_selection="stable",
-        deslop_enabled=deslop_enabled,
     )
     state["review_plan"] = {
         "steps": [
@@ -183,52 +171,6 @@ def _assert_review_brief_instructions(value: object) -> None:
     assert "non-blocking suggestions" in instructions
 
 
-def test_runner_runs_cleanup_before_final_correctness_and_waits_for_acknowledgment(
-    monkeypatch, clean_worktree: None, tmp_path: Path
-) -> None:
-    calls: list[tuple[list[str], Path]] = []
-    review_calls = _stub_review(monkeypatch)
-
-    def fake_run(*, command: list[str], cwd: Path) -> subprocess.CompletedProcess:
-        calls.append((command, cwd))
-        return subprocess.CompletedProcess(
-            command,
-            0,
-            stdout="Conformance: CONFORMS\nReview decision: clean\n",
-            stderr="",
-        )
-
-    monkeypatch.setattr(orchestrator_runner, "run_deslop_subprocess", fake_run)
-
-    state = _cycle(tmp_path)
-    state["review_brief"] = "- frozen"
-    state["identity"]["branch"] = None
-    monkeypatch.setattr(orchestrator_runner, "current_branch", lambda cwd: None)
-    cleanup = orchestrator_runner.run_one_expensive_step(state)
-    assert cleanup.state["stage"] == STAGE_CREATED
-    assert cleanup.state["validation"]["review_green"] == "unknown"
-    assert review_calls == []
-    assert not orchestrator_runner.run_one_expensive_step(cleanup.state).ran_step
-    reviewed = orchestrator_runner.run_one_expensive_step(
-        mark_deslop_closed(cleanup.state)
-    )
-    green = record_clean_decision(
-        reviewed.state,
-        round_id="phase_review-round-1",
-        lane="review_base",
-        reviewed_head="head-1",
-    )
-    assert green["stage"] == STAGE_REVIEW_GREEN
-    assert not orchestrator_runner.run_one_expensive_step(green).ran_step
-    assert len(calls) == 1
-
-    command, cwd = calls[0]
-    commit_flag = command.index("--commit")
-    assert command[commit_flag + 1:commit_flag + 3] == ["base-1", "head-1"]
-    assert "--review-brief=- frozen" in command
-    assert len(review_calls) == 1
-
-
 @pytest.mark.parametrize(
     ("mode", "expected"),
     [
@@ -253,15 +195,8 @@ def test_configured_profiles_run_cleanup_once_between_arena_and_final_signoff(
     profile = resolve_orchestrator_profile(config, mode=mode)
     state = _cycle(tmp_path, mode=mode)
     state["review_plan"]["steps"] = [asdict(step) for step in profile.steps]
-    reviews = _stub_review(monkeypatch, "review-1", "review-2", "review-3")
+    reviews = _stub_review(monkeypatch, "review-1", "review-2", "review-3", "review-4")
     _stub_arena(monkeypatch, "arena-1")
-    monkeypatch.setattr(
-        orchestrator_runner,
-        "run_deslop_subprocess",
-        lambda **kwargs: subprocess.CompletedProcess(
-            [], 0, "Conformance: NOT_APPLICABLE\nReview decision: clean", ""
-        ),
-    )
     observed = []
     while state["stage"] != STAGE_REVIEW_GREEN:
         result = orchestrator_runner.run_one_expensive_step(
@@ -271,17 +206,13 @@ def test_configured_profiles_run_cleanup_once_between_arena_and_final_signoff(
         observed.append(result.step)
         assert len(observed) <= len(expected)
         state = result.state
-        if result.step == "deslop":
-            assert state["validation"]["review_green"] == "unknown"
-            state = mark_deslop_closed(state)
-        else:
-            pending = state["pending_action"]
-            state = record_clean_decision(
-                state,
-                round_id=pending["round_id"],
-                lane=pending["lane"],
-                reviewed_head="head-1",
-            )
+        pending = state["pending_action"]
+        state = record_clean_decision(
+            state,
+            round_id=pending["round_id"],
+            lane=pending["lane"],
+            reviewed_head="head-1",
+        )
     assert observed == expected
     expected_reviews = [
         ("base-signoff", 2, "xhigh", "review_base", "base_review"),
@@ -292,6 +223,9 @@ def test_configured_profiles_run_cleanup_once_between_arena_and_final_signoff(
         )
     if mode != "fast":
         expected_reviews.append(
+            ("deslop", 1, "high", "review_base", "base_review")
+        )
+        expected_reviews.append(
             ("final-signoff", 1, "xhigh", "review_base", "base_review")
         )
     assert [
@@ -299,80 +233,6 @@ def test_configured_profiles_run_cleanup_once_between_arena_and_final_signoff(
          call["lane"], call["task_class"]) for call in reviews
     ] == expected_reviews
     assert not orchestrator_runner.run_one_expensive_step(state).ran_step
-
-
-def test_runner_retries_cleanup_on_current_head_and_blocks_wrong_branch_or_dirty_tree(
-    monkeypatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    green = _cycle(tmp_path)
-    green.update(stage=STAGE_RETRY_REQUESTED, pending_action={"kind": "run-deslop"})
-    green["deslop"]["status"] = "failed"
-    runner = orchestrator_runner
-    monkeypatch.setattr(runner, "current_branch", lambda cwd: "feature/orchestrator")
-    monkeypatch.setattr(runner, "has_worktree_changes", lambda _: False)
-    monkeypatch.setattr(runner, "current_head", lambda cwd: "head-2")
-    monkeypatch.setattr(runner, "merge_base", lambda cwd, base, head: "different-base")
-    calls: list[object] = []
-    monkeypatch.setattr(
-        runner,
-        "run_deslop_subprocess",
-        lambda **kwargs: (
-            calls.append(kwargs)
-            or subprocess.CompletedProcess(
-                [], 0, "Conformance: NOT_APPLICABLE\nReview decision: clean", ""
-            )
-        ),
-    )
-
-    result = runner.run_one_expensive_step(green)
-    assert result.ran_step is True
-    assert result.step == "deslop"
-    assert result.state["stage"] == STAGE_CREATED
-    assert result.state["pending_action"]["kind"] == "run-review-step"
-    for mirror in ("identity", "review_heads"):
-        assert result.state[mirror]["head"] == "head-2"
-        assert result.state[mirror]["merge_base"] == "different-base"
-    assert result.state["deslop"]["status"] == "done"
-    assert result.state["review_progress"]["completed_steps"] == []
-    command = calls[0]["command"]
-    commit_flag = command.index("--commit")
-    assert command[commit_flag + 1:commit_flag + 3] == ["different-base", "head-2"]
-    monkeypatch.setattr(runner, "current_branch", lambda cwd: "other")
-    assert runner.run_one_expensive_step(green).state is green
-    monkeypatch.setattr(runner, "current_head", lambda cwd: "head-1")
-    assert runner.run_one_expensive_step(green).step == "blocked"
-    assert "expected feature/orchestrator" in capsys.readouterr().out
-    monkeypatch.setattr(runner, "current_branch", lambda cwd: "feature/orchestrator")
-    monkeypatch.setattr(
-        runner, "has_worktree_changes", lambda _: True
-    )
-    assert runner.run_one_expensive_step(green).step == "blocked"
-    assert "clean worktree required" in capsys.readouterr().out
-    assert len(calls) == 1
-
-
-def test_deslop_subprocess_emits_parent_progress_without_leaking_child_stderr(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    proc = orchestrator_runner.run_deslop_subprocess(
-        command=[
-            sys.executable,
-            "-c",
-            "import sys, time; print('deslop result'); print('child stderr', file=sys.stderr); time.sleep(0.05)",
-        ],
-        cwd=tmp_path,
-        progress_interval_seconds=0,
-        poll_interval_seconds=0.01,
-    )
-    captured = capsys.readouterr()
-
-    assert proc.returncode == 0
-    assert "deslop result" in proc.stdout
-    assert "child stderr" in proc.stderr
-    assert "[review-suite] running review-deslop; waiting for result." in captured.err
-    assert "OK 1m: deslop" in captured.err
-    assert "child stderr" not in captured.err
 
 
 def test_runner_walks_profile_steps_after_clean_decisions(
@@ -383,7 +243,6 @@ def test_runner_walks_profile_steps_after_clean_decisions(
     )
     state = _cycle(
         tmp_path,
-        deslop_enabled=False,
         step_names=("broad-discovery", "base-signoff"),
     )
     state["review_brief"] = "# Goal\n\nStay scoped."
@@ -461,8 +320,8 @@ def test_runner_walks_profile_steps_after_clean_decisions(
 def test_runner_persists_running_review_step_before_collecting_result(
     monkeypatch, tmp_path: Path
 ) -> None:
+    state = _cycle(tmp_path)
     _stub_review(monkeypatch, "phase_review-round-1")
-    state = _cycle(tmp_path, deslop_enabled=False)
     persisted: list[dict[str, object]] = []
 
     def persist_state(next_state: dict[str, object]) -> dict[str, object]:
@@ -504,7 +363,6 @@ def test_runner_executes_arena_step_with_configured_lane(
     arena_calls = _stub_arena(monkeypatch)
     state = _cycle(
         tmp_path,
-        deslop_enabled=False,
         step_names=("arena-discovery", "broad-discovery", "base-signoff"),
     )
     state["review_brief"] = "# Goal\n\nStay scoped."
@@ -591,7 +449,6 @@ def test_runner_blocks_instead_of_deciding_blocked_arena_round(
     monkeypatch.setattr(orchestrator_runner, "run_arena_step", fake_run)
     state = _cycle(
         tmp_path,
-        deslop_enabled=False,
         step_names=("arena-discovery", "broad-discovery", "base-signoff"),
     )
     state["review_plan"]["steps"][0] = {
@@ -636,7 +493,6 @@ def test_runner_preserves_arena_metadata_when_collecting_running_step(
     monkeypatch.setattr(orchestrator_runner, "resume_review_step", fake_resume)
     state = _cycle(
         tmp_path,
-        deslop_enabled=False,
         step_names=("arena-discovery", "broad-discovery", "base-signoff"),
     )
     state["review_plan"]["steps"][0] = {
@@ -688,7 +544,6 @@ def test_runner_blocks_when_collecting_blocked_arena_round(
     monkeypatch.setattr(orchestrator_runner, "resume_review_step", fake_resume)
     state = _cycle(
         tmp_path,
-        deslop_enabled=False,
         step_names=("arena-discovery", "broad-discovery", "base-signoff"),
     )
     state["review_plan"]["steps"][0] = {
@@ -727,7 +582,6 @@ def test_runner_recovers_blocked_arena_round_after_successful_reroll(
     round_state_dir = tmp_path / "state" / "rounds"
     state = _cycle(
         tmp_path,
-        deslop_enabled=False,
         step_names=("arena-discovery", "broad-discovery", "base-signoff"),
     )
     state["review_plan"]["steps"][0] = {
@@ -818,8 +672,8 @@ def test_runner_recovers_blocked_arena_round_after_successful_reroll(
 def test_runner_recovers_blocked_base_review_without_arena_grade(
     tmp_path: Path,
 ) -> None:
+    state = _cycle(tmp_path, step_names=("base-signoff",))
     round_state_dir = tmp_path / "state" / "rounds"
-    state = _cycle(tmp_path, deslop_enabled=False, step_names=("base-signoff",))
     pending = mark_review_step_pending(
         state,
         round_id="phase_review-round-1",
@@ -906,7 +760,6 @@ def test_runner_retargets_recovery_to_blocked_reroll_replacement(
     round_state_dir = tmp_path / "state" / "rounds"
     state = _cycle(
         tmp_path,
-        deslop_enabled=False,
         step_names=("arena-discovery", "broad-discovery", "base-signoff"),
     )
     state["review_plan"]["steps"][0] = {
@@ -971,7 +824,6 @@ def test_runner_reruns_arena_step_after_blocked_round_is_dismissed(
 ) -> None:
     state = _cycle(
         tmp_path,
-        deslop_enabled=False,
         step_names=("arena-discovery", "broad-discovery", "base-signoff"),
     )
     state["review_plan"]["steps"][0] = {
@@ -1027,8 +879,8 @@ def test_runner_reruns_arena_step_after_blocked_round_is_dismissed(
 def test_runner_rejects_mismatched_arena_lane_and_task_class(
     monkeypatch, tmp_path: Path
 ) -> None:
+    state = _cycle(tmp_path, step_names=("arena-discovery",))
     _stub_arena(monkeypatch)
-    state = _cycle(tmp_path, deslop_enabled=False, step_names=("arena-discovery",))
     state["review_plan"]["steps"][0] = {
         "kind": "arena",
         "name": "arena-discovery",
@@ -1040,86 +892,3 @@ def test_runner_rejects_mismatched_arena_lane_and_task_class(
         ValueError, match="lane must be review_deep for task_class deep_review"
     ):
         orchestrator_runner.run_one_expensive_step(state, state_dir=tmp_path / "state")
-
-
-def test_runner_base_mode_failed_cleanup_blocks_signoff(
-    monkeypatch, clean_worktree: None, tmp_path: Path
-) -> None:
-    review_calls = _stub_review(monkeypatch)
-    deslop_calls: list[list[str]] = []
-
-    def fake_run(*, command, cwd):
-        deslop_calls.append(command)
-        return subprocess.CompletedProcess(
-            command, 1, "Conformance: NOT_APPLICABLE\nReview decision: findings", ""
-        )
-
-    monkeypatch.setattr(orchestrator_runner, "run_deslop_subprocess", fake_run)
-
-    result = orchestrator_runner.run_one_expensive_step(
-        _cycle(tmp_path, mode="base"),
-        state_dir=tmp_path / "state",
-    )
-
-    assert result.ran_step is True
-    assert result.step == "deslop"
-    assert review_calls == []
-    assert result.state["deslop"]["status"] == "failed"
-    assert len(deslop_calls) == 1
-    assert result.state["stage"] == STAGE_RETRY_REQUESTED
-
-
-def test_runner_retry_completes_closure_with_conformance(
-    monkeypatch, clean_worktree: None, tmp_path: Path
-) -> None:
-    _stub_review(monkeypatch)
-    outputs = iter(
-        subprocess.CompletedProcess([], 0, body, "")
-        for body in (
-            "Conformance: NOT_APPLICABLE\nConformance: NOT_APPLICABLE\nReview decision: clean",
-            "Conformance: NOT_APPLICABLE\nReview decision: clean\nReview decision: findings",
-            "preamble\nConformance: NOT_APPLICABLE\nReview decision: clean",
-            "Conformance: NOT_APPLICABLE\nActionable: Conformance: NOT_APPLICABLE\n\n    if ready:\n        run()\nActionable: Review decision: findings\nReview decision: findings",
-        )
-    )
-    monkeypatch.setattr(
-        orchestrator_runner, "run_deslop_subprocess", lambda **kwargs: next(outputs)
-    )
-    state = _cycle(tmp_path)
-    failed = orchestrator_runner.run_one_expensive_step(state)
-    assert failed.state["deslop"]["status"] == "failed"
-    failed_again = orchestrator_runner.run_one_expensive_step(failed.state)
-    assert failed_again.state["deslop"]["status"] == "failed"
-    failed_preamble = orchestrator_runner.run_one_expensive_step(failed_again.state)
-    assert failed_preamble.state["deslop"]["status"] == "failed"
-    retried = orchestrator_runner.run_one_expensive_step(failed_preamble.state)
-
-    assert retried.state["deslop"]["status"] == "done"
-    assert retried.state["deslop"]["conformance"] == "NOT_APPLICABLE"
-    assert retried.state["deslop"]["decision"] == "findings"
-    assert retried.state["deslop"]["findings"] == (
-        "Actionable: Conformance: NOT_APPLICABLE\n\n"
-        "    if ready:\n        run()\n"
-        "Actionable: Review decision: findings"
-    )
-
-
-def test_runner_does_not_retry_failed_deslop_for_aborted_cycle(
-    monkeypatch, tmp_path: Path
-) -> None:
-    calls: list[dict[str, object]] = []
-
-    def fake_run(**kwargs: object) -> subprocess.CompletedProcess[str]:
-        calls.append(dict(kwargs))
-        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
-
-    monkeypatch.setattr(orchestrator_runner, "run_deslop_subprocess", fake_run)
-    state = _cycle(tmp_path)
-    state["deslop"]["status"] = "failed"
-    aborted = abort_cycle(state, reason="superseded")
-
-    result = orchestrator_runner.run_one_expensive_step(aborted)
-
-    assert result.ran_step is False
-    assert result.state["stage"] == STAGE_ABORTED
-    assert calls == []

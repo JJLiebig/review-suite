@@ -39,15 +39,6 @@ _GIT_ENV = os.environ | {
 def _isolate_default_state_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(review, "default_state_dir", lambda **_kwargs: tmp_path / "default-state")
 
-    def unexpected_cleanup(**kwargs: object) -> None:
-        raise AssertionError(
-            "Test must stub cleanup or create the cycle with --skip-deslop"
-        )
-
-    monkeypatch.setattr(
-        orchestrator_runner, "run_deslop_subprocess", unexpected_cleanup
-    )
-
 
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
@@ -105,17 +96,6 @@ def _run_review(
     return exit_code, emitted[0]
 
 
-def _run_review_after_cleanup(
-    monkeypatch: pytest.MonkeyPatch, args: list[str]
-) -> tuple[int, dict[str, object]]:
-    result = _run_review(monkeypatch, args)
-    if "--deslop-done" in str(result[1].get("Action", {}).get("cmd", "")):
-        public_id = str(result[1]["review"])
-        _run_review(monkeypatch, ["--id", public_id, "--deslop-done"])
-        return _run_review(monkeypatch, ["--id", public_id])
-    return result
-
-
 def test_main_emits_structured_runtime_error_for_artifact_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -154,29 +134,6 @@ def _without_state_dir_args(
         cleaned.append(arg)
         index += 1
     return cleaned
-
-
-def _stub_deslop(monkeypatch: pytest.MonkeyPatch, *returncodes: int) -> list[list[str]]:
-    calls: list[list[str]] = []
-    codes = list(returncodes) or [0]
-
-    def fake_run(*, command: list[str], cwd: Path) -> subprocess.CompletedProcess:
-        calls.append(command)
-        index = min(len(calls) - 1, len(codes) - 1)
-        verdict = (
-            "CONFORMS"
-            if any(arg.startswith("--review-brief=") for arg in command)
-            else "NOT_APPLICABLE"
-        )
-        return subprocess.CompletedProcess(
-            command,
-            codes[index],
-            stdout=f"Conformance: {verdict}\nReview decision: clean\n",
-            stderr="",
-        )
-
-    monkeypatch.setattr(orchestrator_runner, "run_deslop_subprocess", fake_run)
-    return calls
 
 
 def _review_discovery_config(config: dict[str, object]) -> dict[str, object]:
@@ -549,7 +506,6 @@ def test_requested_model_override_rejects_malformed_opencode() -> None:
 def test_model_override_persists_into_fast_cycle_plan(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _stub_deslop(monkeypatch)
     _stub_review(monkeypatch)
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -617,7 +573,6 @@ def test_fast_reasoning_override_does_not_validate_unused_final_signoff(
 def test_model_override_survives_restart_mode(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _stub_deslop(monkeypatch)
     _stub_review(monkeypatch, "fast-round-1", "deep-round-1")
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -816,7 +771,7 @@ def test_orchestrator_review_helper_records_stage_category_without_predecision_a
     assert result["reviewed_head"] == head
     assert result["output_refs"] == ["rollout://alpha"]
     assert banner_calls == [
-        {"task_name": f"review 1/2 {step_name}", "round_id": result["round_id"]}
+        {"task_name": f"review 1/2 {task_class.replace('_', ' ')}", "round_id": result["round_id"]}
     ]
     assert anchor_calls == []
     assert len(refresh_calls) == 1
@@ -975,7 +930,7 @@ def test_decision_action_surfaces_arena_grade_command(tmp_path: Path) -> None:
             "lane": "review_deep",
         },
         "identity": {"branch": "feature/arena"},
-        "deslop": {"tracked": False, "status": "closed"},
+        "schema_version": review.ORCHESTRATOR_STATE_SCHEMA_VERSION,
         "rounds": [
             {
                 "round_id": "arena-round-1",
@@ -1031,7 +986,7 @@ def test_arena_recovery_action_surfaces_single_reroll(tmp_path: Path) -> None:
             "step": "arena-discovery",
         },
         "identity": {"cwd": str(repo), "base": "main", "branch": "feature/arena"},
-        "deslop": {"tracked": False, "status": "closed"},
+        "schema_version": review.ORCHESTRATOR_STATE_SCHEMA_VERSION,
         "rounds": [
             {
                 "round_id": "arena-round-1",
@@ -1073,7 +1028,7 @@ def test_arena_recovery_action_rerolls_one_blocked_slot_at_a_time(
             "lane": "review_base",
         },
         "identity": {"cwd": str(repo), "base": "main", "branch": "feature/arena"},
-        "deslop": {"tracked": False, "status": "closed"},
+        "schema_version": review.ORCHESTRATOR_STATE_SCHEMA_VERSION,
         "rounds": [
             {
                 "round_id": "arena-round-1",
@@ -1114,7 +1069,7 @@ def test_arena_recovery_action_advances_after_dismissed_blocked_round(
             "lane": "review_base",
         },
         "identity": {"branch": "feature/arena"},
-        "deslop": {"tracked": False, "status": "closed"},
+        "schema_version": review.ORCHESTRATOR_STATE_SCHEMA_VERSION,
         "rounds": [
             {
                 "round_id": "arena-round-1",
@@ -1154,7 +1109,7 @@ def test_arena_recovery_action_surfaces_run_for_sampled_replacement(
             "step": "arena-discovery",
         },
         "identity": {"cwd": str(repo), "base": "main", "branch": "feature/arena"},
-        "deslop": {"tracked": False, "status": "closed"},
+        "schema_version": review.ORCHESTRATOR_STATE_SCHEMA_VERSION,
         "rounds": [
             {
                 "round_id": "arena-round-2",
@@ -1246,7 +1201,7 @@ def test_arena_recovery_action_surfaces_resume_for_running_replacement(
         },
         "identity": {"branch": "feature/arena"},
         "runtime": {"allow_unsafe_windows_wsl_fallback": True},
-        "deslop": {"tracked": False, "status": "closed"},
+        "schema_version": review.ORCHESTRATOR_STATE_SCHEMA_VERSION,
         "rounds": [
             {
                 "round_id": "arena-round-2",
@@ -1358,7 +1313,6 @@ def test_start_observes_head_moved_while_reviewer_runs(monkeypatch, tmp_path):
 def test_new_cycle_defaults_to_base_without_mode(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _stub_deslop(monkeypatch)
     _stub_review(monkeypatch)
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -1385,54 +1339,10 @@ def test_new_cycle_defaults_to_base_without_mode(
     assert tuple(mode_action.choices) == ("fast", "base", "deep")
 
 
-def test_head_change_waits_for_failed_deslop_retry(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    deslop_calls = _stub_deslop(monkeypatch, 9, 0)
-    review_calls = _stub_review(monkeypatch)
-    repo = tmp_path / "repo"
-    state_dir = tmp_path / "state"
-    _use_single_step_base_profile(monkeypatch, state_dir)
-    _init_repo(repo)
-    _commit_file(repo, "app.txt", "base\n", "base")
-    _git(repo, "checkout", "-b", "feature/deslop-head-change")
-    _commit_file(repo, "app.txt", "feature\n", "feature")
-
-    _, created = _run_review(
-        monkeypatch,
-        [
-            "--mode",
-            "base",
-            "--cd",
-            str(repo),
-            "--base",
-            "main",
-            "--state-dir",
-            str(state_dir),
-        ],
-    )
-    public_id = str(created["review"])
-    fixed_head = _commit_file(repo, "app.txt", "feature\nfix\n", "fix review")
-
-    _run_review(monkeypatch, ["--id", public_id, "--state-dir", str(state_dir)])
-
-    state = _cycle_payload(state_dir, public_id)
-    assert state["deslop"]["status"] == "done"
-    assert state["deslop"]["reviewed_head"] == fixed_head
-    assert state["review_progress"]["completed_steps"] == []
-    assert state["identity"]["head"] == fixed_head
-    assert len(deslop_calls) == 2
-    assert review_calls == []
-    _run_review(monkeypatch, ["--id", public_id, "--deslop-done"])
-    _run_review(monkeypatch, ["--id", public_id])
-    assert review_calls[0]["review_scope"]["reviewed_head"] == fixed_head
-
-
 @pytest.mark.parametrize("flag", ["--skip-deslop", "--no-deslop"])
 def test_create_with_skip_deslop_runs_review_without_sidecar(
     flag: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    deslop_calls = _stub_deslop(monkeypatch)
     review_calls = _stub_review(monkeypatch)
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -1474,11 +1384,10 @@ def test_create_with_skip_deslop_runs_review_without_sidecar(
     assert exit_code == 0
     public_id = str(payload["review"])
     assert resumed["review"] == public_id
-    assert len(deslop_calls) == 0
     assert len(review_calls) == 1
     assert len(list((state_dir / "orchestrator" / "cycles").glob("*.json"))) == 1
     state = _cycle_payload(state_dir, public_id)
-    assert state["deslop"] == {"tracked": False, "status": "skipped", "source": "cli"}
+    assert state["skip_deslop"] is True
     assert state["rounds"][0]["round_id"] == "phase_review-round-1"
 
 
@@ -1555,7 +1464,6 @@ def test_review_brief_is_frozen_and_public_output_reports_coverage(
 def test_skip_deslop_does_not_resume_same_head_sidecar_cycle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    deslop_calls = _stub_deslop(monkeypatch)
     review_calls = _stub_review(monkeypatch)
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -1594,34 +1502,24 @@ def test_skip_deslop_does_not_resume_same_head_sidecar_cycle(
     )
 
     assert sidecar["review"] != skipped["review"]
-    assert len(deslop_calls) == 0
     assert len(review_calls) == 2
     assert len(list((state_dir / "orchestrator" / "cycles").glob("*.json"))) == 2
-    assert (
-        _cycle_payload(state_dir, str(sidecar["review"]))["deslop"]["status"]
-        == "tracked"
-    )
-    assert _cycle_payload(state_dir, str(skipped["review"]))["deslop"] == {
-        "tracked": False,
-        "status": "skipped",
-        "source": "cli",
-    }
+    assert not _cycle_payload(state_dir, str(sidecar["review"])).get("skip_deslop")
+    assert _cycle_payload(state_dir, str(skipped["review"]))["skip_deslop"]
 
 
 def test_id_auto_records_structured_clean_and_runs_next_step(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _stub_deslop(monkeypatch)
-    review_calls = _stub_receipt_review(monkeypatch, "clean", "clean")
+    review_calls = _stub_receipt_review(monkeypatch, "clean", "clean", "clean")
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
-    _use_compact_base_profile(monkeypatch, state_dir)
     _init_repo(repo)
     _commit_file(repo, "app.txt", "base\n", "base")
     _git(repo, "checkout", "-b", "feature/auto-clean")
     _commit_file(repo, "app.txt", "feature\n", "feature")
 
-    _, created = _run_review_after_cleanup(
+    _, created = _run_review(
         monkeypatch,
         [
             "--mode",
@@ -1641,21 +1539,19 @@ def test_id_auto_records_structured_clean_and_runs_next_step(
     assert state["pending_action"] == {
         "kind": "run-review-step",
         "step_index": 1,
-        "step": "base-signoff",
+        "step": "deslop",
+        "step_kind": "deslop",
     }
 
-    exit_code, final = _run_review_after_cleanup(
+    exit_code, final = _run_review(
         monkeypatch, ["--id", public_id, "--state-dir", str(state_dir)]
     )
 
     assert exit_code == 0
     assert len(review_calls) == 2
-    _run_review_after_cleanup(
-        monkeypatch, ["--id", public_id, "--state-dir", str(state_dir)]
-    )
-    _, final = _run_review_after_cleanup(
-        monkeypatch, ["--id", public_id, "--deslop-done"]
-    )
+    assert final["conformance"] == "CONFORMS"
+    _, final = _run_review(monkeypatch, ["--id", public_id])
+    assert len(review_calls) == 3
     _assert_github_handoff(
         final["Action"],
         public_id=public_id,
@@ -1663,7 +1559,7 @@ def test_id_auto_records_structured_clean_and_runs_next_step(
         blocked_by=["full_suite:unknown", "ci:unknown"],
     )
     state = _cycle_payload(state_dir, public_id)
-    assert [item["command"] for item in state["rounds"]] == ["clean", "clean"]
+    assert [item["command"] for item in state["rounds"]] == ["clean", "clean", "clean"]
     assert state["validation"]["review_green"] == "passed"
 
 
@@ -1723,12 +1619,11 @@ def test_public_id_allocation_preserves_index_updates_written_before_lock(
     }
 
 
-def test_id_show_findings_prefers_open_cleanup_then_latest_review_without_running(
+def test_id_show_findings_uses_latest_available_review_without_running(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _stub_deslop(monkeypatch)
     review_calls = _stub_review(monkeypatch, "phase_review-round-1")
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -1747,9 +1642,9 @@ def test_id_show_findings_prefers_open_cleanup_then_latest_review_without_runnin
         "--state-dir",
         str(state_dir),
     ]
-    _, created = _run_review_after_cleanup(monkeypatch, args)
+    _, created = _run_review(monkeypatch, args)
     public_id = str(created["review"])
-    _run_review_after_cleanup(monkeypatch, args)
+    _run_review(monkeypatch, args)
     state = _cycle_payload(state_dir, public_id)
     round_id = str(state["rounds"][-1]["round_id"])
     round_state_dir = state_dir / "orchestrator" / "review-rounds"
@@ -1816,24 +1711,6 @@ def test_id_show_findings_prefers_open_cleanup_then_latest_review_without_runnin
     assert "status:" not in captured.out
     assert "Alpha recovered finding" in captured.out
 
-    state["deslop"].update(
-        tracked=True, status="done", findings="Closure recovered finding"
-    )
-    _write_cycle_payload(state_dir, public_id, state)
-    assert review.main() == 0
-    captured = capsys.readouterr()
-    assert "Closure recovered finding" in captured.out
-    assert "Alpha recovered finding" not in captured.out
-    state["deslop"].update(tracked=False, status="closed")
-    _write_cycle_payload(state_dir, public_id, state)
-    assert review.main() == 0
-    captured = capsys.readouterr()
-    assert "Alpha recovered finding" in captured.out
-    assert "Closure recovered finding" not in captured.out
-    assert (
-        _cycle_payload(state_dir, public_id)["deslop"]["findings"]
-        == "Closure recovered finding"
-    )
     assert len(review_calls) == before_calls
 
 
@@ -1842,10 +1719,7 @@ def test_id_show_status_reports_cycle_without_advancing(
 ) -> None:
     review_calls = _stub_review(monkeypatch, "phase_review-round-1")
 
-    def fail_deslop(*, command: list[str], cwd: Path) -> subprocess.CompletedProcess:
-        raise AssertionError("show-status fixture must not run deslop")
 
-    _stub_deslop(monkeypatch)
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
     _init_repo(repo)
@@ -1853,7 +1727,7 @@ def test_id_show_status_reports_cycle_without_advancing(
     _git(repo, "checkout", "-b", "feature/show-status")
     _commit_file(repo, "app.txt", "feature\n", "feature")
 
-    _, created = _run_review_after_cleanup(
+    _, created = _run_review(
         monkeypatch,
         [
             "--mode",
@@ -1867,7 +1741,6 @@ def test_id_show_status_reports_cycle_without_advancing(
         ],
     )
     public_id = str(created["review"])
-    monkeypatch.setattr(orchestrator_runner, "run_deslop_subprocess", fail_deslop)
     before_state = _cycle_payload(state_dir, public_id)
     before_calls = len(review_calls)
     (repo / "scratch.txt").write_text("dirty\n", encoding="utf-8")
@@ -1888,7 +1761,6 @@ def test_id_show_status_reports_cycle_without_advancing(
         payload["merge_base"] == str(dict(before_state["identity"])["merge_base"])[:12]
     )
     assert payload["rounds"] == 1
-    assert payload["deslop"] == "skipped"
     assert payload["review_brief"] == "unavailable"
     assert payload["design_conformance_context"] == "unavailable"
     assert "worktree" not in payload
@@ -1943,7 +1815,6 @@ def test_show_status_requires_id(
 def test_id_collects_running_round_without_spawning_duplicate(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _stub_deslop(monkeypatch)
     review_calls = _stub_review(
         monkeypatch, "phase_review-round-1", "phase_review-round-duplicate"
     )
@@ -1965,7 +1836,7 @@ def test_id_collects_running_round_without_spawning_duplicate(
         "--state-dir",
         str(state_dir),
     ]
-    _, created = _run_review_after_cleanup(monkeypatch, args)
+    _, created = _run_review(monkeypatch, args)
     public_id = str(created["review"])
 
     state = _cycle_payload(state_dir, public_id)
@@ -1992,7 +1863,7 @@ def test_id_collects_running_round_without_spawning_duplicate(
 
     monkeypatch.setattr(orchestrator_runner, "resume_review_step", fake_resume)
 
-    exit_code, payload = _run_review_after_cleanup(
+    exit_code, payload = _run_review(
         monkeypatch, ["--id", public_id, "--state-dir", str(state_dir)]
     )
 
@@ -2016,7 +1887,6 @@ def test_restart_brief_supersedes_invalid_cycle_with_fresh_same_mode_ladder(
     tmp_path: Path,
     invocation_wsl: bool,
 ) -> None:
-    _stub_deslop(monkeypatch)
     _use_compact_base_profile(monkeypatch, tmp_path / "state", include_deep=True)
     review_calls = _stub_review(monkeypatch, "old-round", "replacement-round")
     repo = tmp_path / "repo"
@@ -2116,7 +1986,7 @@ def test_restart_brief_supersedes_invalid_cycle_with_fresh_same_mode_ladder(
         "full_suite": "unknown",
         "ci": "unknown",
     }
-    assert new_state["deslop"] == {"tracked": True, "status": "tracked"}
+    assert not new_state.get("skip_deslop")
     assert new_state["comments"]["items"] == []
     assert new_state["convergence"]["accepted_findings_heads"] == []
     assert [item["round_id"] for item in new_state["rounds"]] == ["replacement-round"]
@@ -2138,7 +2008,6 @@ def test_fast_review_can_restart_into_deep_without_becoming_a_restart_target(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    deslop_calls = _stub_deslop(monkeypatch)
     review_calls = _stub_review(monkeypatch, "fast-round-1", "deep-round-1")
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -2181,17 +2050,12 @@ def test_fast_review_can_restart_into_deep_without_becoming_a_restart_target(
     new_id = str(restarted["review"])
     assert exit_code == 0
     assert new_id != old_id
-    assert len(deslop_calls) == 0
     assert len(review_calls) == 2
     assert _cycle_payload(state_dir, old_id)["stage"] == "aborted"
     new_state = _cycle_payload(state_dir, new_id)
     assert new_state["mode"] == {"requested": "deep", "effective": "deep"}
     assert new_state["restart"]["from_mode"] == "fast"
-    assert new_state["deslop"] == (
-        {"tracked": False, "status": "skipped", "source": "cli"}
-        if skip_cleanup
-        else {"tracked": True, "status": "tracked"}
-    )
+    assert bool(new_state.get("skip_deslop")) is skip_cleanup
 
     restart_action = next(
         action
@@ -2205,7 +2069,6 @@ def test_restart_mode_requires_escalation_reason_and_stricter_mode(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    _stub_deslop(monkeypatch)
     _stub_review(monkeypatch)
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -2262,7 +2125,6 @@ def test_restart_mode_rejects_dirty_worktree(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    _stub_deslop(monkeypatch)
     _stub_review(monkeypatch)
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -2318,7 +2180,6 @@ def test_restart_mode_rejects_changed_head(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    _stub_deslop(monkeypatch)
     _stub_review(monkeypatch)
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -2379,129 +2240,6 @@ def test_review_orchestrator_help_hides_internal_selection() -> None:
     assert "--state-dir" not in help_text
 
 
-@pytest.mark.parametrize(
-    "change", ["empty_commit", "message_amend", "equivalent_rebase"]
-)
-def test_cleanup_drift_requires_dismissal_after_changes_without_material_fixes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str
-) -> None:
-    cleanup_calls = _stub_deslop(monkeypatch)
-    reviews = _stub_review(monkeypatch)
-    repo, state_dir = tmp_path / "repo", tmp_path / "state"
-    _use_single_step_base_profile(monkeypatch, state_dir)
-    _init_repo(repo)
-    _commit_file(repo, "README.md", "base\n", "base")
-    _git(repo, "checkout", "-b", "feature/drift")
-    head = _commit_file(repo, "app.txt", "feature\n", "feature")
-    _, opened = _run_review(
-        monkeypatch,
-        [
-            "--mode",
-            "base",
-            "--cd",
-            str(repo),
-            "--base",
-            "main",
-            "--state-dir",
-            str(state_dir),
-        ],
-    )
-    public_id = str(opened["review"])
-    state = _cycle_payload(state_dir, public_id)
-    state["deslop"].update(conformance="MATERIALLY_DRIFTED", decision="findings")
-    _write_cycle_payload(state_dir, public_id, state)
-    if change == "equivalent_rebase":
-        _git(repo, "checkout", "main")
-        _commit_file(repo, "README.md", "new base\n", "main advances")
-        _git(repo, "checkout", "feature/drift")
-        _git(repo, "rebase", "main")
-    elif change == "empty_commit":
-        _git(repo, "commit", "--allow-empty", "-m", "no code changes")
-    else:
-        _git(repo, "commit", "--amend", "-m", "new message")
-    assert _git(repo, "rev-parse", "HEAD") != head
-    _, pending = _run_review(monkeypatch, ["--id", public_id])
-    assert "dismiss" in pending["Action"]["choices"]
-    assert _cycle_payload(state_dir, public_id)["deslop"]["status"] == "done"
-    if change == "equivalent_rebase":
-        for extra_args in ([], ["--amend"]):
-            _git(
-                repo,
-                "commit",
-                "--allow-empty",
-                *extra_args,
-                "-m",
-                "still no cleanup fixes",
-            )
-            _, pending = _run_review(monkeypatch, ["--id", public_id])
-            assert "dismiss" in pending["Action"]["choices"]
-            assert _cycle_payload(state_dir, public_id)["deslop"]["status"] == "done"
-    errors = []
-    monkeypatch.setattr(
-        review, "emit_error", lambda message, **kwargs: errors.append(message) or 2
-    )
-    monkeypatch.setattr(sys, "argv", ["review.py", "--id", public_id, "--deslop-done"])
-    assert review.main() == 2
-    assert "explicit dismissal" in errors[-1]
-    if change == "equivalent_rebase":
-        _amend_file(repo, "app.txt", "simplified\n")
-    else:
-        _run_review(
-            monkeypatch,
-            [
-                "--id",
-                public_id,
-                "--deslop-done",
-                "--reason",
-                "Allowed by the frozen brief",
-            ],
-        )
-    _run_review(monkeypatch, ["--id", public_id])
-    assert _cycle_payload(state_dir, public_id)["deslop"]["status"] == "closed"
-    assert len(reviews) == 1
-    assert len(cleanup_calls) == 1
-
-
-def test_deslop_done_is_primary_action_when_no_other_action_remains() -> None:
-    state = {"deslop": {"tracked": True, "status": "done"}}
-    state_dir = Path("state")
-
-    action = review._with_deslop_done_action(
-        state, None, "rvw_example", state_dir=state_dir
-    )
-
-    assert action == {
-        "cmd": review._review_command(
-            "rvw_example", "--deslop-done", state_dir=state_dir
-        ),
-        "note": "Acknowledge the exact-head closure before continuing.",
-    }
-
-
-def test_deslop_done_requires_id_and_rejects_other_actions(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    errors: list[str] = []
-    monkeypatch.setattr(
-        review, "emit_error", lambda message, **kwargs: errors.append(str(message)) or 2
-    )
-    monkeypatch.setattr(review, "default_state_dir", lambda **_kwargs: tmp_path / "state")
-    monkeypatch.setattr(sys, "argv", ["review.py", "--deslop-done"])
-
-    assert review.main() == 2
-    assert errors[-1] == "--deslop-done requires --id"
-
-    for read_only_flag in ("--show-findings", "--show-status"):
-        monkeypatch.setattr(
-            sys,
-            "argv",
-            ["review.py", "--id", "rvw_example", "--deslop-done", read_only_flag],
-        )
-
-        assert review.main() == 2
-        assert "--deslop-done cannot be combined" in errors[-1]
-
-
 def test_review_step_output_is_not_reprinted_by_review_py(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2522,7 +2260,7 @@ def test_review_step_output_is_not_reprinted_by_review_py(
     _git(repo, "switch", "-c", "feature")
     _commit_file(repo, "app.txt", "feature\n", "feature")
 
-    exit_code, payload = _run_review_after_cleanup(
+    exit_code, payload = _run_review(
         monkeypatch,
         [
             "--skip-deslop",
@@ -2548,7 +2286,6 @@ def test_review_step_output_is_not_reprinted_by_review_py(
 def test_id_rejects_creation_context_flags(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _stub_deslop(monkeypatch)
     _stub_review(monkeypatch)
     repo = tmp_path / "repo"
     state_dir = tmp_path / "default-state"
@@ -2853,7 +2590,6 @@ def test_unknown_id_is_an_error(
 def test_id_rejects_model_override(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _stub_deslop(monkeypatch)
     _stub_review(monkeypatch)
     repo = tmp_path / "repo"
     _init_repo(repo)
@@ -2933,7 +2669,6 @@ def test_mode_rerun_allows_non_overlapping_merge_base_drift_without_rerunning_de
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    deslop_calls = _stub_deslop(monkeypatch)
     review_calls = _stub_review(monkeypatch, "phase_review-round-1", output="[P1] Concrete regression.")
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -2943,7 +2678,7 @@ def test_mode_rerun_allows_non_overlapping_merge_base_drift_without_rerunning_de
     _git(repo, "checkout", "-b", "feature/base-drift")
     original_head = _commit_file(repo, "src/app.txt", "feature\n", "feature")
 
-    _, created = _run_review_after_cleanup(
+    _, created = _run_review(
         monkeypatch,
         [
             "--mode",
@@ -2957,7 +2692,6 @@ def test_mode_rerun_allows_non_overlapping_merge_base_drift_without_rerunning_de
         ],
     )
     public_id = str(created["review"])
-    assert len(deslop_calls) == 0
 
     _git(repo, "checkout", "main")
     current_base = _commit_file(repo, "docs/notes.md", "main notes\n", "main moves")
@@ -2966,7 +2700,7 @@ def test_mode_rerun_allows_non_overlapping_merge_base_drift_without_rerunning_de
     rebased_head = _git(repo, "rev-parse", "HEAD")
     assert rebased_head != original_head
 
-    exit_code, resumed = _run_review_after_cleanup(
+    exit_code, resumed = _run_review(
         monkeypatch,
         [
             "--mode",
@@ -2982,7 +2716,6 @@ def test_mode_rerun_allows_non_overlapping_merge_base_drift_without_rerunning_de
 
     assert exit_code == 0
     assert resumed["review"] == public_id
-    assert len(deslop_calls) == 1
     assert len(review_calls) == 2
     assert len(list((state_dir / "orchestrator" / "cycles").glob("*.json"))) == 1
     state = _cycle_payload(state_dir, public_id)
@@ -2997,7 +2730,6 @@ def test_mode_rerun_after_non_equivalent_base_drift_starts_fresh_cycle(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    deslop_calls = _stub_deslop(monkeypatch)
     _stub_review(monkeypatch, "phase_review-round-1")
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -3044,7 +2776,6 @@ def test_mode_rerun_after_non_equivalent_base_drift_starts_fresh_cycle(
 
     assert exit_code == 0
     assert fresh["review"] != old_id
-    assert len(deslop_calls) == 0
     state = _cycle_payload(state_dir, str(fresh["review"]))
     assert state["identity"]["head"] == edited_head
     assert len(list((state_dir / "orchestrator" / "cycles").glob("*.json"))) == 2
@@ -3054,7 +2785,6 @@ def test_mode_rerun_after_initial_review_commit_reuses_cycle(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    deslop_calls = _stub_deslop(monkeypatch)
     review_calls = _stub_review(
         monkeypatch, "phase_review-round-1", "phase_review-round-2", output="[P1] Concrete regression."
     )
@@ -3066,7 +2796,7 @@ def test_mode_rerun_after_initial_review_commit_reuses_cycle(
     _git(repo, "checkout", "-b", "feature/deslop-new-commit")
     _commit_file(repo, "app.txt", "feature\n", "feature")
 
-    _, created = _run_review_after_cleanup(
+    _, created = _run_review(
         monkeypatch,
         [
             "--mode",
@@ -3082,7 +2812,7 @@ def test_mode_rerun_after_initial_review_commit_reuses_cycle(
     old_id = str(created["review"])
     new_head = _commit_file(repo, "app.txt", "feature\nnew work\n", "continue feature")
 
-    exit_code, fresh = _run_review_after_cleanup(
+    exit_code, fresh = _run_review(
         monkeypatch,
         [
             "--mode",
@@ -3098,7 +2828,6 @@ def test_mode_rerun_after_initial_review_commit_reuses_cycle(
 
     assert exit_code == 0
     assert fresh["review"] == old_id
-    assert len(deslop_calls) == 1
     state = _cycle_payload(state_dir, old_id)
     assert state["identity"]["head"] == new_head
     assert len(review_calls) == 2
