@@ -14,6 +14,7 @@ import review_suite_arena as arena
 import review_suite_local as local
 from review_suite_core import reviewer_runtime
 from review_suite_core.findings_tool import respond
+from review_suite_core.patch_identity import reviewed_receipt
 from test_review_orchestrator_cli import _commit_file, _git, _init_repo
 
 
@@ -34,7 +35,10 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
     roster = {"settings": {}, "variants": variants}
     scope = {"base": "branch-base", "merge_base": base, "reviewed_head": head}
     if delta:
-        scope["patch_delta"] = {"reviewed_base": base, "reviewed_head": previous_head}
+        scope["patch_delta"] = reviewed_receipt({"identity": {
+            "cwd": str(repository), "base": "branch-base", "merge_base": base, "head": previous_head,
+        }})
+        assert isinstance(scope["patch_delta"]["patch"], dict)
     expected_launches = 1 if delta else 2
     finding = {
         "severity": "P1", "path": "removed.py" if delta else "src.py",

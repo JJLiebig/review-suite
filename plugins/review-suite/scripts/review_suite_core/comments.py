@@ -242,7 +242,7 @@ def _label(item: Comment) -> str:
     return f"{_location(item)} — {item['text']}"
 
 
-_OID = r"(?:[0-9a-f]{64}|[0-9a-f]{40})"
+_OID = r"[0-9a-f]{7,64}"
 _COMMIT_MENTION = re.compile(
     r"(?P<label>\b(?:commits?(?: range)?|git sha|merge[- ]base|fixed (?:in|at))\s*[:=]?\s*[`'\"]?)?"
     rf"(?<![\w/.-])(?P<start>{_OID})(?:(?P<separator>\.{{2,3}})(?P<end>{_OID}))?(?![\w/-])",
@@ -269,6 +269,14 @@ def display_commit_mentions(text: str, *commits: str | None) -> str:
 def _display_finding_text(item: Comment, text: str) -> str:
     commits = [item["reviewed_head"], *(event["sha"] for event in item["thread"] if "sha" in event)]
     return display_commit_mentions(text, *commits)
+
+
+def render_review_brief(state: dict[str, Any]) -> str:
+    identity = state.get("identity") or {}
+    return display_commit_mentions(
+        str(state.get("review_brief") or ""),
+        *(identity.get(key) for key in ("base", "merge_base", "head")),
+    )
 
 
 def render_findings_list(

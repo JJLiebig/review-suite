@@ -260,7 +260,7 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
             "Evaluate the replies to your findings against the committed fixes. "
             "File new findings only for regressions introduced by those fixes. "
             f"Resolve exactly these finding IDs: {ids}. Submit one verdict per ID; no other IDs.\n\n"
-            f"<review_brief>\n{state.get('review_brief') or ''}\n</review_brief>\n"
+            f"<review_brief>\n{comments.render_review_brief(state)}\n</review_brief>\n"
             f"<review_ledger>\n{comments.render_ledger_for_prompt(selected)}\n</review_ledger>"
         )
         allow_fallback = bool((state.get("runtime") or {}).get("allow_unsafe_windows_wsl_fallback"))

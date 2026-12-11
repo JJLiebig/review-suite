@@ -149,9 +149,11 @@ def test_build_local_review_request_keeps_terminal_contract_after_custom_block(
     assert "=== BEGIN DIFF ===" not in request.prompt
 
 
+@pytest.mark.parametrize("length", [12, 40])
 def test_build_local_review_request_linear_commit_range_uses_native_base(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    length: int,
 ) -> None:
     base, head = "a" * 40, "b" * 40
     monkeypatch.setattr(
@@ -169,17 +171,17 @@ def test_build_local_review_request_linear_commit_range_uses_native_base(
     request = build_local_review_request(
         review_cwd=tmp_path,
         base="main",
-        commit_values=[base, head],
+        commit_values=[base[:length], head[:length]],
         instruction_builder=build_base_instructions,
         custom_instructions=None,
     )
 
-    assert request.review_scope["base"] == base
-    assert request.review_scope["commit"] == base
-    assert request.review_scope["commit_end"] == head
+    assert request.review_scope["base"] == base[:length]
+    assert request.review_scope["commit"] == base[:length]
+    assert request.review_scope["commit_end"] == head[:length]
     assert request.review_scope["reviewed_head"] == head
     assert "commit range `aaaaaaa..bbbbbbb`" in request.prompt
-    assert base not in request.prompt and head not in request.prompt
+    assert base[:length] not in request.prompt and head[:length] not in request.prompt
     assert "=== BEGIN DIFF ===" not in request.prompt
 
 

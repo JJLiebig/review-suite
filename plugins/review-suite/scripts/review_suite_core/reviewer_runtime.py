@@ -289,9 +289,10 @@ def run_reviewer_turn(
         Namespace(base=base, commit=commit, commit_end=commit_end), session_id, service_tier,
         allow_unsafe_windows_wsl_fallback, bool(interaction_diffs),
     )
+    delta = patch_delta or {}
     prompt = display_commit_mentions(
         prompt, base, commit, commit_end, head, snapshot_base,
-        *(patch_delta or {}).values(),
+        delta.get("reviewed_base"), delta.get("reviewed_head"),
         (snapshot.get("base_interaction") or {}).get("old_base"),
     )
     if not session_id:
