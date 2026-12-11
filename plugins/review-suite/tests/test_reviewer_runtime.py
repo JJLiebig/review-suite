@@ -30,6 +30,25 @@ def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
     assert _call(first, "resolve", [])["isError"]
 
 
+def test_published_tools_describe_the_records_for_each_turn(tmp_path):
+    request = {"method": "tools/list"}
+    [file_tool] = respond(tmp_path, request)["tools"]
+    assert file_tool["name"] == "file"
+    schema = file_tool["inputSchema"]
+    assert schema["required"] == ["records"]
+    record_schema = schema["properties"]["records"]["items"]
+    assert set(record_schema["required"]) == {"severity", "path", "line", "text"}
+    assert record_schema["properties"]["severity"]["enum"] == ["P0", "P1", "P2", "P3"]
+    assert record_schema["properties"]["line"]["minimum"] == 1
+
+    (tmp_path / "confirmation.json").touch()
+    _, resolve_tool = respond(tmp_path, request)["tools"]
+    assert resolve_tool["name"] == "resolve"
+    assert resolve_tool["inputSchema"]["properties"]["records"]["items"]["type"] == "array"
+    for example in ('[[7, "addressed"]]', '[[7, "withdraw"]]', '[[7, "maintain", "reason"]]'):
+        assert example in resolve_tool["description"]
+
+
 def test_confirmation_validates_against_bound_session(tmp_path):
     context = {
         "ledger": {"items": [{
@@ -61,6 +80,8 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
         assert command[-3:] == ["resume", "native", "-"]
         assert command[command.index("-s") + 1] == "read-only"
         assert kwargs["cwd"] == root
+        assert "P0, P1, P2, or P3" in kwargs["input"]
+        assert "positive integer" in kwargs["input"]
         turn = next(slot.iterdir())
         if submit:
             _call(turn, "file", [])

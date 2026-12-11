@@ -57,8 +57,9 @@ TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS = (
 
 def findings_file_instruction(command: str) -> str:
     return (
-        f"At the end of the review, call `{command}` once with a single array of findings. "
-        "Each item is an object with `severity`, `path`, `line`, and `text`. Pass an empty array when there are no findings. "
+        f"At the end of the review, call `{command}` once with a single `records` array. "
+        "Each finding has `severity` (P0, P1, P2, or P3), `path` (file path), "
+        "`line` (positive integer), and `text` (finding and evidence). Pass `[]` when there are no findings. "
         "Keep non-blocking scope questions out of the array."
     )
 
