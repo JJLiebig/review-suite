@@ -2347,7 +2347,7 @@ def _reply_cli(argv):
             state = _bind_live_head(state, live)
             if equivalent:
                 conversation.current_round(state)["equivalent_reviewed_head"] = equivalent
-        else:
+        elif not state.get("base_interaction_pending"):
             resumed = _resume_progress(state, state_dir=state_dir)
             advance = resumed != state and resumed["stage"] == STAGE_CREATED
             state = resumed
@@ -2779,23 +2779,24 @@ def _check_base_interaction(
             ensure_clean_git_worktree(cwd)
             head = current_head(cwd)
             accepted = acceptance(state, head)
+            current_binding = {
+                "head": head,
+                "base": accepted["accepted_base"],
+                "patch": accepted["patch"],
+            } if accepted else None
             pending = dict(state.get("base_interaction_pending") or {})
-            if pending and not pending.get("round_id") and (
-                not accepted or pending["binding"]["head"] != head
-                or pending["binding"]["base"] != accepted["accepted_base"]
-            ):
-                state.pop("base_interaction_pending", None)
+            if pending and not pending.get("round_id") and pending["binding"] != current_binding:
+                state.update(
+                    stage=pending["stage"], pending_action=pending["pending_action"],
+                    review_heads=pending["review_heads"],
+                )
+                state.pop("base_interaction_pending")
                 state = save_cycle(state_dir, state, preserve_validation=True)
                 pending = {}
             if not accepted and not pending:
                 if reason:
                     raise ValueError("cannot override a base interaction after the PR patch changed")
                 return _drive_review(state, state_dir=state_dir)
-            current_binding = {
-                "head": head,
-                "base": accepted["accepted_base"],
-                "patch": accepted["patch"],
-            } if accepted else None
             binding = pending.get("binding") or current_binding
             if pending:
                 head = binding["head"]
@@ -2821,13 +2822,6 @@ def _check_base_interaction(
                 return save_cycle(
                     state_dir, state, preserve_validation=True, pending_base_round=override.get("round_id")
                 )
-            if not pending:
-                observed = record_acceptance(state, accepted)
-                if not bound_interaction(observed, accepted, recorded=True)["check"]:
-                    if observed is not state:
-                        state = save_cycle(state_dir, observed, preserve_validation=True)
-                    return state
-                state = observed
             if state["stage"] in conversation.STAGES:
                 return state
             if not pending and state["stage"] not in {
@@ -2849,7 +2843,7 @@ def _check_base_interaction(
                 if payload.get("status") in {"sampled", "failed"} or (
                     payload.get("status") == "completed" and payload_has_blocked_runs(payload)
                 ):
-                    if not accepted or binding["head"] != current_head(cwd) or binding["base"] != accepted["accepted_base"]:
+                    if binding != current_binding:
                         state["stage"] = pending["stage"]
                         state["pending_action"] = pending["pending_action"]
                         state["review_heads"] = pending["review_heads"]
@@ -2858,8 +2852,8 @@ def _check_base_interaction(
                         pending = {}
                         if not accepted:
                             return _drive_review(state, state_dir=state_dir)
-                        head = current_head(cwd)
-                        binding = {"head": head, "base": accepted["accepted_base"], "patch": accepted["patch"]}
+                        binding = current_binding
+                        head = binding["head"]
                     else:
                         pending.pop("round_id")
                         state["base_interaction_pending"] = pending
@@ -2873,7 +2867,13 @@ def _check_base_interaction(
                     round_state_dir=None,
                 )
             else:
-                state = record_acceptance(state, accepted)
+                observed = record_acceptance(state, accepted)
+                scope = bound_interaction(observed, accepted, recorded=True)
+                if not scope["check"]:
+                    if observed is not state:
+                        return save_cycle(state_dir, observed, preserve_validation=True)
+                    return state
+                state = observed
                 config = _config_with_model_override(
                     load_config(state_dir), dict(state.get("model_override") or {}),
                     include_final_signoff=False, include_deslop=False,
@@ -2902,7 +2902,6 @@ def _check_base_interaction(
                     latest["conversation_rounds"] = latest.get("conversation_rounds", 0) + 1
                     save_cycle(state_dir, latest, preserve_validation=True)
 
-                scope = bound_interaction(state, accepted, recorded=True)
                 diffs = interaction_diffs(accepted, scope)
                 prompt = interaction_prompt(binding, scope, diffs)
                 result = run_receipt_review_step(

@@ -769,7 +769,9 @@ def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
     assert flow["closed"] == ["round-1-bravo"]
 
 
-@pytest.mark.parametrize("outcome", ["clean", "reply_clean", "finding", "retry_clean", "retry_blocked"])
+@pytest.mark.parametrize(
+    "outcome", ["clean", "reply_clean", "finding", "retry_clean", "retry_blocked", "retry_no_drift"],
+)
 def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome):
     cli = flow["cli"]
     repo = flow["repo"]
@@ -798,6 +800,12 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome
         recorded = json.loads(cli("--show-status", "--json"))
         assert recorded["next_action"] == "continue"
         assert json.loads(flow["branch_status"]())["next_action"] == "continue"
+        if outcome == "retry_no_drift":
+            _git(repo, "rebase", "--onto", "main^", "main")
+            cli()
+            assert "base_interaction_pending" not in flow["state"]()
+            assert len(flow["rounds"]) == 2
+            return
 
         def check_pending_retry():
             recorded = json.loads(cli("--show-status", "--json"))
@@ -910,7 +918,8 @@ def test_base_interaction_convergence_decision_routes_to_restart(flow):
     assert len(flow["rounds"]) == 5
 
 
-def test_start_routes_an_interrupted_base_check_to_recovery(flow, monkeypatch):
+@pytest.mark.parametrize(("retry", "reply"), [(False, False), (True, False), (False, True)])
+def test_continue_routes_an_interrupted_base_check_to_recovery(flow, monkeypatch, retry, reply):
     cli = flow["cli"]
     repo = flow["repo"]
     flow["responses"].append([[], []])
@@ -920,6 +929,9 @@ def test_start_routes_an_interrupted_base_check_to_recovery(flow, monkeypatch):
     _git(repo, "commit", "-m", "rename shared contract")
     _git(repo, "switch", "change")
     _git(repo, "rebase", "main")
+    if retry:
+        flow["responses"].append([None])
+        assert cli()["next_action"] == "continue"
 
     def interrupted(**kwargs):
         raise KeyboardInterrupt
@@ -932,7 +944,10 @@ def test_start_routes_an_interrupted_base_check_to_recovery(flow, monkeypatch):
 
     _commit_file(repo, "app.txt", "changed patch", "change the patch")
     flow["responses"].append([[], []])
-    cli()
+    if reply:
+        cli("reply", "[]", "--full-suite", "passed", "--ci", "passed")
+    else:
+        cli()
     assert "base_interaction_pending" not in flow["state"]()
     assert "base_interaction" not in flow["rounds"][-1]["review_scope"]
 

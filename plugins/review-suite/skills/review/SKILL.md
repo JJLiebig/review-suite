@@ -38,9 +38,10 @@ python "<review-suite-plugin-root>/scripts/review.py" reply --id <id> '[[[1,3],"
 ```
 
 The reply advances the review and prints the next findings or action. Follow
-the emitted command. If the batch includes an accepted P0/P1 correctness fix,
-a fresh round reviews the whole change. Otherwise each reply goes back to the
-reviewer who filed the finding. Send deadlocks to the caller for `--decide`.
+the emitted command. Accepted P0/P1 correctness fixes trigger a fresh round
+over the whole change once any rejections are settled. Fixes from a base
+interaction get a review of the changed patch. Other replies go back to the
+reviewer who filed each finding. Send deadlocks to the caller for `--decide`.
 
 Record completed validation on the final reply. Use `[]` with the same flags
 on a clean review or when a later validation gate is due.
