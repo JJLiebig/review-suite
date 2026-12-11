@@ -2391,25 +2391,26 @@ def _reply_cli(argv):
         live = _current_cycle_identity_if_compatible(state, search_fix_ancestors=True)
         if not live:
             raise ValueError("Commit fixes on the clean review branch and resolve base changes first")
-        root = cwd_path_from_normalized(state["identity"]["cwd"])
-        equivalent = (live.get("base_drift") or {}).get("equivalent_reviewed_head")
-        previous = equivalent or state["identity"]["head"]
-        if live["head"] != previous and not is_ancestor(root, previous, live["head"]):
-            raise ValueError("The current head must descend from the reviewed head")
+        advance = bool(replies)
         if replies:
+            root = cwd_path_from_normalized(state["identity"]["cwd"])
+            equivalent = (live.get("base_drift") or {}).get("equivalent_reviewed_head")
+            previous = equivalent or state["identity"]["head"]
+            if live["head"] != previous and not is_ancestor(root, previous, live["head"]):
+                raise ValueError("The current head must descend from the reviewed head")
             conversation.reply(state, replies, root=root, head=live["head"], equivalent_head=equivalent)
             state = _bind_live_head(state, live)
             if equivalent:
                 conversation.current_round(state)["equivalent_reviewed_head"] = equivalent
+        else:
+            resumed = _resume_progress(state, state_dir=state_dir)
+            advance = resumed != state and resumed["stage"] == STAGE_CREATED
+            state = resumed
         if has_validation or args.validation_note is not None:
             state = _record_validation_status(state, args, head=live["head"])
         state = _save_and_mirror(state_dir, state)
-        # A check-only reply can complete a validation gate. It does not retry
-        # an interrupted or failed paid turn.
-        if replies:
+        if advance:
             state = _drive_review(state, state_dir=state_dir)
-        elif (resumed := _resume_progress(state, state_dir=state_dir)) != state:
-            state = _save_and_mirror(state_dir, resumed)
         return _render_worker(state, state_dir=state_dir)
 
 
@@ -2782,7 +2783,8 @@ def _render_worker(state, *, state_dir):
     stage = state["stage"]
     head = _identity_head(state)
     summary = review_ladder_summary(state, current_head=head)
-    if summary.get("base_interaction", {}).get("check") and not fast_retry_capped(state):
+    check_base = state.get("base_interaction_pending") or summary.get("base_interaction", {}).get("check")
+    if check_base and stage not in conversation.STAGES and not fast_retry_capped(state):
         write_text(_review_command(state["public_id"], "--check-base-interaction", state_dir=state_dir))
         return 0
     if summary["done"] and head and _current_cycle_identity_if_compatible(state):
@@ -2803,8 +2805,12 @@ def _render_worker(state, *, state_dir):
         write_text("Reviewer confirmation failed. Retry this review to recover.")
     if choices := action.get("choices"):
         write_text("Caller decision required.")
-        write_text(_review_command(state["public_id"], "--convergence-decision", "|".join(choices), state_dir=state_dir))
+        write_text(_review_command(state["public_id"], "--convergence-decision", "|".join(choice.lower() for choice in choices), state_dir=state_dir))
     else:
+        if action.get("after") == "PR create/update":
+            write_text("Push the reviewed commit and create or update the PR.")
+        if action.get("next"):
+            write_text("Inspect the stored reviewer output with --show-findings before grading.")
         if note := action.get("note"):
             write_text(note)
         write_text(action.get("cmd") or _review_command(state["public_id"], "--show-status", state_dir=state_dir))

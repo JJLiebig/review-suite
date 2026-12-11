@@ -252,8 +252,12 @@ def render_findings_list(
 
     def render(item: Comment) -> str:
         if item["status"] == "deadlock":
+            objection = next(event["text"] for event in reversed(item["thread"]) if event["kind"] == "rejected")
             reason = item["thread"][-1]["text"]
-            return f"#{item['id']} deadlock — caller decides\n  {_label(item)}\n  Reviewer: {reason}"
+            return (
+                f"#{item['id']} deadlock — caller decides\n  {_label(item)}"
+                f"\n  Worker rejected: {objection}\n  Reviewer: {reason}"
+            )
         if item["status"] == "replied":
             reply = item["thread"][-1]
             disposition = f"fixed at {reply['sha'][:7]}" if reply["kind"] == "fixed" else "rejected"

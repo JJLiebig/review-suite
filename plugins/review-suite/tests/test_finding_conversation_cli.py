@@ -222,8 +222,9 @@ def test_bare_id_runs_clean_base_deslop_and_signoff_in_one_call(flow, monkeypatc
     _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     flow["responses"].extend([[[], []], [[]], [[]]])
     output = flow["cli"](raw=True)
-    assert len(output.splitlines()) == 1
-    assert output.rstrip().endswith(f"--id {REVIEW_ID} --github-review")
+    prerequisite, command = output.splitlines()
+    assert prerequisite == "Push the reviewed commit and create or update the PR."
+    assert command.endswith(f"--id {REVIEW_ID} --github-review")
     assert [step["step_name"] for step in flow["rounds"]] == ["base-signoff", "deslop", "final-signoff"]
 
 
@@ -402,6 +403,7 @@ def test_deadlock_exposes_caller_command_and_records_decision(flow, choice):
     assert "Resolve deadlocked findings" in error
     assert listed.splitlines()[0] == "#1 deadlock — caller decides"
     assert "The route calls it" in listed
+    assert "Deployment excludes this path." in listed
     assert "--decide 1" in listed and "accept|reject" in listed
     assert listed.count("--decide") == 1
     result = cli(
@@ -537,9 +539,10 @@ def test_three_fresh_fixes_pause_and_continue_is_available_once(flow):
     assert "--convergence-decision continue" in result["Action"]["choices"]["CONTINUE"]
     assert cli("--convergence-decision", "continue")["status"] == "awaiting_reply"
     fix = _commit_file(flow["repo"], "app.txt", "fix 4", "fix")
-    result = cli("reply", json.dumps([[4, "fixed", fix, "Correct the result"]]))
-    assert result["status"] == "convergence_pause"
-    assert set(result["Action"]["choices"]) == {"REPLAN", "RESLICE"}
+    output = cli("reply", json.dumps([[4, "fixed", fix, "Correct the result"]]), raw=True)
+    assert "replan|reslice" in output
+    assert output.count("--convergence-decision") == 1
+    assert flow["state"]()["stage"] == "convergence_pause"
     assert len(flow["rounds"]) == 4
 
 
@@ -585,29 +588,44 @@ def test_github_findings_review_only_changed_patch_and_preserve_validation_gate(
     after = _commit_file(flow["repo"], "app.txt", "fix GitHub finding", "fix")
     cli("--github-result", "findings", "--github-note", "Correct the GitHub finding")
     assert len(flow["rounds"]) == local_rounds
-    result = cli()
-    assert not result["done"]
-    assert "--github-review" in result["Action"]["cmd"]
+    assert cli(
+        "reply", "[]", "--focused-validation", "passed", "--full-suite", "waived",
+        "--ci", "waived", "--validation-note", "Covered by focused tests", raw=True,
+    ).rstrip().endswith("--github-review")
     assert flow["rounds"][-1]["review_scope"]["patch_delta"]["reviewed_head"] == before
     assert flow["rounds"][-1]["review_scope"]["reviewed_head"] == after
+    assert flow["state"]()["validation"] == {
+        "head": after, "review_green": "passed", "focused": "passed",
+        "full_suite": "waived", "ci": "waived", "note": "Covered by focused tests",
+    }
+    assert cli("--github-result", "clean")["done"]
+
+
+def test_check_only_reply_binds_validation_after_amending_an_accepted_commit(flow):
+    cli = flow["cli"]
+    flow["responses"].extend([[[], []], [[]]])
+    flow["start"]("base")
     assert not cli("--github-result", "clean")["done"]
-    assert cli(
-        "reply", "[]", "--full-suite",
-        "waived",
-        "--ci",
-        "waived",
-        "--validation-note",
-        "Covered by focused tests",
-    )["done"]
+    repo = flow["repo"]
+    _git(repo, "commit", "--amend", "-m", "Update the commit message")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    assert cli("reply", "[]", "--full-suite", "passed", "--ci", "passed", raw=True) == (
+        f"done: accepted {head[:7]}\n"
+    )
+    assert flow["state"]()["validation"]["head"] == head
+    assert len(flow["rounds"]) == 2
 
 
 def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
     cli = flow["cli"]
     flow["arena"]["enabled"] = True
     flow["responses"].append([[FINDING], []])
-    flow["start"]()
+    output = flow["start"](raw=True)
     assert flow["state"]()["comments"]["items"] == []
     assert flow["closed"] == []
+    assert "--show-findings" in output
+    assert "review_suite_arena.py grade" in output
     assert not cli()["done"]
     round_dir = flow["state_dir"] / "orchestrator" / "review-rounds"
     payload = review_suite_local.load_round(round_dir, "round-1")
@@ -698,6 +716,32 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome
     assert binding["base"] == _git(repo, "rev-parse", "main")
     assert binding["patch"] == state["review_patch"]["patch"]
     assert "Review result:" not in flow["rounds"][-1]["prompt"]
+
+
+def test_start_routes_an_interrupted_base_check_to_recovery(flow, monkeypatch):
+    cli = flow["cli"]
+    repo = flow["repo"]
+    flow["responses"].append([[], []])
+    flow["start"]()
+    _git(repo, "switch", "main")
+    _git(repo, "mv", "base.txt", "renamed-base.txt")
+    _git(repo, "commit", "-m", "rename shared contract")
+    _git(repo, "switch", "change")
+    _git(repo, "rebase", "main")
+
+    def interrupted(**kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_suite_arena, "run_receipt_review_step", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            cli("--check-base-interaction")
+    assert "round_id" not in flow["state"]()["base_interaction_pending"]
+
+    _commit_file(repo, "app.txt", "changed patch", "change the patch")
+    assert cli(raw=True).rstrip().endswith("--check-base-interaction")
+    assert "PR patch changed" in cli("--check-base-interaction", code=2)
+    assert "base_interaction_pending" not in flow["state"]()
 
 
 def test_fast_cap_accepts_only_the_head_with_recorded_low_severity_fixes(flow):
