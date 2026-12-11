@@ -114,7 +114,7 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         }}
         command += [
             "--json", "--disable", "hooks", "--ignore-rules",
-            "-c", f"projects.{_toml_literal(str(root))}.trust_level=\"untrusted\"",
+            "-c", f"projects={_toml_literal({str(root): {'trust_level': 'untrusted'}})}",
             "-c", f"mcp_servers={_toml_literal(config)}",
             "-c", f"developer_instructions={_toml_literal(TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS)}",
         ]
