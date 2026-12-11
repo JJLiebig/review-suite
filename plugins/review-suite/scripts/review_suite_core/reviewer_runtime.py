@@ -16,13 +16,15 @@ from .codex_runtime import effective_execution_cwd, windows_wsl_codex_child_env
 from .findings_tool import RESOLVE_RECORDS_DESCRIPTION
 from .lens_runtime import (
     TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS, _codex_command_prefix,
-    _toml_literal, codex_review_stdin_text, findings_file_instruction,
+    _codex_user_config_path, _toml_literal, codex_review_stdin_text, findings_file_instruction,
 )
 from .opencode_driver import (
     _fetch_export_payload, _opencode_run_command, _parse_event_stream, _usage_from_export, _write_target_patch,
     classify_opencode_error,
 )
-from .opencode_runtime import OPENCODE_REVIEW_SYSTEM_PROMPT, opencode_reasoning_variant, opencode_review_env
+from .opencode_runtime import (
+    OPENCODE_REVIEW_SYSTEM_PROMPT, isolate_opencode_reviewer_env, opencode_reasoning_variant, opencode_review_env,
+)
 from .patch_identity import git
 from .review_backend import split_review_backend_model
 from .workflow_state import merge_base, resolve_ref
@@ -96,25 +98,47 @@ def read_reviewer_turn_artifacts(turn: Path, model: str, returncode: int | None 
     return result
 
 
+def _patch_directory(backend: str, turn: Path) -> Path:
+    return turn / "patches" if backend == "claude" else turn
+
+
 def _launch(backend, model, effort, root, turn, target, session_id, service_tier,
             allow_unsafe_windows_wsl_fallback, scoped_diffs=False):
     server = [sys.executable, str(Path(__file__).with_name("findings_tool.py")), str(turn)]
     env = None
     patch = None
+    patch_dir = _patch_directory(backend, turn)
+    if backend == "claude":
+        patch_dir.mkdir(mode=0o700)
     if backend != "codex" and not scoped_diffs and (not session_id or target.base or target.commit or target.commit_end):
-        patch = _write_target_patch(target, root, turn)
+        patch = _write_target_patch(target, root, patch_dir)
     if backend == "codex":
         command = _codex_command_prefix(
             tool_name="review-suite", review_root=root, subcommand="exec",
             model=model, reasoning_effort=effort, service_tier=service_tier,
             allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
+            sandbox_mode=None,
         )
         config = {"findings": {
             "command": server[0], "args": server[1:], "required": True,
             "default_tools_approval_mode": "approve",
         }}
+        common_dir = Path(os.fsdecode(git(
+            root, "rev-parse", "--path-format=absolute", "--git-common-dir",
+        ).rstrip(b"\r\n"))).resolve()
+        executable = Path(command[0]).resolve()
+        filesystem = {":minimal": "read", ":workspace_roots": "read", str(common_dir): "read"}
+        filesystem.update(dict.fromkeys(_codex_executable_dirs(executable), "read"))
+        permissions = {"reviewer": {"filesystem": filesystem, "network": {"enabled": False}}}
         command += [
             "--json", "--disable", "hooks", "--ignore-rules",
+            "--disable", "apps", "--disable", "plugins", "--disable", "memories",
+            "--disable", "goals", "--disable", "multi_agent_v2",
+            "-c", "skills.include_instructions=false",
+            "-c", "tools.update_plan.enabled=false",
+            "-c", 'web_search="disabled"',
+            "-c", 'default_permissions="reviewer"',
+            "-c", f"permissions={_toml_literal(permissions)}",
             "-c", f"projects={_toml_literal({str(root): {'trust_level': 'untrusted'}})}",
             "-c", f"mcp_servers={_toml_literal(config)}",
             "-c", f"developer_instructions={_toml_literal(TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS)}",
@@ -135,10 +159,13 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
                 {"turn_dir": str(turn), "backend_error": "unavailable", "preflight": True},
             )
         config = {"mcpServers": {"findings": {"command": server[0], "args": server[1:]}}}
+        settings = {"disableAllHooks": True, "enabledPlugins": {
+            "cc-plugin-plugin-authoring@builtin": False, "cc-plugin-verbs@builtin": False,
+        }}
         command = [
             "claude", "-p", "--output-format", "json", "--model", model, "--effort", effort,
             "--restricted", "--setting-sources", "", "--disable-slash-commands",
-            "--settings", '{"disableAllHooks":true}', "--add-dir", str(turn.parent),
+            "--settings", json.dumps(settings), "--add-dir", str(patch_dir),
             "--strict-mcp-config", "--mcp-config", json.dumps(config),
             "--tools", "Read,Glob,Grep", "--allowedTools",
             "Read,Glob,Grep,mcp__findings__file,mcp__findings__resolve",
@@ -152,7 +179,7 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         command = _opencode_run_command("opencode", target, patch)
         if session_id:
             command += ["--session", session_id]
-        env = opencode_review_env(model)
+        env = isolate_opencode_reviewer_env(opencode_review_env(model), turn.parent)
         config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
         config.pop("agent")
         actions = ["read", "glob", "grep", "findings_file", "findings_resolve"]
@@ -163,14 +190,36 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
             for pattern, effect in [("*.env", "deny"), ("*.env.*", "deny"), ("*.env.example", "allow")]
         ]
         config["agents"] = {"review-suite": {
-            "mode": "primary", "prompt": OPENCODE_REVIEW_SYSTEM_PROMPT, "permissions": permissions,
+            "mode": "primary", "system": OPENCODE_REVIEW_SYSTEM_PROMPT, "permissions": permissions,
         }}
         config["mcp"] = {"servers": {"findings": {"type": "local", "command": server, "codemode": False}}}
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
-        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "true"
-        env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "true"
-        env["OPENCODE_DISABLE_CLAUDE_CODE"] = "true"
     return command, env, patch
+
+
+def _codex_executable_dirs(executable: Path) -> list[str]:
+    binary = "codex.exe" if sys.platform == "win32" else "codex"
+    if executable.suffix == ".cmd":
+        for scope, name in (("@jjliebig", "codex-plus-plus"), ("@openai", "codex")):
+            launcher = executable.parent / "node_modules" / scope / name / "bin" / "codex.js"
+            if launcher.is_file():
+                return _codex_executable_dirs(launcher.resolve())
+    if executable.suffix != ".js":
+        return [str(executable.parent)]
+    # npm launchers exec a native binary that the sandbox needs for its re-exec.
+    package = executable.parent.parent
+    from_vendor = package.glob(f"vendor/*/bin/{binary}")
+    from_platform_package = package.glob(f"node_modules/@*/*/vendor/*/bin/{binary}")
+    return [str(path.resolve().parent) for path in (*from_vendor, *from_platform_package)]
+
+
+def _global_reviewer_instructions() -> str:
+    home = _codex_user_config_path().parent
+    for name in ("AGENTS.override.md", "AGENTS.md"):
+        path = home / name
+        if path.is_file() and (contents := path.read_bytes().decode("utf-8")).strip():
+            return f"Global instructions from {path}:\n\n{contents}\n\n"
+    return ""
 
 
 def run_reviewer_turn(
@@ -226,6 +275,10 @@ def run_reviewer_turn(
         Namespace(base=base, commit=commit, commit_end=commit_end), session_id, service_tier,
         allow_unsafe_windows_wsl_fallback, bool(interaction_diffs),
     )
+    if not session_id:
+        prompt = "Read the applicable repository instructions, including AGENTS.md where present.\n\n" + prompt
+        if backend != "codex":
+            prompt = _global_reviewer_instructions() + prompt
     prefix = {"codex": "mcp__findings__", "claude": "mcp__findings__", "opencode": "findings_"}[backend]
     if confirmation is None:
         prompt += "\n\n" + findings_file_instruction(prefix + "file") + " Pass the array as `records`."
@@ -244,13 +297,13 @@ def run_reviewer_turn(
                 ("Previously reviewed patch", old_base, patch_delta["reviewed_head"]),
                 ("Base changes", old_base, base),
             ):
-                attachment = _write_target_patch(Namespace(base=start, commit=None, commit_end=end), root, turn)
+                attachment = _write_target_patch(Namespace(base=start, commit=None, commit_end=end), root, patch.parent)
                 prompt += f"\n{label}: {attachment}."
                 if backend == "opencode":
                     command += ["--file", str(attachment)]
     if backend != "codex" and interaction_diffs:
         for index, (label, argv) in enumerate(interaction_diffs.items(), 1):
-            attachment = turn / f"interaction-{index}.patch"
+            attachment = _patch_directory(backend, turn) / f"interaction-{index}.patch"
             attachment.write_bytes(git(root, *argv))
             prompt += f"\n{label} attachment: {attachment}"
             if backend == "opencode":
@@ -268,7 +321,7 @@ def run_reviewer_turn(
     turn_result = read_reviewer_turn_artifacts(turn, model_spec, proc.returncode)
     reported = turn_result["session_id"]
     if backend == "opencode" and reported and (not session_id or reported == session_id):
-        exported = _fetch_export_payload(command[0], reported, root)
+        exported = _fetch_export_payload(command[0], reported, root, env=env)
         usage, cost = _usage_from_export(exported, latest_turn=True)
         if usage:
             turn_result["usage"] = usage
@@ -302,12 +355,14 @@ def _reviewer_slot(slot_dir: Path, review_root: Path) -> Path:
 def close_reviewer_session(*, slot_dir: Path, review_root: Path, model: str, session_id: str) -> None:
     slot = _reviewer_slot(slot_dir, review_root)
     backend, _ = split_review_backend_model(model)
-    shutil.rmtree(slot)
-    if backend == "opencode":
-        try:
+    try:
+        if backend == "opencode":
+            env = isolate_opencode_reviewer_env(opencode_review_env(), slot)
             subprocess.run(
                 ["opencode", "session", "delete", "--standalone", session_id],
-                cwd=review_root, capture_output=True, check=True, timeout=30,
+                cwd=review_root, env=env, capture_output=True, check=True, timeout=30,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            warnings.warn(f"Could not delete OpenCode reviewer session {session_id}: {exc}", stacklevel=2)
+    except (OSError, subprocess.SubprocessError) as exc:
+        warnings.warn(f"Could not delete OpenCode reviewer session {session_id}: {exc}", stacklevel=2)
+    finally:
+        shutil.rmtree(slot)

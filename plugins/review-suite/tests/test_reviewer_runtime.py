@@ -102,8 +102,10 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
 ):
     root = (tmp_path / ".worktrees" / "repo").resolve()
     root.parent.mkdir()
-    _init_repo(root)
-    head = _commit_file(root, "src.py", "line\n", "reviewed")
+    source = tmp_path / "source"
+    _init_repo(source)
+    head = _commit_file(source, "src.py", "line\n", "reviewed")
+    _git(source, "worktree", "add", "--detach", str(root), head)
     slot = tmp_path / "slot"
     original_run = subprocess.run
     finding = {"severity": "P2", "path": "src.py", "line": 1, "text": "Finding"}
@@ -116,9 +118,21 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             assert command[-3:] == ["resume", session, "-"]
         else:
             assert "resume" not in command
-        assert command[command.index("-s") + 1] == "read-only"
+        assert "-s" not in command
+        assert 'default_permissions="reviewer"' in command
+        filesystem = tomllib.loads(next(
+            arg for arg in command if arg.startswith("permissions=")
+        ))["permissions"]["reviewer"]
+        assert filesystem["filesystem"][":minimal"] == "read"
+        assert filesystem["filesystem"][":workspace_roots"] == "read"
+        assert filesystem["filesystem"][str((source / ".git").resolve())] == "read"
+        assert set(filesystem["filesystem"].values()) == {"read"}
+        assert filesystem["network"] == {"enabled": False}
         assert command[command.index("-C") + 1] == str(root)
-        assert command[command.index("--disable") + 1] == "hooks"
+        assert {
+            command[index + 1] for index, arg in enumerate(command) if arg == "--disable"
+        } == {"apps", "goals", "hooks", "memories", "multi_agent_v2", "plugins"}
+        assert "skills.include_instructions=false" in command
         assert "--ignore-rules" in command
         assert "--ignore-user-config" in command
         assert 'approval_policy="never"' in command
@@ -215,7 +229,7 @@ def test_opencode_failure_preserves_structured_capacity_and_existing_filing(tmp_
         return subprocess.CompletedProcess(command, 1)
 
     monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
-    monkeypatch.setattr(reviewer_runtime, "_fetch_export_payload", lambda *args: "export")
+    monkeypatch.setattr(reviewer_runtime, "_fetch_export_payload", lambda *args, **kwargs: "export")
     monkeypatch.setattr(reviewer_runtime, "_usage_from_export", lambda *args, **kwargs: ({"output_tokens": 9}, 0.1))
     with pytest.raises(reviewer_runtime.ReviewerTurnError) as exc:
         reviewer_runtime.run_reviewer_turn(
@@ -277,8 +291,9 @@ def test_missing_provider_executable_is_an_adapter_error(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("backend", ["claude", "opencode"])
+@pytest.mark.parametrize("session_id", [None, "native"])
 def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
-    backend, tmp_path, monkeypatch,
+    backend, session_id, tmp_path, monkeypatch,
 ):
     from review_suite_core.patch_identity import interaction_diffs
 
@@ -297,23 +312,46 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     )
     original_run = subprocess.run
     calls = []
+    codex_home = tmp_path / "codex-config"
+    codex_home.mkdir()
+    global_rules = "# Global rules\n\nUse the smallest repair.\n"
+    (codex_home / "AGENTS.md").write_bytes(global_rules.encode("utf-8"))
+    monkeypatch.setattr(reviewer_runtime, "_codex_user_config_path", lambda: codex_home / "config.toml")
 
     def run(command, **kwargs):
         if command[0] == "git":
             return original_run(command, **kwargs)
         calls.append(command)
-        turn = next(slot.iterdir())
-        files = sorted(turn.glob("*.patch"))
+        turn = next(path for path in slot.iterdir() if path.name != "home")
+        patch_dir = turn / "patches" if backend == "claude" else turn
+        files = sorted(patch_dir.glob("*.patch"))
         assert len(files) == 2
         assert "new contract" in files[0].read_text()
         assert "new consumer" in files[1].read_text()
         assert all("unrelated" not in path.read_text() for path in files)
         assert all(str(path) in kwargs["input"] for path in files)
+        assert kwargs["input"].count(global_rules) == (0 if session_id else 1)
         if backend == "opencode":
+            assert ("--session" in command) == bool(session_id)
             assert all(command[command.index(str(path)) - 1] == "--file" for path in files)
+            env = kwargs["env"]
+            assert env["HOME"] == str(slot / "home")
+            assert env["XDG_CONFIG_HOME"] == str(slot / "home" / ".config")
+            assert env["XDG_DATA_HOME"] == str(tmp_path / "provider-data")
+            assert "OPENCODE_CONFIG" not in env
+            assert "OPENCODE_CONFIG_DIR" not in env
+            config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+            assert list(config["mcp"]["servers"]) == ["findings"]
+            assert config["agents"]["review-suite"]["system"] == reviewer_runtime.OPENCODE_REVIEW_SYSTEM_PROMPT
             event = {"type": "step_finish", "sessionID": "native", "part": {"tokens": {}}}
         else:
+            assert ("--resume" in command) == bool(session_id)
             assert "--restricted" in command
+            assert "--strict-mcp-config" in command
+            assert command[command.index("--add-dir") + 1] == str(patch_dir)
+            assert json.loads(command[command.index("--settings") + 1])["enabledPlugins"] == {
+                "cc-plugin-plugin-authoring@builtin": False, "cc-plugin-verbs@builtin": False,
+            }
             event = {"subtype": "success", "session_id": "native", "result": "clean",
                      "modelUsage": {"claude-sonnet-5-5": {}}}
         assert not _call(turn, "file", findings).get("isError")
@@ -323,9 +361,14 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     monkeypatch.setattr(reviewer_runtime, "has_claude_subscription", lambda *args: True)
     monkeypatch.setattr(
         reviewer_runtime, "opencode_review_env",
-        lambda *args: {"OPENCODE_CONFIG_CONTENT": '{"agent":{}}'},
+        lambda *args: {
+            "OPENCODE_CONFIG_CONTENT": '{"agent":{}}',
+            "OPENCODE_CONFIG": "/inherited/opencode.json",
+            "OPENCODE_CONFIG_DIR": "/inherited/config",
+            "XDG_DATA_HOME": str(tmp_path / "provider-data"),
+        },
     )
-    monkeypatch.setattr(reviewer_runtime, "_fetch_export_payload", lambda *args: None)
+    monkeypatch.setattr(reviewer_runtime, "_fetch_export_payload", lambda *args, **kwargs: None)
     monkeypatch.setattr(reviewer_runtime, "_usage_from_export", lambda *args, **kwargs: ({}, None))
     monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
     models = {"claude": "claude::claude-sonnet-5-5", "opencode": "opencode::opencode-go/glm-5.4"}
@@ -336,7 +379,7 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     result = reviewer_runtime.run_reviewer_turn(
         slot_dir=slot, review_root=root, model=models[backend], reasoning_effort="low",
         prompt="Inspect the scoped interaction.", base=base, commit_end=head,
-        interaction_diffs=diffs,
+        interaction_diffs=diffs, session_id=session_id,
     )
     assert result["submissions"] == {"file": findings}
     assert len(calls) == 1
