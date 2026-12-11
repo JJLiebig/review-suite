@@ -185,6 +185,7 @@ def _codex_command_prefix(
     reasoning_effort: str,
     service_tier: str | None,
     title: str | None = None,
+    sandbox_mode: str | None = "read-only",
 ) -> list[str]:
     codex_executable = shutil.which("codex") or shutil.which("codex.cmd") or "codex"
     validate_codex_runtime(
@@ -201,9 +202,9 @@ def _codex_command_prefix(
         "--ignore-user-config",
         "-C",
         str(review_root),
-        "-s",
-        "read-only",
     ]
+    if sandbox_mode:
+        command.extend(["-s", sandbox_mode])
     if subcommand == "exec-review":
         command.append("review")
     command.extend(_isolated_runtime_user_config_args())

@@ -151,6 +151,30 @@ def opencode_review_env(model: str = "") -> dict[str, str]:
     return env
 
 
+def isolate_opencode_reviewer_env(env: dict[str, str], slot: Path) -> dict[str, str]:
+    home = Path.home()
+    # Preserve OpenCode's native auth and session store when replacing its discovery roots.
+    for variable, default in (
+        ("XDG_DATA_HOME", home / ".local" / "share"),
+        ("XDG_CACHE_HOME", home / ".cache"),
+        ("XDG_STATE_HOME", home / ".local" / "state"),
+    ):
+        env[variable] = env.get(variable) or str(default)
+    isolated_home = slot / "home"
+    isolated_home.mkdir(mode=0o700, exist_ok=True)
+    env.update(HOME=str(isolated_home), XDG_CONFIG_HOME=str(isolated_home / ".config"))
+    if sys.platform == "win32":
+        env["USERPROFILE"] = str(isolated_home)
+    for variable in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CLI_CONFIG_CONTENT", "OPENCODE_TEST_HOME"):
+        env.pop(variable, None)
+    env.update(
+        OPENCODE_DISABLE_PROJECT_CONFIG="true",
+        OPENCODE_CONFIG_PROJECT_DISABLE="true",
+        OPENCODE_DISABLE_CLAUDE_CODE="true",
+    )
+    return env
+
+
 def _opencode_review_prompt(
     *,
     tool_name: str,

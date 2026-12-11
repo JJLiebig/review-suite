@@ -415,12 +415,13 @@ def _assistant_text_candidates(value: Any) -> list[str]:
 
 
 def _fetch_export_payload(
-    opencode: str, session_id: str, review_root: Path
+    opencode: str, session_id: str, review_root: Path, *, env: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     try:
         proc = subprocess.run(
             [opencode, "session", "export", "--standalone", session_id],
             cwd=review_root,
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
