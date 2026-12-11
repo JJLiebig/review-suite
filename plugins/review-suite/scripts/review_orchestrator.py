@@ -65,6 +65,7 @@ from review_suite_core.cycle_status import (
     conversation_next_action,
     conversation_status,
     cycle_status_fields,
+    display_status,
     fast_retry_capped,
     load_status_cycle,
     public_cycle_status,
@@ -1070,9 +1071,13 @@ def _show_findings(state: dict[str, Any], *, state_dir: Path) -> int:
             break
     write_text(f"review: {public_id}")
     write_text("")
-    if not print_reviewer_output_section(
-        [run for run in list(payload.get("runs") or []) if isinstance(run, dict)]
-    ):
+    reviewed_head = selected.get("reviewed_head") or state["identity"].get("head")
+    runs = [dict(run) for run in payload.get("runs", []) if isinstance(run, dict)]
+    for run in runs:
+        for key in ("reviewer_output", "status_summary"):
+            if isinstance(run.get(key), str):
+                run[key] = comments.display_commit_mentions(run[key], reviewed_head)
+    if not print_reviewer_output_section(runs):
         write_text("no stored reviewer output found for this round")
     return 0
 
@@ -1198,7 +1203,7 @@ def _show_status(
     if as_json:
         write_text(json.dumps(public_cycle_status(payload, state), sort_keys=True))
         return 0
-    emit_toon(payload)
+    emit_toon(display_status(payload))
     return 0
 
 
@@ -1211,7 +1216,7 @@ def _show_recorded_status(state: dict[str, Any], *, state_dir: Path, as_json: bo
         payload["next_action"] = conversation_next_action(state) or _next_action_label(payload, action)
         if action and payload["review_ladder"] != "invalidated":
             payload["Action"] = action
-        emit_toon(payload)
+        emit_toon(display_status(payload))
     return 0
 
 
@@ -2845,7 +2850,7 @@ def _render(state: dict[str, Any], *, state_dir: Path) -> None:
         payload["convergence"] = convergence
     if validation := _validation_summary(state):
         payload["validation"] = validation
-    emit_toon(payload)
+    emit_toon(display_status(payload))
 
 
 def _require_local_green_for_github_review(state: dict[str, Any]) -> None:

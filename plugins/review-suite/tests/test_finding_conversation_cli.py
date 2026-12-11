@@ -145,7 +145,8 @@ def flow(monkeypatch, tmp_path, capsys):
         emitted = []
         with monkeypatch.context() as patch:
             patch.setattr(sys, "argv", ["review.py", *argv])
-            patch.setattr(review, "emit_toon", lambda payload: emitted.append(payload))
+            if not raw:
+                patch.setattr(review, "emit_toon", lambda payload: emitted.append(payload))
             capsys.readouterr()
             entrypoint = review.main if "--show-status" in args else launcher.main
             assert entrypoint() == code
@@ -210,9 +211,11 @@ def flow(monkeypatch, tmp_path, capsys):
 def assert_branch_status(flow, by_id, *fields):
     branch = json.loads(flow["branch_status"]())
     keys = ("status", "next_action", "done", "comments", *fields)
-    assert {key: branch[key] for key in keys} == {key: by_id[key] for key in keys}
+    assert {key: branch[key] for key in keys} == {
+        key: by_id[key][:7] if key == "accepted_head" else by_id[key] for key in keys
+    }
     assert branch["branch"] == "change"
-    assert branch["head"] == _git(flow["repo"], "rev-parse", "HEAD")
+    assert branch["head"] == _git(flow["repo"], "rev-parse", "HEAD")[:7]
 
 
 def test_bare_id_runs_clean_base_deslop_and_signoff_in_one_call(flow, monkeypatch):
@@ -313,6 +316,11 @@ def test_grouped_cross_slot_fix_is_atomic_and_findings_keep_independent_ids(flow
         "full_suite": "passed", "ci": "waived", "note": "CI ran outside GitHub",
     }
     assert json.loads(cli("--show-status", "--json"))["accepted_head"] == fix
+    recorded_text = cli("--show-status", raw=True)
+    assert f"accepted_head: {fix[:7]}" in recorded_text
+    assert fix not in recorded_text
+    branch = json.loads(flow["branch_status"]())
+    assert branch["head"] == branch["accepted_head"] == fix[:7]
     items = flow["state"]()["comments"]["items"]
     assert [(item["id"], item["reviewer_slot"], item["thread"][-1]["sha"]) for item in items] == [
         (1, "alpha", fix), (2, "alpha", fix), (3, "bravo", fix), (4, "bravo", fix),
@@ -498,7 +506,7 @@ def test_low_severity_confirmation_uses_committed_interdiff(flow):
     prior = _git(flow["repo"], "rev-parse", "HEAD")
     fixed = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
     flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "addressed"]]}
-    assert cli("reply", json.dumps([[1, "fixed", fixed, "Correct the result"]]))["accepted_head"] == fixed
+    assert cli("reply", json.dumps([[1, "fixed", fixed, "Correct the result"]]))["accepted_head"] == fixed[:7]
     assert [(turn["base"], turn["commit_end"]) for turn in flow["turns"]] == [
         (prior, fixed)
     ]
@@ -723,7 +731,7 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome
         flow["resolves"]["round-2-alpha"] = {"resolve": [[1, "withdraw"]]}
         result = cli("reply", '[[1,"rejected","The old contract has no callers here."]]')
     state = flow["state"]()
-    assert result["accepted_head"] == _git(repo, "rev-parse", "HEAD")
+    assert result["accepted_head"] == _git(repo, "rev-parse", "HEAD")[:7]
     assert state["base_interaction_receipt"]["status"] == "checked"
     binding = state["base_interaction_receipt"]["binding"]
     assert binding == flow["rounds"][-1]["review_scope"]["base_interaction"]
@@ -824,7 +832,7 @@ def test_fast_cap_accepts_only_the_head_with_recorded_low_severity_fixes(flow):
     )
     cli("reply", json.dumps([[2, "fixed", second_fix, "Second fix"]]))
     result = cli()
-    assert result["done"] and result["accepted_head"] == second_fix
+    assert result["done"] and result["accepted_head"] == second_fix[:7]
     assert len(flow["rounds"]) == 2
     assert not flow["turns"]
 
@@ -848,7 +856,7 @@ def test_combined_reply_locates_reviewed_patch_before_multiple_fixes_after_rebas
     )
     assert flow["state"]()["base_drift"]["equivalent_reviewed_head"] == rebased
     result = cli()
-    assert result["done"] and result["accepted_head"] == second
+    assert result["done"] and result["accepted_head"] == second[:7]
     assert len(flow["rounds"]) == 2
 
 
@@ -947,7 +955,7 @@ def test_capped_reply_can_close_at_a_confirmed_head_after_rebase(flow):
     flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "addressed"]], "file": [low]}
     assert cli("reply", json.dumps([[1, "fixed", fix, "Corrected"]]))["status"] == "awaiting_reply"
     result = cli("reply", '[[2,"rejected","Intentional"]]')
-    assert result["done"] and result["accepted_head"] == fix
+    assert result["done"] and result["accepted_head"] == fix[:7]
 
 
 @pytest.mark.parametrize("lost_session", [False, True])
@@ -1116,7 +1124,7 @@ def test_confirmation_restart_recovers_paid_verdict_before_charging_again(flow, 
     if mode == "base":
         flow["responses"].extend([[[], []], [[]]] if mixed else [[[]]])
     result = cli()
-    assert result.get("accepted_head") == fixed or mode == "base"
+    assert result.get("accepted_head") == fixed[:7] or mode == "base"
     state = flow["state"]()
     assert state["conversation_rounds"] == (2 if mode == "fast" else 4 if mixed else 3)
     assert [item["status"] for item in state["comments"]["items"]] == (

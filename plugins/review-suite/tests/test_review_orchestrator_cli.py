@@ -1308,8 +1308,8 @@ def test_start_observes_head_moved_while_reviewer_runs(monkeypatch, tmp_path):
         monkeypatch, ["--mode", "fast", "--cd", str(repo), "--base", "main"]
     )
     assert code == 0
-    assert payload["current_head"] == _git(repo, "rev-parse", "HEAD")
-    assert payload["current_head"] != reviewed
+    assert payload["current_head"] == _git(repo, "rev-parse", "HEAD")[:7]
+    assert payload["current_head"] != reviewed[:7]
     cycle = _cycle_payload(state_dir, payload["review"])
     assert cycle["rounds"][0]["reviewed_head"] == reviewed
     assert not payload["done"]
@@ -1758,15 +1758,15 @@ def test_id_show_status_reports_cycle_without_advancing(
     assert payload["cwd"] == str(repo)
     assert payload["base"] == "main"
     assert payload["branch"] == "feature/show-status"
-    assert payload["head"] == str(dict(before_state["identity"])["head"])[:12]
+    assert payload["head"] == str(dict(before_state["identity"])["head"])[:7]
     assert (
-        payload["merge_base"] == str(dict(before_state["identity"])["merge_base"])[:12]
+        payload["merge_base"] == str(dict(before_state["identity"])["merge_base"])[:7]
     )
     assert payload["rounds"] == 1
     assert payload["review_brief"] == "unavailable"
     assert payload["design_conformance_context"] == "unavailable"
     assert "worktree" not in payload
-    assert payload["current_head"] == before_state["identity"]["head"]
+    assert payload["current_head"] == before_state["identity"]["head"][:7]
     assert "Action" not in payload
     assert len(review_calls) == before_calls
     assert _cycle_payload(state_dir, public_id) == before_state

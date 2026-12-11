@@ -40,6 +40,7 @@ from review_suite_core import (
     resolve_ref,
     resolve_repo_root,
 )
+from review_suite_core.comments import display_commit_mentions
 from review_suite_core.git_reads import with_git_reads
 from review_suite_local import default_state_dir
 
@@ -675,11 +676,12 @@ def cycle_coverage_timestamp(
     return fallback[-1] if fallback else None
 
 
-def public_response_item(item: dict[str, Any]) -> dict[str, Any]:
+def public_response_item(item: dict[str, Any], *, head: str = "") -> dict[str, Any]:
+    commit_id = str(item.get("commit_id") or "").strip()
     result: dict[str, Any] = {
         "kind": str(item.get("kind") or ""),
         "url": item_url(item),
-        "body": str(item.get("body") or ""),
+        "body": display_commit_mentions(str(item.get("body") or ""), head, commit_id),
     }
     created_at = str(item.get("created_at") or "").strip()
     if created_at:
@@ -690,9 +692,8 @@ def public_response_item(item: dict[str, Any]) -> dict[str, Any]:
     state = str(item.get("state") or "").strip()
     if state:
         result["state"] = state
-    commit_id = str(item.get("commit_id") or "").strip()
     if commit_id:
-        result["commit"] = commit_id
+        result["commit"] = commit_id[:7]
     return result
 
 
@@ -701,7 +702,7 @@ def public_cycle_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "status": payload["status"],
         "pr": payload["pr_number"],
         "url": payload["url"],
-        "head": payload["head_sha"],
+        "head": payload["head_sha"][:7],
     }
     items = list(payload.get("items") or [])
     if payload["status"] == "timeout":
@@ -716,7 +717,9 @@ def public_cycle_payload(payload: dict[str, Any]) -> dict[str, Any]:
         result["completion_signal"] = completion_signal
     if items:
         ordered_items = sorted_cycle_items(items)
-        result["responses"] = [public_response_item(item) for item in ordered_items]
+        result["responses"] = [
+            public_response_item(item, head=payload["head_sha"]) for item in ordered_items
+        ]
         if any(item.get("kind") == "review_comment" for item in items):
             result["resolve"] = format_command([
                 sys.executable, str(launcher_script_path(Path(__file__))),
@@ -1340,7 +1343,7 @@ mutation($thread: ID!) {
 """, {"thread": thread["id"]})
     if not result["resolveReviewThread"]["thread"]["isResolved"]:
         raise RuntimeError("reply posted, but thread remains open; retry the same command")
-    emit_toon({"status": "resolved", "reply": body})
+    emit_toon({"status": "resolved", "reply": display_commit_mentions(body, head)})
     return 0
 
 

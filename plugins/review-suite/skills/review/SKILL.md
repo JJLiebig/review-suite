@@ -1,50 +1,54 @@
 ---
 name: review
-description: "Run local code review/status; choose `fast`, `base`, or `deep` by risk."
+description: "Run local code review and reply to findings; choose fast, base, or deep by risk."
 ---
 
 # Review
 
-`main` moving never blocks work. Leave a ready branch alone until merge; merge `main` in or rebase only to fix a conflict. If the PR's own diff is unchanged, its review still counts. If it changed, review only what changed. Never restart a whole review because `main` moved. Keep required checks on every new head; check concrete base interactions, including structural changes.
+Start from a clean, committed worktree using the installed launcher.
+Run relevant validation before starting and keep required checks current.
 
-When status flags `base_interaction.check`, run `review.py --id <id> --check-base-interaction [--cd <worktree>]`. This reviews only the flagged base changes and the PR code that uses or touches them, using the configured base-mode reviewer; rerunning resumes the check. A clean receipt clears only the current head/base/patch binding; findings use the normal fix flow. The owner can use `review.py --id <id> --accept-base-interaction --reason "<why>"` instead. Agents use this override only on their parent's say-so. Status JSON reports `outstanding`, `checked` with a receipt, or `overridden` with the reason.
-
-Use for local code review.
-
-```powershell
-<python> <review-suite-plugin-root>/scripts/review.py --cd <repo-root>
+```sh
+python "<review-suite-plugin-root>/scripts/review.py" --id <id> --cd <worktree>
 ```
 
-Path rules:
-- `<review-suite-plugin-root>` is the installed Codex plugin cache root, such as `%USERPROFILE%\.codex\plugins\cache\review-suite\review-suite\0.1.0` for the git marketplace install.
-- When reviewing Review Suite itself, use the current source checkout only if the user explicitly requests dogfooding unsynced source changes.
-- Do not run scripts from `%USERPROFILE%\.codex\.tmp\marketplaces\review-suite`; that is Codex's marketplace source clone.
-- Follow the emitted `Action`; its commands should use installed-launcher paths for runtime-backed runs.
+Use the supplied id or an unused `rvw_[a-z0-9]{8,32}` id. Add `--mode` as needed
+and `--base <ref>` to override the default branch. Use Python 3.14.7 or later
+and the installed skill or marketplace cache. Use a source checkout only for
+explicitly requested dogfooding.
 
-Mode:
-- Omit `--mode` for `base`, the default for ordinary changes.
-- Use `--mode fast` for UI-only, local presentation, and other small, well-tested changes. It runs two correctness reviewers using the configured base model, with a two-round limit.
-- Use `--mode deep` for billing, login/authentication, authorization/security, business-critical systems, database integrity or migrations, concurrency, and similarly critical or high-blast-radius logic.
-- Treat those mappings as risk heuristics. A nominally UI-only change that crosses a trust or data-integrity boundary is not `fast`.
+- Use `base` (default) for ordinary changes and `fast` for small, well-tested
+  changes with limited impact. Fast allows two rounds.
+- Use `deep` for material security, billing, integrity, concurrency, or similarly
+  high-impact changes. Wait for both reviewers and grade any Arena action before replying.
+- Base and deep run one deslop pass before single-reviewer final sign-off.
+  Deslop checks the frozen brief and can propose removing a whole mechanism.
+  An explicit `--skip-deslop` at creation omits the pass.
 
-Rules:
-- Run validation relevant to the changed surface before dispatch. Start any required slow checks after dispatch and track their final status. Run a full suite only when repository requirements or reachable effects justify it; record an explicit reason when waiving an unnecessary full-suite or CI gate.
-- Base and deep run one deslop reviewer before the single final sign-off. Deslop checks the frozen brief and can propose removing whole mechanisms. The same reviewer confirms every fix, including P0/P1 fixes. Use `--skip-deslop` when creating a cycle to omit the pass. Fast omits deslop and final sign-off.
-- Accepted P0/P1 correctness fixes start a fresh round of the same step, including at final sign-off. Other replies go back to the original reviewer. At the convergence checkpoint, the caller records `CONTINUE`, `REPLAN`, or `RESLICE`. See [recovery](references/recovery.md).
-- Review orchestration expects committed review changes. If `git diff` is non-empty but `base..HEAD` is empty, commit intended changes or stash unrelated worktree changes before rerunning.
-- There is no `--allow-dirty` override.
-- Read `Output:`, then follow the emitted `Action`: run `cmd` when present, or classify the output and run exactly one matching `choices` command.
-- For arena grading actions, grade only after checking each finding's trigger path from a data entry point or caller against the diff/repo. Plausible but unverified findings do not count as valid. Use `scope_bloat_loss` when a review asks for product behavior, AI guardrails, validation, fallback behavior, UX policy, or safety checks that are not required by the diff, a real bug, a trust boundary, or the user request.
-- Use `fringe_finding_loss` for a finding that is technically valid but unreachable in normal operation or too narrow to matter. A suggested fix that rejects valid input or adds an unneeded guard counts as `scope_bloat_loss` even when the underlying finding is right.
-- If a reviewer gave garbage, add `--low-quality <slot-or-variant>=<reason>` to the grade command. Reasons are `false_positive`, `hallucination`, `fringe`, `scope_bloat`, or `other`; repeat the flag for each applicable reviewer and reason. Your judgment is authoritative: wrong flags, hallucinations, and demands against the requested product behavior count even when the same review also has a useful finding. A missed bug or unresolved disagreement alone does not. Flagged reviewers are placed below unflagged reviewers, preserving your order and ties within each group; omitting the flag assesses every reviewer as not low quality.
-- Supply the requested rating pool and repeat `--rank` from best to worst; comma-separated variants within one rank tie. The caller grades; Review Suite never promotes a winner automatically.
-- Without an id, use `review.py --status --cd <repo-root>` for branch routing.
-- The default base is the repository's remote default branch. Use `--base <ref>` only as an explicit override.
-- To run under an id you already hold, start with `review.py --id <id> --mode <mode> --cd <repo-root>`. An unused id matching `rvw_[a-z0-9]{8,32}` creates a new cycle under that exact id; repeating the same command resumes it. An id that belongs to another worktree is refused.
-- Resume with `review.py --id <id>`. Use `review.py findings list --id <id>` to inspect findings. Verify each trigger path, then commit and validate accepted fixes.
-- Reply with `review.py findings reply --id <id> '<JSON array>'`. Each entry is `[id, "fixed", "sha", "what changed"]` or `[id, "rejected", "why"]`. Continue the same review id after replying. Send deadlocks to the caller, who records a decision with `--decide <finding-id> accept|reject --reason "<why>"`.
-- Status reports `MATERIALLY_DRIFTED` while a P0/P1 deslop finding remains open and `CONFORMS` after a completed clean or resolved pass. Deslop disposition counts include caller rejections.
-- After GitHub review returns, record the result on the owning review id: `--github-result clean`, `--github-result findings`, or `--github-result waived --github-note "why"`. Do not start a new ladder for GitHub findings. If GitHub review cannot run, use the deep-review fallback in [review-github](../review-github/SKILL.md).
-- Do not call PR-final/merge-ready until required validation passes. Record full-suite/CI gates as passed or explicitly waived with a reason; follow the emitted validation commands.
+Start already prints numbered findings sorted by path and line. Trace each
+finding to a reachable trigger. Commit and validate accepted fixes, then reply
+to all outstanding IDs in one batch. Use an integer ID or a list of IDs for
+findings that share one response.
 
-For status-only inspection, session recovery, changed-head recovery or escalation to deep mode, read [references/recovery.md](references/recovery.md) before acting.
+```sh
+python "<review-suite-plugin-root>/scripts/review.py" reply --id <id> '[[[1,3],"fixed","abc1234","Corrected the calculation"],[2,"rejected","This entry point cannot reach that branch"]]'
+```
+
+The reply advances the review and prints the next findings or action. Accepted
+P0/P1 correctness fixes start a fresh round. Other replies return to the original
+reviewer, including all deslop replies. Send deadlocks to the caller for `--decide`.
+
+Record completed validation on the final reply. Use `[]` with the same flags
+on a clean review or when a later validation gate is due.
+
+```sh
+python "<review-suite-plugin-root>/scripts/review.py" reply --id <id> '[]' --focused-validation passed --full-suite passed --ci passed
+```
+
+Record authorized waivers as `waived` with `--validation-note "<why>"`. Wait for
+required checks before calling the PR merge-ready. Follow the emitted
+[GitHub action](../review-github/SKILL.md) when that lane applies.
+
+For interrupted reviews, a caller decision, a base check or Arena grading, see
+[review recovery](references/recovery.md). A moving `main` alone does not
+require a rebase or repeat review.

@@ -15,10 +15,12 @@ Use a Python 3.14.7+ interpreter and resolve paths relative to this `SKILL.md`:
 | One-off simplification | `plugins/review-suite/skills/review-deslop/SKILL.md` | `plugins/review-suite/scripts/review_deslop.py` |
 | GitHub review | `plugins/review-suite/skills/review-github/SKILL.md` | `plugins/review-suite/scripts/review.py` |
 
-Read the matching workflow before acting. In its commands, `<review-suite-plugin-root>`
-means the `plugins/review-suite/` directory inside this installed skill. Use the
-installed skill's files for every command, including status and findings actions.
-The marketplace cache path rules in those workflows apply only to marketplace
-installs. The calling agent can be any agent supported by the skills CLI. The
-default review backend and plan and cleanup require Codex
-CLI; selected local review models can use OpenCode when configured.
+Read the matching workflow and use the installed scripts. For ordinary local
+review, start once and reply in one batch to the findings printed in the
+output. The [review workflow](plugins/review-suite/skills/review/SKILL.md)
+shows both commands and the validation flags.
+
+In the workflows, `<review-suite-plugin-root>` is the installed
+`plugins/review-suite/` directory or marketplace plugin root. The default
+review backend, plan review and one-off deslop require Codex CLI. Local
+review supports configured OpenCode and Claude backends.

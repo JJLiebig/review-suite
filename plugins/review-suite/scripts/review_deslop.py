@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import subprocess
@@ -34,7 +35,7 @@ from review_suite_core import (
 )
 from review_suite_local import ensure_clean_git_worktree
 from review_suite_core.config import override_model_config
-from review_suite_core.comments import BLOCKING
+from review_suite_core.comments import BLOCKING, display_commit_mentions
 from review_suite_core.reviewer_runtime import (
     ReviewerTurnError, close_reviewer_session, run_reviewer_turn,
 )
@@ -392,9 +393,11 @@ def _static_cleanup_fix_suggestion(message: str) -> str:
 
 def main() -> int:
     parser = build_parser()
+    display_commits = ()
     try:
         args = parser.parse_args()
         commit, commit_end = normalize_commit_spec(args.commit)
+        display_commits = tuple(ref for ref in (commit, commit_end) if ref)
         if commit and args.base is not None:
             raise ValueError("use either --base or --commit")
         review_root = resolve_repo_root(args.cd)
@@ -432,6 +435,9 @@ def main() -> int:
                     service_tier=model.service_tier,
                     allow_unsafe_windows_wsl_fallback=bool(args.wsl),
                 )
+                if turn_dir := result.get("turn_dir"):
+                    target = json.loads((turn_dir / "target.json").read_text(encoding="utf-8"))
+                    display_commits = (target["head"], target["base"], *display_commits)
                 close_reviewer_session(**session, session_id=result["session_id"])
             findings = result["submissions"]["file"]
             if scan is not None:
@@ -454,13 +460,16 @@ def main() -> int:
             "conformance": "MATERIALLY_DRIFTED" if any(
                 item["severity"] in BLOCKING for item in findings
             ) else "CONFORMS",
-            "findings": findings,
+            "findings": [
+                {**item, "text": display_commit_mentions(item["text"], *display_commits)}
+                for item in findings
+            ],
         })
         return 0
     except (ReviewerTurnError, OSError, subprocess.SubprocessError) as exc:
-        return emit_error(str(exc))
+        return emit_error(display_commit_mentions(str(exc), *display_commits))
     except ValueError as exc:
-        return emit_error(str(exc), status="usage_error", help_items=[_help_command()])
+        return emit_error(display_commit_mentions(str(exc), *display_commits), status="usage_error", help_items=[_help_command()])
 
 
 if __name__ == "__main__":

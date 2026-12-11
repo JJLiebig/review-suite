@@ -20,6 +20,7 @@ from review_suite_core.cycle_status import (
     convergence_restart_decision,
     conversation_next_action,
     conversation_status_fields,
+    display_status,
     fast_retry_capped,
     json_status_payload,
     review_status_details,
@@ -634,7 +635,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if action is not None:
         payload["Action"] = action
     if bool(args.json):
-        print(json.dumps(json_status_payload(payload), sort_keys=True))
+        print(json.dumps(display_status(json_status_payload(payload)), sort_keys=True))
     else:
-        emit_toon(payload if bool(args.verbose) else _public_status_payload(payload))
+        emit_toon(display_status(payload if bool(args.verbose) else _public_status_payload(payload)))
     return 0

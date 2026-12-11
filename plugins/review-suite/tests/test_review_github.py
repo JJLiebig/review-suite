@@ -200,14 +200,15 @@ def test_request_body_matching_is_exact_after_whitespace_normalization() -> None
     )
 
 
-def test_public_cycle_payload_surfaces_verbatim_responses_without_duplicate_aliases() -> (
+def test_public_cycle_payload_abbreviates_commit_references_and_preserves_response_links() -> (
     None
 ):
+    head = "deadbeef" * 5
     payload = {
         "status": "response_found",
         "pr_number": 87,
         "url": "https://github.com/example-owner/example-repo/pull/87",
-        "head_sha": "deadbeef",
+        "head_sha": head,
         "request_attempts": 2,
         "items": [
             _response_item(
@@ -220,7 +221,8 @@ def test_public_cycle_payload_surfaces_verbatim_responses_without_duplicate_alia
             _response_item(
                 item_id="comment-1",
                 kind="review_comment",
-                body="Please rename this helper for clarity.",
+                body=f"Please rename this helper for clarity. Reviewed commit: `{head}`.",
+                commit_id=head,
                 created_at="2026-04-20T10:01:05Z",
                 url="https://github.com/example-owner/example-repo/pull/87#discussion_r1",
                 path="src/app.ts",
@@ -231,6 +233,8 @@ def test_public_cycle_payload_surfaces_verbatim_responses_without_duplicate_alia
 
     result = public_cycle_payload(payload)
 
+    assert result["head"] == result["responses"][1]["commit"] == head[:7]
+    assert payload["head_sha"] == payload["items"][1]["commit_id"] == head
     assert "summary" not in result
     assert "findings" not in result
     assert result["attempts"] == 2
@@ -240,7 +244,10 @@ def test_public_cycle_payload_surfaces_verbatim_responses_without_duplicate_alia
         result["responses"][0]["body"]
         == "Codex Review: Didn't find any major issues. Already looking forward to the next diff."
     )
-    assert result["responses"][1]["body"] == "Please rename this helper for clarity."
+    assert result["responses"][1]["body"] == (
+        "Please rename this helper for clarity. Reviewed commit: `deadbee`."
+    )
+    assert result["responses"][1]["url"] == payload["items"][1]["url"]
     assert result["responses"][1]["loc"] == "src/app.ts:42"
 
 
@@ -1567,7 +1574,7 @@ class ResolutionGitHub:
     def request(self, method, path, *, body=None):
         if path == "user":
             return {"login": "alice"}
-        if path.endswith("/commits/abcdef1"):
+        if path.rsplit("/", 1)[-1] in {"abcdef1", self.sha} and "/commits/" in path:
             return {"sha": self.sha}
         if "/compare/" in path:
             return {"merge_base_commit": {"sha": self.sha if self.pushed else "0" * 40}}
@@ -1630,6 +1637,7 @@ def resolve_finding(*outcome):
 
 @pytest.mark.parametrize("outcome,reply", [
     (("--fixed", "abcdef1"), "Fixed in abcdef1."),
+    (("--fixed", "abcdef1234567890abcdef1234567890abcdef12"), "Fixed in abcdef1."),
     (("--reason", "  The caller already rejects empty input.  "),
      "Not relevant: The caller already rejects empty input."),
 ])

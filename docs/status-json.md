@@ -1,7 +1,8 @@
 # Status JSON
 
 `review.py --status --json --cd <worktree> [--base <base>]` reports the current
-review without advancing it. Existing routing fields keep their meanings. When
+review without advancing it. Branch status and text status display commit SHAs
+with seven characters. When
 a current review cycle exists, the response also includes:
 
 - `steps`: the planned ladder in order, with zero-based `index`, `name`, and
@@ -38,7 +39,8 @@ default branch status output remains unchanged.
 ## Status by id
 
 `review.py --id <id> --show-status --json` reads the recorded status for one
-review cycle from any directory. `head` is the full commit recorded by the
+review cycle from any directory. This machine interface returns full commit
+SHAs for exact comparisons. `head` is the full commit recorded by the
 cycle. `current_head` is the head used to report the recorded status, and
 `accepted_head` identifies the commit covered by acceptance when available.
 Consumers compare `accepted_head` to the current PR head before treating
