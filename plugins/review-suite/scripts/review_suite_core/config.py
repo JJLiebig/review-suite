@@ -240,6 +240,7 @@ def _resolved_config(config: dict[str, Any]) -> dict[str, Any]:
     for ref, job in {
         "signoff_base_model": "base_signoff",
         "signoff_deep_model": "deep_signoff",
+        "final_signoff_model": "final_signoff",
     }.items():
         model = _job_model(config, job)
         defaults[ref] = "-".join(str(value) for value in model.values() if value)

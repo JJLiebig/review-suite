@@ -4,9 +4,9 @@ Public modes describe risk, not model experiments:
 
 | Mode | Use | Ladder |
 | --- | --- | --- |
-| `fast` | UI-only, local presentation, and other small, well-tested changes | Dual configured base-model signoff; no cleanup; at most two local rounds |
-| `base` | Everything else | Optional base Arena rounds, one cleanup pass, dual configured base-model signoff with risk-based fix verification, GitHub review |
-| `deep` | Billing, authentication/login, authorization/security, database integrity or migrations, concurrency, and similarly critical logic | Dual configured base-model signoff with risk-based fix verification, optional deep Arena rounds, one cleanup pass, dual configured deep-model signoff with risk-based fix verification, GitHub review |
+| `fast` | UI-only, local presentation, and other small, well-tested changes | Dual configured base-model review; no cleanup; at most two local rounds |
+| `base` | Everything else | Optional base Arena rounds, dual configured base-model review with risk-based fix verification, one cleanup pass, single configured final signoff, GitHub review |
+| `deep` | Billing, authentication/login, authorization/security, database integrity or migrations, concurrency, and similarly critical logic | Dual configured base-model review with risk-based fix verification, optional deep Arena rounds, dual configured deep-model review with risk-based fix verification, one cleanup pass, single configured final signoff, GitHub review |
 
 Omitting `--mode` creates a `base` review. Risk wins over labels: a UI change
 that crosses a trust or data-integrity boundary is not `fast`.
@@ -33,8 +33,10 @@ simplification and conformance to the review brief. Apply accepted cleanup chang
 before final signoff so that it reviews the resulting code. Later signoff or
 GitHub fixes do not restart cleanup.
 
-Earlier review passes, plan review, follow-up, and cleanup use `base`. The
-final correctness signoff in deep mode uses `deep`, unless overridden per job.
+Base and deep correctness reviews use their configured models. Plan review,
+follow-up, and cleanup inherit from `base` unless overridden per job. Both base
+and deep have a single final signoff configured by `[jobs.final_signoff]`
+(default: `gpt-6.2-astra` at `xhigh`).
 See [model settings](../README.md#settings) and the [Arena maintainer guide](arena.md).
 
 ## Mode diagram
