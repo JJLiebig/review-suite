@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from .claude_driver import has_claude_subscription, parse_claude_result
 from .claude_runtime import CLAUDE_AUTH_ENV, CLAUDE_REVIEW_SYSTEM_PROMPT
+from .codex_runtime import effective_execution_cwd, windows_wsl_codex_child_env
 from .lens_runtime import (
     TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS, _codex_command_prefix,
     _toml_literal, codex_review_stdin_text, findings_file_instruction,
@@ -21,6 +22,13 @@ from .opencode_driver import (
 )
 from .opencode_runtime import OPENCODE_REVIEW_SYSTEM_PROMPT, opencode_reasoning_variant, opencode_review_env
 from .review_backend import split_review_backend_model
+
+
+class ReviewerTurnError(RuntimeError):
+    def __init__(self, message: str, turn_dir: Path, session_id: str | None = None):
+        super().__init__(message)
+        self.turn_dir = turn_dir
+        self.session_id = session_id
 
 
 def _codex_result(stdout: str) -> dict:
@@ -35,7 +43,8 @@ def _codex_result(stdout: str) -> dict:
     return result
 
 
-def _launch(backend, model, effort, root, turn, target, session_id, service_tier):
+def _launch(backend, model, effort, root, turn, target, session_id, service_tier,
+            allow_unsafe_windows_wsl_fallback):
     server = [sys.executable, str(Path(__file__).with_name("findings_tool.py")), str(turn)]
     env = None
     patch = None
@@ -45,7 +54,7 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         command = _codex_command_prefix(
             tool_name="review-suite", review_root=root, subcommand="exec",
             model=model, reasoning_effort=effort, service_tier=service_tier,
-            allow_unsafe_windows_wsl_fallback=False,
+            allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
         )
         config = {"findings": {
             "command": server[0], "args": server[1:], "required": True,
@@ -60,6 +69,7 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         if session_id:
             command += ["resume", session_id]
         command += ["-"]
+        env = windows_wsl_codex_child_env(root, allow_unsafe_windows_wsl_fallback)
     elif backend == "claude":
         env = {key: value for key, value in os.environ.items() if key not in CLAUDE_AUTH_ENV}
         if not has_claude_subscription("claude", root, env):
@@ -108,6 +118,7 @@ def run_reviewer_turn(
     base: str | None = None, commit: str | None = None, commit_end: str | None = None,
     session_id: str | None = None, confirmation: dict | None = None,
     service_tier: str | None = None,
+    allow_unsafe_windows_wsl_fallback: bool = False,
 ) -> dict:
     """Return provider metadata and independently submitted records for one review turn.
 
@@ -130,6 +141,7 @@ def run_reviewer_turn(
     command, env, patch = _launch(
         backend, model, reasoning_effort, root, turn,
         Namespace(base=base, commit=commit, commit_end=commit_end), session_id, service_tier,
+        allow_unsafe_windows_wsl_fallback,
     )
     prefix = {"codex": "mcp__findings__", "claude": "mcp__findings__", "opencode": "findings_"}[backend]
     if confirmation is None:
@@ -140,8 +152,9 @@ def run_reviewer_turn(
         prompt = codex_review_stdin_text(prompt=prompt, base=base, commit=commit, commit_end=commit_end)
     if patch is not None:
         prompt += f"\n\nTarget patch: {patch}. Read it first."
+    cwd = effective_execution_cwd(root, allow_unsafe_windows_wsl_fallback) if backend == "codex" else root
     proc = subprocess.run(
-        command, cwd=root, env=env, input=prompt, capture_output=True,
+        command, cwd=cwd, env=env, input=prompt, capture_output=True,
         encoding="utf-8", errors="replace", timeout=7200, check=False,
     )
     (turn / "stdout.json").write_text(proc.stdout, encoding="utf-8")
@@ -156,13 +169,18 @@ def run_reviewer_turn(
             result = _parse_event_stream(proc.stdout)
             result["error"] = bool(result["errors"])
     except (ValueError, KeyError) as exc:
-        raise RuntimeError(f"{backend} returned invalid reviewer metadata in {turn}") from exc
+        raise ReviewerTurnError(f"{backend} returned invalid reviewer metadata", turn) from exc
     reported = result.get("session_id")
     required = "resolve" if confirmation is not None else "file"
     if proc.returncode or result["error"] or not reported or (session_id and reported != session_id):
-        raise RuntimeError(f"{backend} reviewer turn failed or lost its session in {turn}")
+        raise ReviewerTurnError(
+            f"{backend} reviewer turn failed or lost its session", turn,
+            session_id or reported,
+        )
     if not (turn / f"{required}.json").is_file():
-        raise RuntimeError(f"{backend} did not submit required findings {required} records in {turn}")
+        raise ReviewerTurnError(
+            f"{backend} did not submit required findings {required} records", turn, reported,
+        )
     if backend == "opencode":
         exported = _fetch_export_payload(command[0], reported, root)
         usage, cost = _usage_from_export(exported, latest_turn=True)

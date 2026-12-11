@@ -1065,7 +1065,7 @@ def _orchestrator_review_request(
         review_cwd=review_cwd,
         base=base,
         commit_values=None,
-        instruction_builder=instruction_builder,
+        instruction_builder=lambda label: instruction_builder(label, receipt_backed=True),
         custom_instructions=custom_instructions or "",
     )
     if not request.prompt.strip():
@@ -1125,6 +1125,7 @@ def run_orchestrator_review_step(
         progress_interval_seconds=progress_interval_seconds,
         allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
         grading_required=grading_required,
+        receipt_backed=True,
         step_position=step_position,
         step_total=step_total,
         on_round_started=on_round_started,
@@ -1196,6 +1197,7 @@ def run_orchestrated_arena_round(
     payload["reporting_pool"] = reporting_pool
     payload["arena_round"] = True
     payload["grading_required"] = True
+    payload["receipt_backed"] = True
     payload.setdefault("sampled_at", utc_now_iso())
     payload["review_cwd_normalized"] = normalize_review_cwd_value(review_cwd)
     payload["review_cwd"] = str(review_cwd)
@@ -1282,6 +1284,7 @@ def _run_orchestrator_manual_review_step(
     progress_interval_seconds: int,
     allow_unsafe_windows_wsl_fallback: bool,
     grading_required: bool = False,
+    receipt_backed: bool = False,
     step_position: int | None = None,
     step_total: int | None = None,
     on_round_started: Callable[[dict[str, object]], None] | None = None,
@@ -1321,6 +1324,7 @@ def _run_orchestrator_manual_review_step(
         "public_task": lane,
         "orchestrator_step": step_name,
         "grading_required": bool(grading_required),
+        "receipt_backed": receipt_backed,
         "sampled_at": utc_now_iso(),
         "review_cwd_normalized": normalize_review_cwd_value(review_cwd),
         "review_cwd": str(review_cwd),
@@ -1989,6 +1993,7 @@ def cmd_reroll_slot(args: argparse.Namespace) -> int:
         "orchestrator_step_total",
         "arena_round",
         "grading_required",
+        "receipt_backed",
         "roster_path",
         "rubric_path",
         "rating_pool_id",

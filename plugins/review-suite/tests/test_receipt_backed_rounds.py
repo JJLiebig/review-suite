@@ -1,0 +1,140 @@
+from contextlib import nullcontext, redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+import review_reviewer_turn
+import review_suite_arena as arena
+import review_suite_local as local
+from review_suite_core import reviewer_runtime
+from review_suite_core.findings_tool import respond
+
+
+@pytest.mark.parametrize(("graded", "omit_receipt"), [(False, False), (True, False), (True, True)])
+def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, omit_receipt):
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    state_dir = tmp_path / "state"
+    variants = [{"id": key, "model": "gpt-6.2-sol", "reasoning_effort": "low",
+                 "state": "active"} for key in ("one", "two")]
+    roster = {"settings": {}, "variants": variants}
+    scope = {"base": "branch-base", "merge_base": "merge-sha", "reviewed_head": "head-sha"}
+    finding = {"severity": "P1", "path": "src.py", "line": 42, "text": "Wrong input is accepted."}
+    started = []
+    launches = []
+    monkeypatch.setattr(local, "_base_review_scope", lambda **_: (scope, "base"))
+    monkeypatch.setattr(local, "_ensure_base_review_has_committed_diff_or_clean_worktree", lambda **_: None)
+    monkeypatch.setattr(local, "ensure_clean_git_worktree", lambda *args, **kwargs: None)
+    monkeypatch.setattr(local, "current_head", lambda _: scope["reviewed_head"])
+    monkeypatch.setattr(local, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(local, "_apply_capacity_cooldowns", lambda **_: [])
+    monkeypatch.setattr(arena, "apply_review_cost_delta_best_effort", lambda **_: None)
+    monkeypatch.setattr(arena, "_validate_benchmarked_review_runtime", lambda **_: None)
+    monkeypatch.setattr(arena, "load_roster", lambda *args, **kwargs: roster)
+    monkeypatch.setattr(local, "_current_arena_roster", lambda *args: roster)
+    monkeypatch.setattr(local, "arena_launch_guard", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(arena, "select_pair", lambda **_: {
+        "round_id": "arena-round", "status": "sampled", "selection_mode": "configured",
+        "runs": [{"slot": slot, "variant_id": variant["id"], **variant}
+                 for slot, variant in zip(("alpha", "bravo"), variants)],
+    })
+
+    def launch_provider(backend, model, effort, root, turn, target, *args):
+        assert (target.base, target.commit_end) == ("merge-sha", "head-sha")
+        return ["fake-provider", str(turn)], None, None
+
+    def fake_provider(command, *, input, **kwargs):
+        assert input.count("mcp__findings__file") == 1
+        assert "Review result:" not in input
+        turn = Path(command[1])
+        slot = turn.parent.name
+        if not (omit_receipt and slot == "bravo"):
+            reply = respond(turn, {"method": "tools/call", "params": {
+                "name": "file", "arguments": {"records": [finding] if slot == "alpha" else []},
+            }})
+            assert not reply.get("isError")
+        # Deliberately contradict the submitted finding. The round must use the receipt.
+        output = "\n".join(map(json.dumps, [
+            {"type": "thread.started", "thread_id": f"session-{slot}"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Review result: clean"}},
+            {"type": "turn.completed", "usage": {"output_tokens": 4}},
+        ]))
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    def fake_child(**kwargs):
+        request = json.loads(kwargs["stdin_text"])
+        slot_dir = Path(request["slot_dir"])
+        launches.append(slot_dir)
+        output = io.StringIO()
+        with monkeypatch.context() as context, redirect_stdout(output):
+            context.setattr(sys, "stdin", io.StringIO(kwargs["stdin_text"]))
+            assert review_reviewer_turn.main() == int(omit_receipt and slot_dir.name == "bravo")
+        stdout = tmp_path / f"{slot_dir.name}.stdout"
+        stderr = tmp_path / f"{slot_dir.name}.stderr"
+        stdout.write_text(output.getvalue())
+        stderr.write_text("")
+        return SimpleNamespace(process=SimpleNamespace(pid=len(launches)),
+                               stdout_path=stdout, stderr_path=stderr)
+
+    waiting = {}
+
+    def is_running(pid):
+        if pid:
+            assert len(launches) == 2
+        waiting[pid] = waiting.get(pid, 0) + 1
+        return pid == 2 and waiting[pid] == 1
+
+    monkeypatch.setattr(reviewer_runtime, "_launch", launch_provider)
+    monkeypatch.setattr(reviewer_runtime, "subprocess", SimpleNamespace(run=fake_provider))
+    monkeypatch.setattr(local, "launch_captured_child_process", fake_child)
+    monkeypatch.setattr(local, "_process_is_running", is_running)
+    kwargs = dict(lane="review", task_class="base_review", step_name="correctness",
+                  review_cwd=repository, state_dir=state_dir, sqlite_path=tmp_path / "state.sqlite",
+                  review_scope=scope, task_id="task", progress_interval_seconds=30,
+                  allow_unsafe_windows_wsl_fallback=False, on_round_started=started.append)
+    result = arena.run_orchestrated_arena_round(**kwargs) if graded else arena.run_orchestrator_review_step(
+        **kwargs, reviewer_count=2, model="gpt-6.2-sol", reasoning_effort="low", service_tier=None,
+    )
+    round_dir = Path(started[0]["round_state_dir"])
+    payload = local.load_round(round_dir, result["round_id"])
+    alpha, bravo = payload["runs"]
+    assert payload["status"] == "completed"
+    assert alpha["session_id"] == "session-alpha"
+    assert alpha["submissions"] == {"file": [finding]}
+    assert alpha["usage"] == {"output_tokens": 4}
+    assert alpha["terminal_command"] == "findings"
+    assert finding["text"] in alpha["reviewer_output"]
+    assert Path(alpha["reviewer_turn_dir"]).is_dir()
+    assert launches[0] != launches[1]
+    assert result["needs_grade"] is (graded and not omit_receipt)
+    assert result["blocked"] is omit_receipt
+    if omit_receipt:
+        assert "terminal_command" not in bravo
+        assert bravo["grade_blocked"]
+        assert bravo["session_id"] == "session-bravo"
+        assert Path(bravo["reviewer_turn_dir"]).is_dir()
+    else:
+        assert bravo["terminal_command"] == "clean"
+        assert bravo["submissions"] == {"file": []}
+        assert local.usable_output_slots(payload) == {"alpha", "bravo"}
+        if graded:
+            record = local.build_record_from_grade(
+                round_payload=payload, roster=roster,
+                rubric=local.load_rubric(local.default_rubric_path()),
+                task_id="task", rating_pool_id="pool", rank_groups=["alpha", "bravo"],
+                basis="valid_findings_vs_none", shared_note=None,
+            )
+            assert record["placement_v1"]["groups"] == [["one"], ["two"]]
+            assert record["runs"][0]["reviewer_output"] == alpha["reviewer_output"]
+    recovered = arena.resume_orchestrator_review_step(
+        round_id=result["round_id"], lane="review", step_name="correctness", review_cwd=repository,
+        state_dir=state_dir, round_state_dir=round_dir, sqlite_path=tmp_path / "state.sqlite",
+        task_id="task", progress_interval_seconds=30, grading_required=graded,
+    )
+    assert recovered == result
+    assert len(launches) == 2
