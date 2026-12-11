@@ -116,10 +116,12 @@ def apply_worker_replies(ledger: Ledger, replies: list, *, round_id: str) -> Non
         match args:
             case ["fixed", sha, how]:
                 sha = _text(sha, "fixed SHA")
-                if not 7 <= len(sha) <= 64 or any(c not in "0123456789abcdefABCDEF" for c in sha):
+                if any(c not in "0123456789abcdefABCDEF" for c in sha):
                     raise ValueError("fixed requires a commit SHA")
                 event = _event("worker", "fixed", sha=sha, text=_text(how, "how"))
             case ["rejected", reason]:
+                if any(e["kind"] == "decide_accept" for e in item["thread"]):
+                    raise ValueError(f"Finding #{item['id']} requires a fix by caller decision")
                 event = _event("worker", "rejected", text=_text(reason, "reason"))
             case _:
                 raise ValueError("Expected [id, fixed, sha, how] or [id, rejected, reason]")
@@ -213,13 +215,21 @@ def carry_forward_decisions(ledger: Ledger) -> Ledger:
     }
 
 
+def _location(item: Comment) -> str:
+    return f"#{item['id']} {item['severity']} {item['path']}:{item['line']}"
+
+
 def _label(item: Comment) -> str:
-    return f"#{item['id']} {item['severity']} {item['path']}:{item['line']} — {item['text']}"
+    return f"{_location(item)} — {item['text']}"
 
 
 def render_findings_list(ledger: Ledger, *, round_id: str) -> str:
     return "\n".join(
-        _label(item) for item in _round_items(ledger, round_id) if item["status"] in PENDING
+        _label(item) + (
+            f"\n  Reviewer: {item['thread'][-1]['text']}"
+            if item["status"] == "not_addressed" else ""
+        )
+        for item in _round_items(ledger, round_id) if item["status"] in PENDING
     )
 
 
@@ -237,13 +247,19 @@ def render_ledger_for_prompt(ledger: Ledger) -> str:
     )
 
 
+def _indent(text: str, spaces: int) -> str:
+    return "\n".join(" " * spaces + line if line else "" for line in text.splitlines())
+
+
 def render_ledger_markdown(ledger: Ledger) -> str:
     return "\n\n".join(
-        "\n".join([
-            f"- {_label(item)} **({item['status']})**",
+        "\n\n".join([
+            f"- {_location(item)} **({item['status']})**",
+            _indent(item["text"], 2),
             *(
                 f"  - {event['actor']}: {event['kind']}"
-                f"{' @' + event['sha'] if 'sha' in event else ''} — {event.get('text', '')}"
+                f"{' @' + event['sha'] if 'sha' in event else ''}"
+                + ("\n\n" + _indent(event["text"], 4) if event.get("text") else "")
                 for event in item["thread"]
             ),
         ])

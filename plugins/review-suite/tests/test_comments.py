@@ -124,7 +124,8 @@ def test_maintained_fix_and_regression_return_to_worker_then_close():
     assert ledger["items"][1]["reviewer_session_id"] == "session-a"
     assert ledger["items"][1]["reviewed_head"] == FIX
     assert comments.render_findings_list(ledger, round_id=ROUND).splitlines() == [
-        "#1 P2 src/a.py:12 — Finding P2", "#2 P3 src/a.py:12 — Finding P3",
+        "#1 P2 src/a.py:12 — Finding P2", "  Reviewer: still fails",
+        "#2 P3 src/a.py:12 — Finding P3",
     ]
     reply(ledger, [[1, "fixed", "c" * 40, "second fix"], [2, "rejected", "not introduced"]])
     resolve(ledger, [[1, "addressed"], [2, "withdraw"]])
@@ -146,14 +147,16 @@ def test_deadlock_and_caller_decisions_are_durable():
     with pytest.raises(ValueError):
         comments.apply_caller_decision(ledger, 1, "accept", reason="changed mind", by="user")
     assert comments.has_open_p1(ledger)
-    reply(ledger, [[2, "fixed", FIX, "corrected"]])
+    with pytest.raises(ValueError, match="caller decision"):
+        reply(ledger, [[2, "rejected", "same objection"]])
+    reply(ledger, [[2, "fixed", FIX[:4], "corrected"]])
     resolve(ledger, [[2, "addressed"]])
     assert not comments.has_open_p1(ledger)
     for render in (comments.render_ledger_for_prompt, comments.render_ledger_markdown):
         output = render(ledger)
         assert "#1 P1" in output and "decided_reject" in output
         assert "confirmed scope" in output and "user" in output
-        assert "verified failure" in output and FIX in output
+        assert "verified failure" in output and FIX[:4] in output
     successor = comments.carry_forward_decisions(ledger)
     assert successor["items"] == [ledger["items"][0]]
     assert file(successor, "P2", round_id="round-2") == [3]
@@ -188,3 +191,17 @@ def test_deslop_blocking_fix_must_resume_instead_of_starting_fresh():
     assert comments.has_open_p1(ledger)
     resolve(ledger, [[1, "addressed"]])
     assert not comments.has_open_p1(ledger)
+
+
+def test_markdown_keeps_multiline_finding_and_reply_inside_their_items():
+    ledger = comments.new_ledger()
+    comments.add_round_comments(
+        ledger, [{"severity": "P1", "path": "a", "line": 1, "text": "Output:\n```\nexample\n```"}],
+        round_id=ROUND, step="base-review", reviewer_slot="alpha",
+        reviewer_session_id="session-a", reviewed_head=HEAD,
+    )
+    file(ledger, "P3")
+    reply(ledger, [[1, "fixed", FIX, "Fixed:\n```\ncorrected\n```"], [2, "rejected", "unrelated"]])
+    markdown = comments.render_ledger_markdown(ledger)
+    assert "- #1 P1 a:1 **(replied)**\n\n  Output:\n  ```\n  example\n  ```\n" in markdown
+    assert "    Fixed:\n    ```\n    corrected\n    ```\n\n- #2 P3" in markdown
