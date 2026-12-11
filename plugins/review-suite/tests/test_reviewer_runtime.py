@@ -91,3 +91,20 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             slot_dir=slot, review_root=root, model="gpt-6.2-sol", session_id="native",
         )
         assert not slot.exists()
+
+
+def test_open_code_close_cleans_local_slot_after_provider_failure(tmp_path, monkeypatch):
+    root, slot = tmp_path / "repo", tmp_path / "slot"
+    root.mkdir()
+    slot.mkdir()
+
+    def fail(command, **kwargs):
+        raise subprocess.CalledProcessError(2, command)
+
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", fail)
+    with pytest.warns(UserWarning, match="Could not delete OpenCode reviewer session"):
+        reviewer_runtime.close_reviewer_session(
+            slot_dir=slot, review_root=root, model="opencode::opencode-go/glm-5.4",
+            session_id="native",
+        )
+    assert not slot.exists()

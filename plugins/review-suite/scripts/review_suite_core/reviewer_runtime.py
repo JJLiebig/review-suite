@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import warnings
 from uuid import uuid4
 
 from .claude_driver import has_claude_subscription, parse_claude_result
@@ -15,7 +16,9 @@ from .lens_runtime import (
     TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS, _codex_command_prefix,
     _toml_literal, codex_review_stdin_text, findings_file_instruction,
 )
-from .opencode_driver import _opencode_run_command, _parse_event_stream, _write_target_patch
+from .opencode_driver import (
+    _fetch_export_payload, _opencode_run_command, _parse_event_stream, _usage_from_export, _write_target_patch,
+)
 from .opencode_runtime import OPENCODE_REVIEW_SYSTEM_PROMPT, opencode_reasoning_variant, opencode_review_env
 from .review_backend import split_review_backend_model
 
@@ -36,6 +39,8 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
     server = [sys.executable, str(Path(__file__).with_name("findings_tool.py")), str(turn)]
     env = None
     patch = None
+    if backend != "codex" and (not session_id or target.base or target.commit or target.commit_end):
+        patch = _write_target_patch(target, root, turn)
     if backend == "codex":
         command = _codex_command_prefix(
             tool_name="review-suite", review_root=root, subcommand="exec",
@@ -59,12 +64,11 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         env = {key: value for key, value in os.environ.items() if key not in CLAUDE_AUTH_ENV}
         if not has_claude_subscription("claude", root, env):
             raise RuntimeError("Claude Code subscription login is required")
-        patch = _write_target_patch(target, root, turn)
         config = {"mcpServers": {"findings": {"command": server[0], "args": server[1:]}}}
         command = [
             "claude", "-p", "--output-format", "json", "--model", model, "--effort", effort,
             "--restricted", "--setting-sources", "", "--disable-slash-commands",
-            "--settings", '{"disableAllHooks":true}', "--add-dir", str(turn),
+            "--settings", '{"disableAllHooks":true}', "--add-dir", str(turn.parent),
             "--strict-mcp-config", "--mcp-config", json.dumps(config),
             "--tools", "Read,Glob,Grep", "--allowedTools",
             "Read,Glob,Grep,mcp__findings__file,mcp__findings__resolve",
@@ -74,7 +78,6 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         if session_id:
             command += ["--resume", session_id]
     else:
-        patch = _write_target_patch(target, root, turn)
         target.model, target.variant, target.title = model, opencode_reasoning_variant(model, effort), "Review Suite"
         command = _opencode_run_command("opencode", target, patch)
         if session_id:
@@ -160,11 +163,21 @@ def run_reviewer_turn(
         raise RuntimeError(f"{backend} reviewer turn failed or lost its session in {turn}")
     if not (turn / f"{required}.json").is_file():
         raise RuntimeError(f"{backend} did not submit required findings {required} records in {turn}")
+    if backend == "opencode":
+        exported = _fetch_export_payload(command[0], reported, root)
+        usage, cost = _usage_from_export(exported, latest_turn=True)
+        if usage:
+            result["usage"] = usage
+        if cost is not None:
+            result["cost_usd"] = cost
     submissions = {
         name: json.loads(path.read_text(encoding="utf-8"))
         for name in ("file", "resolve") if (path := turn / f"{name}.json").is_file()
     }
-    return {"session_id": reported, "usage": result.get("usage", {}), "submissions": submissions, "turn_dir": turn}
+    return {
+        "session_id": reported, "usage": result.get("usage", {}), "cost_usd": result.get("cost_usd"),
+        "submissions": submissions, "turn_dir": turn,
+    }
 
 
 def _reviewer_slot(slot_dir: Path, review_root: Path) -> Path:
@@ -177,9 +190,12 @@ def _reviewer_slot(slot_dir: Path, review_root: Path) -> Path:
 def close_reviewer_session(*, slot_dir: Path, review_root: Path, model: str, session_id: str) -> None:
     slot = _reviewer_slot(slot_dir, review_root)
     backend, _ = split_review_backend_model(model)
-    if backend == "opencode":
-        subprocess.run(
-            ["opencode", "session", "delete", "--standalone", session_id],
-            cwd=review_root, capture_output=True, check=True,
-        )
     shutil.rmtree(slot)
+    if backend == "opencode":
+        try:
+            subprocess.run(
+                ["opencode", "session", "delete", "--standalone", session_id],
+                cwd=review_root, capture_output=True, check=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            warnings.warn(f"Could not delete OpenCode reviewer session {session_id}: {exc}", stacklevel=2)
