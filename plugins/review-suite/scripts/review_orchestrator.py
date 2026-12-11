@@ -2065,9 +2065,15 @@ def _check_github_fallback(
         chain.append(candidate)
         review_id = (candidate.get("superseded_by") or {}).get("review")
 
-    # The first round still records the handoff head after fixes amend the cycle's head.
     first_round = (chain[0].get("rounds") or [{}])[0]
     start_head = first_round.get("reviewed_head") or chain[0]["identity"]["head"]
+    if first_round.get("conversation_head"):
+        # Signoff can update the cycle round's reviewed head. The reviewer
+        # receipt retains the head that the opening round was dispatched on.
+        receipt = _load_output_round_payload(state_dir, first_round)
+        start_head = (receipt.get("review_scope") or {}).get("reviewed_head")
+        if not start_head:
+            raise ValueError("cannot verify the opening head of the deep fallback")
     if start_head != waived_head:
         handoff = review_ladder_summary(source, recorded=True)
         if handoff.get("accepted_head") != start_head or (handoff.get("base_interaction") or {}).get("check"):
