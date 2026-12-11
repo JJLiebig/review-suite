@@ -267,3 +267,33 @@ def test_arena_only_marks_provider_missing_output_for_cooldown(tmp_path, result,
     assert collected["grade_block_reason"] == reason
     assert collected["cooldown_eligible"] is eligible
     assert collected["status_summary"] == "Specific diagnostic"
+
+
+def test_confirmation_child_claim_and_result_survive_caller_restart(tmp_path, monkeypatch):
+    slot = tmp_path / "alpha"
+    slot.mkdir()
+    turn_id = "e3f077cae9ef4ee884bc036ea22d98df"
+    turn = slot / turn_id
+    request = json.dumps({
+        "slot_dir": str(slot), "review_root": str(tmp_path / "repo"), "turn_id": turn_id,
+        "confirmation": {"reviewer_session_id": "native"},
+    })
+    provider_calls = []
+
+    def provider(**kwargs):
+        provider_calls.append(kwargs)
+        turn.mkdir()
+        return {
+            "turn_dir": turn, "session_id": "native",
+            "submissions": {"resolve": [[1, "withdraw"]]}, "usage": {"output_tokens": 9},
+        }
+
+    monkeypatch.setattr(review_reviewer_turn, "run_reviewer_turn", provider)
+    for _ in range(2):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(request))
+        assert review_reviewer_turn.main() == 0
+    assert len(provider_calls) == 1
+    assert int(turn.with_suffix(".pid").read_text()) == os.getpid()
+    assert local._read_reviewer_turn({
+        "stdout_path": str(turn / "result.json"), "reviewer_turn_dir": str(turn),
+    }, "gpt-6.2-sol")["submissions"] == {"resolve": [[1, "withdraw"]]}
