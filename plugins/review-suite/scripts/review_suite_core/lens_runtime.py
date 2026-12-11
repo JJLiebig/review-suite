@@ -291,7 +291,8 @@ def codex_review_stdin_text(
         if not base_ref or commit_ref:
             raise ValueError("commit-range review prompt requires base and commit_end")
         target = (
-            f"Review target: review commit range `{short_commit_ref(base_ref)}..{short_commit_ref(commit_end_ref)}`. "
+            f"Review target: review commit range `{short_commit_ref(base_ref, abbreviated=True)}"
+            f"..{short_commit_ref(commit_end_ref, abbreviated=True)}`. "
             "Use local git commands to inspect that bounded range; no inline diff is provided."
         )
     elif bool(base_ref) == bool(commit_ref):
@@ -305,7 +306,7 @@ def codex_review_stdin_text(
         )
     else:
         target = (
-            f"Review target: review the changes introduced by commit `{short_commit_ref(commit_ref)}`. "
+            f"Review target: review the changes introduced by commit `{short_commit_ref(commit_ref, abbreviated=True)}`. "
             "Use local git commands to inspect the commit; no inline diff is provided."
         )
     message = f"You are running a focused code review. Do not modify files.\n{target}\n"

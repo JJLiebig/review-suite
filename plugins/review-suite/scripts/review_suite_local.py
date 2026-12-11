@@ -379,7 +379,10 @@ def build_local_review_request(
                 label="native commit-range review",
             )
             ensure_clean_git_worktree(review_cwd)
-            target_label = f"commit range `{short_commit_ref(commit)}..{short_commit_ref(commit_end)}`"
+            target_label = (
+                f"commit range `{short_commit_ref(commit, abbreviated=True)}"
+                f"..{short_commit_ref(commit_end, abbreviated=True)}`"
+            )
             return LocalReviewRequest(
                 review_scope={
                     "base": commit,
@@ -394,7 +397,7 @@ def build_local_review_request(
                 ),
                 target_label=target_label,
             )
-        target_label = f"commit `{short_commit_ref(commit)}`"
+        target_label = f"commit `{short_commit_ref(commit, abbreviated=True)}`"
         return LocalReviewRequest(
             review_scope={"commit": commit, "target_label": target_label},
             prompt=_combined_review_instructions(

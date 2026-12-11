@@ -242,7 +242,7 @@ def _label(item: Comment) -> str:
     return f"{_location(item)} — {item['text']}"
 
 
-_OID = r"[0-9a-f]{7,64}"
+_OID = r"(?:[0-9a-f]{64}|[0-9a-f]{40})"
 _COMMIT_MENTION = re.compile(
     r"(?P<label>\b(?:commits?(?: range)?|git sha|merge[- ]base|fixed (?:in|at))\s*[:=]?\s*[`'\"]?)?"
     rf"(?<![\w/.-])(?P<start>{_OID})(?:(?P<separator>\.{{2,3}})(?P<end>{_OID}))?(?![\w/-])",
@@ -250,8 +250,9 @@ _COMMIT_MENTION = re.compile(
 )
 
 
-def short_commit_ref(ref: str) -> str:
-    return ref[:7] if re.fullmatch(_OID, ref, re.IGNORECASE) else ref
+def short_commit_ref(ref: str, *, abbreviated: bool = False) -> str:
+    pattern = r"[0-9a-f]{7,64}" if abbreviated else _OID
+    return ref[:7] if re.fullmatch(pattern, ref, re.IGNORECASE) else ref
 
 
 def display_commit_mentions(text: str, *commits: str | None) -> str:

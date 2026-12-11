@@ -19,6 +19,14 @@ def _call(turn, name, records):
     })
 
 
+def test_codex_review_target_preserves_named_base_but_shortens_explicit_commit_refs():
+    prompt = lens_runtime.codex_review_stdin_text(prompt="Review the base 20261211.", base="20261211")
+    assert "against base ref `20261211`" in prompt
+    assert "Review the base 20261211." in prompt
+    prompt = lens_runtime.codex_review_stdin_text(prompt="Review.", commit="0123456789ab")
+    assert "introduced by commit `0123456`" in prompt
+
+
 def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
     first, other = tmp_path / "first", tmp_path / "other"
     first.mkdir()
