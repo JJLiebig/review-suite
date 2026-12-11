@@ -21,7 +21,8 @@ if str(SCRIPT_DIR) not in sys.path:
 import review_orchestrator as review
 import review_suite_arena
 import review_suite_local
-from review_suite_core import orchestrator_runner, orchestrator_store
+from review_suite_core import orchestrator_runner, orchestrator_store, review_branch_status
+from review_suite_core.patch_identity import acceptance
 from review_suite_local import write_round
 
 
@@ -2983,9 +2984,11 @@ def test_changed_pr_patch_reuses_id_and_reviews_only_delta(monkeypatch, tmp_path
     assert state["review_patch_history"]
 
 
-def _interaction_cycle(tmp_path: Path) -> tuple[Path, Path, str]:
+def _interaction_cycle(tmp_path: Path, *, shared_path: bool = True) -> tuple[Path, Path, str]:
     repo, state_dir = tmp_path / "repo", tmp_path / "state"
     _init_repo(repo)
+    if not shared_path:
+        _commit_file(repo, "other.py", "value = 2\n", "unrelated base file")
     base = _commit_file(
         repo, "app.py", "def a():\n    return 1\n\ndef b():\n    return 2\n", "base"
     )
@@ -3013,13 +3016,66 @@ def _interaction_cycle(tmp_path: Path) -> tuple[Path, Path, str]:
     _git(repo, "checkout", "main")
     _commit_file(
         repo,
-        "app.py",
-        "def a():\n    return 1\n\ndef b():\n    return 20\n",
+        "app.py" if shared_path else "other.py",
+        "def a():\n    return 1\n\ndef b():\n    return 20\n" if shared_path else "value = 20\n",
         "base changes",
     )
     _git(repo, "checkout", "feature/interaction")
     _git(repo, "rebase", "main")
     return repo, state_dir, state["public_id"]
+
+
+@pytest.mark.parametrize("move_during_save", [False, True])
+def test_worker_completion_persists_equivalent_head(tmp_path, capsys, monkeypatch, move_during_save):
+    repo, state_dir, public_id = _interaction_cycle(tmp_path, shared_path=False)
+    head = _git(repo, "rev-parse", "HEAD")
+    state = _cycle_payload(state_dir, public_id)
+    # The last withdrawal has closed the conversation with the original
+    # patch receipt and the new head already bound and validated.
+    state = review._bind_live_head(state, review._current_cycle_identity_if_compatible(state))
+    state["validation"].update(full_suite="passed", ci="passed", head=head)
+    state = orchestrator_store.save_cycle(state_dir, state)
+    assert not review.recorded_cycle_status(state, state_dir=state_dir)["done"]
+
+    if move_during_save:
+        def move_head(*args, **kwargs):
+            _commit_file(repo, "app.py", "different patch\n", "change during PR mirror")
+
+        monkeypatch.setattr(review.pr_comment, "sync_pr_comment", move_head)
+
+    review._render_worker(state, state_dir=state_dir)
+
+    output = capsys.readouterr().out.strip()
+    if move_during_save:
+        assert "done: accepted" not in output
+    else:
+        assert output == f"done: accepted {head[:7]}"
+    saved = _cycle_payload(state_dir, public_id)
+    recorded = review.recorded_cycle_status(saved, state_dir=state_dir)
+    assert recorded["done"] and recorded["accepted_head"] == head
+
+
+def test_pending_base_check_offers_continuation_after_rebase_undo(tmp_path, capsys, monkeypatch):
+    repo, state_dir, public_id = _interaction_cycle(tmp_path)
+    state = _cycle_payload(state_dir, public_id)
+    head = _git(repo, "rev-parse", "HEAD")
+    accepted = acceptance(state, head)
+    state["base_interaction_pending"] = {
+        "binding": {"head": head, "base": accepted["accepted_base"], "patch": accepted["patch"]},
+        "stage": state["stage"],
+        "pending_action": state["pending_action"],
+        "review_heads": state["review_heads"],
+    }
+    orchestrator_store.save_cycle(state_dir, state)
+    _git(repo, "reset", "--hard", state["identity"]["head"])
+    monkeypatch.setattr(review_branch_status, "default_state_dir", lambda: state_dir)
+    monkeypatch.setattr(sys, "argv", ["review.py", "--status", "--cd", str(repo), "--base", "main", "--json"])
+
+    assert review.main() == 0
+
+    status = json.loads(capsys.readouterr().out)
+    assert not status["done"]
+    assert status["next_action"] == "continue"
 
 
 def test_equivalent_github_receipt_survives_return_to_original_head(monkeypatch, tmp_path):
@@ -3065,3 +3121,82 @@ def test_base_interaction_override_reason_and_status(monkeypatch, tmp_path, caps
     assert status["base_interaction"]["status"] == "overridden"
     assert status["base_interaction"]["check"] is False
     assert status["base_interaction"]["override"]["reason"] == "Owner approved"
+
+
+def _github_fallback_after_confirmation(
+    repo: Path, state_dir: Path, waived_head: str, opening_head: str, final_head: str,
+    *, validation_matches: bool,
+) -> tuple[str, str]:
+    base = _git(repo, "merge-base", "main", final_head)
+    branch = _git(repo, "branch", "--show-current")
+
+    def cycle(mode, head):
+        return review.create_cycle(
+            cwd=repo, base="main", branch=branch, head=head, merge_base=base,
+            requested_mode=mode, cycle_token=mode,
+        )
+
+    fallback = cycle("deep", opening_head)
+    fallback = review.record_clean_decision(
+        fallback, round_id="discovery", lane="review_deep", reviewed_head=opening_head,
+    )
+    round_dir = state_dir / "review-rounds"
+    record = fallback["rounds"][0]
+    record.update(round_state_dir=str(round_dir), conversation_head=final_head, reviewed_base=base)
+    write_round(round_dir, {
+        "round_id": "discovery",
+        "status": "completed",
+        "review_scope": {"reviewed_head": opening_head},
+    })
+    fallback = review._bind_live_head(fallback, {"head": final_head, "merge_base": base})
+    fallback = review._finish_findings(fallback, record)
+    assert fallback["rounds"][0]["reviewed_head"] == final_head
+    fallback["validation"].update(
+        full_suite="passed", ci="passed", head=final_head if validation_matches else waived_head,
+    )
+    fallback = orchestrator_store.save_cycle(state_dir, fallback)
+
+    source = review.record_clean_decision(
+        cycle("fast", waived_head), round_id="source", lane="review_base",
+    )
+    source = review.record_github_result(
+        source, result="waived", note=f"Approved deep fallback {fallback['public_id']}",
+        reviewed_head=waived_head,
+    )
+    source = orchestrator_store.save_cycle(state_dir, source)
+    return source["public_id"], fallback["public_id"]
+
+
+@pytest.mark.parametrize("scenario", ["confirmed", "unrelated-opening", "stale-validation"])
+def test_link_github_fallback_after_confirmation(monkeypatch, tmp_path, capsys, scenario):
+    repo, state_dir = tmp_path / "repo", tmp_path / "state"
+    _init_repo(repo)
+    _commit_file(repo, "app.py", "base\n", "base")
+    _git(repo, "checkout", "-b", "feature")
+    waived = _commit_file(repo, "app.py", "waived\n", "waived")
+    unrelated = _amend_file(repo, "app.py", "unrelated\n")
+    final = _amend_file(repo, "app.py", "confirmed\n")
+    source_id, fallback_id = _github_fallback_after_confirmation(
+        repo, state_dir, waived, unrelated if scenario == "unrelated-opening" else waived,
+        final, validation_matches=scenario != "stale-validation",
+    )
+    monkeypatch.setattr(review, "default_state_dir", lambda **_: state_dir)
+    monkeypatch.setattr(sys, "argv", [
+        "review.py", "--id", source_id, "--cd", str(repo),
+        "--link-github-fallback", fallback_id, "--reason", "Approved fallback passed",
+    ])
+    code = review.main()
+    source = _cycle_payload(state_dir, source_id)
+    if scenario == "confirmed":
+        assert code == 0
+        assert "status: linked" in capsys.readouterr().out
+        assert source["superseded_by"]["review"] == fallback_id
+    else:
+        assert code == 2
+        assert not source.get("superseded_by")
+        error = (
+            "the deep fallback must start on the head recorded in the GitHub waiver"
+            if scenario == "unrelated-opening"
+            else "the final deep review and validation must pass for the current head"
+        )
+        assert error in capsys.readouterr().out

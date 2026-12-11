@@ -2070,9 +2070,15 @@ def _check_github_fallback(
         chain.append(candidate)
         review_id = (candidate.get("superseded_by") or {}).get("review")
 
-    # The first round still records the handoff head after fixes amend the cycle's head.
     first_round = (chain[0].get("rounds") or [{}])[0]
     start_head = first_round.get("reviewed_head") or chain[0]["identity"]["head"]
+    if first_round.get("conversation_head"):
+        # Signoff can update the cycle round's reviewed head. The reviewer
+        # receipt retains the head that the opening round was dispatched on.
+        receipt = _load_output_round_payload(state_dir, first_round)
+        start_head = (receipt.get("review_scope") or {}).get("reviewed_head")
+        if not start_head:
+            raise ValueError("cannot verify the opening head of the deep fallback")
     if start_head != waived_head:
         handoff = review_ladder_summary(source, recorded=True)
         if handoff.get("accepted_head") != start_head or (handoff.get("base_interaction") or {}).get("check"):
@@ -2661,9 +2667,29 @@ def _render_worker(state, *, state_dir):
     head = _identity_head(state)
     legacy = uses_legacy_workflow(state)
     summary = review_ladder_summary(state, current_head=head, recorded=legacy)
-    if summary["done"] and (legacy or (head and _current_cycle_identity_if_compatible(state))):
+    if legacy and summary["done"]:
         write_text(f"done: accepted {summary['accepted_head'][:7]}")
         return 0
+    if summary["done"] and head:
+        live = _current_cycle_identity_if_compatible(state)
+        if live and live["head"] == head:
+            if accepted := summary.get("acceptance"):
+                from review_suite_core.patch_identity import record_acceptance
+
+                if accepted["accepted_base"] == live["merge_base"]:
+                    observed = record_acceptance(state, accepted)
+                    if observed is not state:
+                        _save_and_mirror(state_dir, observed, preserve_validation=True)
+            saved = load_cycle_by_key(state_dir, state["cycle_key"])
+            if saved and not saved.get("superseded_by"):
+                recorded = recorded_cycle_status(saved, state_dir=state_dir)
+                if recorded["done"] and recorded["accepted_head"] == head:
+                    refresh_git_reads()
+                    current = _current_cycle_identity_if_compatible(saved)
+                    if current and (current["head"], current["merge_base"]) == (head, live["merge_base"]):
+                        write_text(f"done: accepted {head[:7]}")
+                        return 0
+                    summary = review_ladder_summary(saved, current_head=_identity_head(saved))
     if not legacy and stage in {"awaiting_reply", "deadlock", "fast_cap"}:
         lines = comments.render_findings_list(
             state["comments"], round_id=conversation.current_round(state)["round_id"],
