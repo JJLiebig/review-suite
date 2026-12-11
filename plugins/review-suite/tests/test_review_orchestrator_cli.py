@@ -1313,6 +1313,23 @@ def test_start_rechecks_worktree_at_dispatch(monkeypatch, tmp_path):
     assert "requires a clean worktree" in errors[0]
 
 
+def test_dirty_start_does_not_create_an_empty_cycle(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _commit_file(repo, "app.py", "value = 1\n", "base")
+    _git(repo, "checkout", "-b", "feature")
+    _commit_file(repo, "app.py", "value = 2\n", "feature")
+    (repo / "app.py").write_text("value = 3\n", encoding="utf-8")
+    errors = _capture_errors(monkeypatch)
+    monkeypatch.setattr(
+        sys, "argv", ["review.py", "--mode", "base", "--cd", str(repo), "--base", "main"],
+    )
+
+    assert review.main() == 2
+    assert "requires a clean worktree" in errors[0]
+    assert not list(orchestrator_store.cycles_dir(tmp_path / "default-state").glob("*.json"))
+
+
 def test_start_observes_head_moved_while_reviewer_runs(monkeypatch, tmp_path):
     repo = tmp_path / "repo"
     state_dir = tmp_path / "default-state"
@@ -1320,7 +1337,7 @@ def test_start_observes_head_moved_while_reviewer_runs(monkeypatch, tmp_path):
     _commit_file(repo, "app.py", "value = 1\n", "base")
     _git(repo, "checkout", "-b", "feature")
     reviewed = _commit_file(repo, "app.py", "value = 2\n", "feature")
-    _stub_receipt_review(monkeypatch, "clean")
+    calls = _stub_receipt_review(monkeypatch, "clean")
     complete_review = orchestrator_runner.run_review_step
 
     def move_checkout(**kwargs):
@@ -1330,9 +1347,10 @@ def test_start_observes_head_moved_while_reviewer_runs(monkeypatch, tmp_path):
 
     monkeypatch.setattr(orchestrator_runner, "run_review_step", move_checkout)
     code, payload = _run_review(
-        monkeypatch, ["--mode", "fast", "--cd", str(repo), "--base", "main"]
+        monkeypatch, ["--mode", "base", "--cd", str(repo), "--base", "main"]
     )
     assert code == 0
+    assert [call["step_name"] for call in calls] == ["base-signoff"]
     assert payload["current_head"] == _git(repo, "rev-parse", "HEAD")[:7]
     assert payload["current_head"] != reviewed[:7]
     cycle = _cycle_payload(state_dir, payload["review"])

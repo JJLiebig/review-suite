@@ -244,7 +244,15 @@ def test_bare_id_runs_clean_base_deslop_and_signoff_in_one_call(flow, monkeypatc
 
 @pytest.mark.orchestrator_cli
 @pytest.mark.parametrize("has_findings", [False, True])
-def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_findings):
+def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_findings, monkeypatch):
+    mirrored = []
+    pr_open = False
+
+    def sync_pr_comment(state, **kwargs):
+        if pr_open:
+            mirrored.append(state["public_id"])
+
+    monkeypatch.setattr(review.pr_comment, "sync_pr_comment", sync_pr_comment)
     flow["responses"].extend([[[FINDING] if has_findings else [], []], [[]], [[]]])
     start_command = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
     assert "--id" not in start_command
@@ -256,8 +264,11 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
         assert finding == "#1 P1 app.txt:1 — The result is incorrect."
         public_id = re.search(r"reply --id (rvw_[a-z0-9]+)", reply_command)[1]
         assert len(flow["rounds"]) == 1
+        assert mirrored == []
+        pr_open = True
         assert run_command(start_command) == output
         assert len(flow["rounds"]) == 1
+        assert mirrored == [public_id]
         flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "withdraw"]]}
         payload = '[[1,"rejected","Outside deployment"]]'
         output = run_command(reply_command.replace("JSON_ARRAY", shlex.quote(payload)))
@@ -356,7 +367,7 @@ def test_grouped_cross_slot_fix_is_atomic_and_findings_keep_independent_ids(flow
     }
     assert json.loads(cli("--show-status", "--json"))["accepted_head"] == fix
     recorded_text = cli("--show-status", raw=True)
-    assert f"accepted_head: {fix[:7]}" in recorded_text
+    assert re.search(rf'^accepted_head: ("?){fix[:7]}\1$', recorded_text, re.M)
     assert fix not in recorded_text
     branch = json.loads(flow["branch_status"]())
     assert branch["head"] == branch["accepted_head"] == fix[:7]

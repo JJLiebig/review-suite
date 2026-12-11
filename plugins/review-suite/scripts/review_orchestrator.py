@@ -2468,6 +2468,13 @@ def _drive_review(state, *, state_dir):
             # A failed provider receipt queued a retry. The next invocation
             # can run it, but this invocation already consumed a paid turn.
             return state
+        else:
+            live = _current_cycle_identity_if_compatible(state)
+            if not live or (live["head"], live["merge_base"]) != (
+                state["identity"]["head"], state["identity"]["merge_base"],
+            ):
+                # A later invocation can re-evaluate the changed checkout.
+                return state
 
 
 def _record_validation_status(
@@ -3351,12 +3358,13 @@ def main() -> int:
         else:
             state = _create_or_resume_cycle(args=args, state_dir=state_dir)
             state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
-            if not state.get("public_id"):
-                state = save_cycle(state_dir, state)
         if state.get("base_interaction_pending") and state["stage"] not in conversation.STAGES:
             return _render_worker(state, state_dir=state_dir)
         with quiet_review_progress():
-            return _render_worker(_drive_review(state, state_dir=state_dir), state_dir=state_dir)
+            driven = _drive_review(state, state_dir=state_dir)
+            if not args.id and driven == state:
+                driven = _save_and_mirror(state_dir, driven)
+            return _render_worker(driven, state_dir=state_dir)
     except (ValueError, OSError) as exc:
         status = "usage_error" if isinstance(exc, ValueError) else "error"
         if args is not None and args.json and args.show_status:
