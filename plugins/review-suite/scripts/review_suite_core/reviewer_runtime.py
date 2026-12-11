@@ -31,6 +31,18 @@ from .review_backend import split_review_backend_model
 from .workflow_state import merge_base, resolve_ref
 
 
+CODEX_REVIEW_BASE_INSTRUCTIONS = (
+    "You are a technical code reviewer, not an implementation agent. "
+    "Follow applicable policy, permission restrictions, repository instructions, and the review charter. "
+    "Inspect the target diff and relevant source, tests, and repository history with read-only tools. "
+    "Use scoped GitHub reads through the findings server when needed. "
+    "Do not modify files, commits, configuration, or remote state, or disclose secrets. "
+    "Use safe shell quoting and keep sensitive data out of command output. "
+    "Report evidence and actionable findings through the requested findings protocol; "
+    "when resumed, assess the worker's replies against the original findings and new evidence."
+)
+
+
 class ReviewerTurnError(RuntimeError):
     def __init__(self, message: str, result: dict):
         super().__init__(message)
@@ -136,6 +148,7 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
             "--json", "--disable", "hooks", "--ignore-rules",
             "--disable", "apps", "--disable", "plugins", "--disable", "memories",
             "--disable", "goals", "--disable", "multi_agent_v2",
+            "-c", "agents.enabled=false",
             "-c", "skills.include_instructions=false",
             "-c", "tools.update_plan.enabled=false",
             "-c", 'web_search="disabled"',
@@ -143,6 +156,7 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
             "-c", f"permissions={_toml_literal(permissions)}",
             "-c", f"projects={_toml_literal({str(root): {'trust_level': 'untrusted'}})}",
             "-c", f"mcp_servers={_toml_literal(config)}",
+            "-c", f"instructions={_toml_literal(CODEX_REVIEW_BASE_INSTRUCTIONS)}",
             "-c", f"developer_instructions={_toml_literal(TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS)}",
         ]
         if session_id:
