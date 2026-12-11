@@ -690,21 +690,25 @@ def test_check_only_reply_binds_validation_after_amending_an_accepted_commit(flo
     assert len(flow["rounds"]) == 2
 
 
+@pytest.mark.orchestrator_cli
 def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
-    cli = flow["cli"]
     flow["arena"]["enabled"] = True
     flow["responses"].append([[FINDING], []])
-    output = flow["start"](raw=True)
-    assert flow["state"]()["comments"]["items"] == []
+    start_command = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
+    inspect, note, grade, resume = flow["run_command"](start_command).splitlines()
+    public_id = re.search(r"--id (rvw_[a-z0-9]+) --show-findings$", inspect)[1]
+    assert "Grade the arena round" in note
+    assert "review_suite_arena.py grade" in grade
+    assert resume.endswith(f"--id {public_id}")
+    state_dir = flow["state_dir"]
+    state = load_cycle_by_public_id(state_dir, public_id)
+    assert state["comments"]["items"] == []
     assert flow["closed"] == []
-    assert "--show-findings" in output
-    assert "review_suite_arena.py grade" in output
-    assert not cli()["done"]
-    round_dir = flow["state_dir"] / "orchestrator" / "review-rounds"
+    round_dir = state_dir / "orchestrator" / "review-rounds"
     payload = review_suite_local.load_round(round_dir, "round-1")
     payload["graded_at"] = "2026-12-11T00:00:00Z"
     write_round(round_dir, payload)
-    assert cli()["status"] == "awaiting_reply"
+    assert f"reply --id {public_id}" in flow["run_command"](resume)
     assert flow["closed"] == ["round-1-bravo"]
 
 

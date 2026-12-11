@@ -2822,11 +2822,14 @@ def _render_worker(state, *, state_dir):
     else:
         if action.get("after") == "PR create/update":
             write_text("Push the reviewed commit and create or update the PR. Record the outcome with --github-result after review.")
-        if action.get("next"):
-            write_text("Inspect the stored reviewer output with --show-findings before grading.")
+        next_command = action.get("next")
+        if next_command:
+            write_text(_review_command(state["public_id"], "--show-findings", state_dir=state_dir))
         if note := action.get("note"):
             write_text(note)
         write_text(action.get("cmd") or _review_command(state["public_id"], "--show-status", state_dir=state_dir))
+        if next_command:
+            write_text(next_command)
     return 0
 
 
