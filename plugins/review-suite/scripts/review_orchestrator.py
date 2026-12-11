@@ -2439,7 +2439,7 @@ def _requested_model_override(args: argparse.Namespace) -> dict[str, str]:
 
 
 def _config_with_model_override(
-    config: dict[str, Any], override: dict[str, str]
+    config: dict[str, Any], override: dict[str, str], *, include_final_signoff: bool = True
 ) -> dict[str, Any]:
     model = str(override.get("model") or "").strip()
     reasoning = str(override.get("reasoning") or "").strip()
@@ -2453,6 +2453,8 @@ def _config_with_model_override(
         ("signoff_deep_model", "deep"),
         ("final_signoff_model", None),
     ):
+        if ref == "final_signoff_model" and not include_final_signoff:
+            continue
         existing_model, existing_effort, existing_tier = parse_model_label(
             defaults.get(ref), field=ref
         )
@@ -2510,7 +2512,9 @@ def _create_or_resume_cycle(
     base = str(base_info["base"])
     merge_base_head = merge_base(review_root, base, head)
     model_override = _requested_model_override(args)
-    config = _config_with_model_override(load_config(state_dir), model_override)
+    config = _config_with_model_override(
+        load_config(state_dir), model_override, include_final_signoff=mode != "fast"
+    )
     arena_disabled = bool(args.no_arena) or _repo_has_no_arena(review_root)
     config = _config_without_arena(config, disabled=arena_disabled)
     resolution = resolve_orchestrator_profile(
@@ -2658,7 +2662,9 @@ def _create_successor_cycle(
         state, require_exact=require_exact_identity
     )
     model_override = dict(state.get("model_override") or {})
-    config = _config_with_model_override(load_config(state_dir), model_override)
+    config = _config_with_model_override(
+        load_config(state_dir), model_override, include_final_signoff=target_mode != "fast"
+    )
     arena_disabled = state.get("arena_disabled") == "cli" or _repo_has_no_arena(
         review_root
     )
@@ -3846,7 +3852,10 @@ def _check_base_interaction(
                 )
             else:
                 state = record_acceptance(state, accepted)
-                config = _config_with_model_override(load_config(state_dir), dict(state.get("model_override") or {}))
+                config = _config_with_model_override(
+                    load_config(state_dir), dict(state.get("model_override") or {}),
+                    include_final_signoff=False,
+                )
                 resolution = resolve_orchestrator_profile(
                     config, mode="base", selection=_configured_selection(config)
                 )

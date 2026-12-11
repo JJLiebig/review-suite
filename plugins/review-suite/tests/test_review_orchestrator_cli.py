@@ -707,6 +707,35 @@ def test_model_override_persists_into_fast_cycle_plan(
     assert step["service_tier"] is None
 
 
+def test_fast_reasoning_override_does_not_validate_unused_final_signoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_review(monkeypatch)
+    repo, state_dir = tmp_path / "repo", tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "settings.toml").write_text(
+        '[jobs.final_signoff]\nmodel = "opencode::opencode-go/deepseek-v4.1-flash"\n'
+        'reasoning = "high"\n',
+        encoding="utf-8",
+    )
+    _init_repo(repo)
+    _commit_file(repo, "app.txt", "base\n", "base")
+    _git(repo, "checkout", "-b", "feature/fast-reasoning")
+    _commit_file(repo, "app.txt", "feature\n", "feature")
+
+    code, created = _run_review(
+        monkeypatch, [
+            "--mode", "fast", "--reasoning", "medium",
+            "--cd", str(repo), "--base", "main", "--state-dir", str(state_dir),
+        ]
+    )
+    assert code == 0
+    steps = _cycle_payload(state_dir, str(created["review"]))["review_plan"]["steps"]
+    assert [(step["name"], step["reasoning_effort"]) for step in steps] == [
+        ("base-signoff", "medium"),
+    ]
+
+
 def test_model_override_survives_restart_mode(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
