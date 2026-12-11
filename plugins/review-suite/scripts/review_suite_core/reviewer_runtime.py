@@ -1,0 +1,185 @@
+"""Run isolated conversational reviewer turns without changing standalone review."""
+
+from argparse import Namespace
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from uuid import uuid4
+
+from .claude_driver import has_claude_subscription, parse_claude_result
+from .claude_runtime import CLAUDE_AUTH_ENV, CLAUDE_REVIEW_SYSTEM_PROMPT
+from .lens_runtime import (
+    TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS, _codex_command_prefix,
+    _toml_literal, codex_review_stdin_text, findings_file_instruction,
+)
+from .opencode_driver import _opencode_run_command, _parse_event_stream, _write_target_patch
+from .opencode_runtime import OPENCODE_REVIEW_SYSTEM_PROMPT, opencode_reasoning_variant, opencode_review_env
+from .review_backend import split_review_backend_model
+
+
+def _codex_result(stdout: str) -> dict:
+    result = {"error": True}
+    for line in stdout.splitlines():
+        event = json.loads(line)
+        match event["type"]:
+            case "thread.started":
+                result["session_id"] = event["thread_id"]
+            case "turn.completed":
+                result.update(error=False, usage=event["usage"])
+    return result
+
+
+def _launch(backend, model, effort, root, turn, target, session_id, service_tier):
+    server = [sys.executable, str(Path(__file__).with_name("findings_tool.py")), str(turn)]
+    env = None
+    patch = None
+    if backend == "codex":
+        command = _codex_command_prefix(
+            tool_name="review-suite", review_root=root, subcommand="exec",
+            model=model, reasoning_effort=effort, service_tier=service_tier,
+            allow_unsafe_windows_wsl_fallback=False,
+        )
+        config = {"findings": {
+            "command": server[0], "args": server[1:], "required": True,
+            "default_tools_approval_mode": "approve",
+        }}
+        command += [
+            "--json", "--disable", "hooks", "--ignore-rules",
+            "-c", f"projects.{_toml_literal(str(root))}.trust_level=\"untrusted\"",
+            "-c", f"mcp_servers={_toml_literal(config)}",
+            "-c", f"developer_instructions={_toml_literal(TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS)}",
+        ]
+        if session_id:
+            command += ["resume", session_id]
+        command += ["-"]
+    elif backend == "claude":
+        env = {key: value for key, value in os.environ.items() if key not in CLAUDE_AUTH_ENV}
+        if not has_claude_subscription("claude", root, env):
+            raise RuntimeError("Claude Code subscription login is required")
+        patch = _write_target_patch(target, root, turn)
+        config = {"mcpServers": {"findings": {"command": server[0], "args": server[1:]}}}
+        command = [
+            "claude", "-p", "--output-format", "json", "--model", model, "--effort", effort,
+            "--restricted", "--setting-sources", "", "--disable-slash-commands",
+            "--settings", '{"disableAllHooks":true}', "--add-dir", str(turn),
+            "--strict-mcp-config", "--mcp-config", json.dumps(config),
+            "--tools", "Read,Glob,Grep", "--allowedTools",
+            "Read,Glob,Grep,mcp__findings__file,mcp__findings__resolve",
+            "--permission-mode", "dontAsk", "--permission-prompts", "none",
+            "--append-system-prompt", CLAUDE_REVIEW_SYSTEM_PROMPT,
+        ]
+        if session_id:
+            command += ["--resume", session_id]
+    else:
+        patch = _write_target_patch(target, root, turn)
+        target.model, target.variant, target.title = model, opencode_reasoning_variant(model, effort), "Review Suite"
+        command = _opencode_run_command("opencode", target, patch)
+        if session_id:
+            command += ["--session", session_id]
+        env = opencode_review_env(model)
+        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        config.pop("agent")
+        actions = ["read", "glob", "grep", "findings_file", "findings_resolve"]
+        permissions = [{"action": "*", "resource": "*", "effect": "deny"}]
+        permissions += [{"action": action, "resource": "*", "effect": "allow"} for action in actions]
+        permissions += [
+            {"action": "read", "resource": pattern, "effect": effect}
+            for pattern, effect in [("*.env", "deny"), ("*.env.*", "deny"), ("*.env.example", "allow")]
+        ]
+        config["agents"] = {"review-suite": {
+            "mode": "primary", "prompt": OPENCODE_REVIEW_SYSTEM_PROMPT, "permissions": permissions,
+        }}
+        config["mcp"] = {"servers": {"findings": {"type": "local", "command": server, "codemode": False}}}
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
+        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "true"
+        env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "true"
+        env["OPENCODE_DISABLE_CLAUDE_CODE"] = "true"
+    return command, env, patch
+
+
+def run_reviewer_turn(
+    *, slot_dir: Path, review_root: Path, model: str, reasoning_effort: str, prompt: str,
+    base: str | None = None, commit: str | None = None, commit_end: str | None = None,
+    session_id: str | None = None, confirmation: dict | None = None,
+    service_tier: str | None = None,
+) -> dict:
+    """Return provider metadata and independently submitted records for one review turn.
+
+    Confirmation context is trusted ledger state and attribution for apply_confirm_verdicts.
+    The caller owns ledger mutation and persistence of returned session IDs.
+    """
+    backend, model = split_review_backend_model(model)
+    root = review_root.resolve()
+    slot = _reviewer_slot(slot_dir, root)
+    if service_tier and backend != "codex":
+        raise ValueError("service_tier is only supported by the Codex review backend")
+    if confirmation is not None and (
+        not session_id or confirmation["reviewer_session_id"] != session_id
+    ):
+        raise ValueError("Confirmation requires the matching reviewer session")
+    turn = slot / uuid4().hex
+    turn.mkdir(mode=0o700, parents=True)
+    if confirmation is not None:
+        (turn / "confirmation.json").write_text(json.dumps(confirmation), encoding="utf-8")
+    command, env, patch = _launch(
+        backend, model, reasoning_effort, root, turn,
+        Namespace(base=base, commit=commit, commit_end=commit_end), session_id, service_tier,
+    )
+    prefix = {"codex": "mcp__findings__", "claude": "mcp__findings__", "opencode": "findings_"}[backend]
+    if confirmation is None:
+        prompt += "\n\n" + findings_file_instruction(prefix + "file")
+    else:
+        prompt += f"\n\nCall {prefix}resolve with all verdicts. Use {prefix}file only for new regressions."
+    if backend == "codex" and (base or commit or commit_end):
+        prompt = codex_review_stdin_text(prompt=prompt, base=base, commit=commit, commit_end=commit_end)
+    if patch is not None:
+        prompt += f"\n\nTarget patch: {patch}. Read it first."
+    proc = subprocess.run(
+        command, cwd=root, env=env, input=prompt, capture_output=True,
+        encoding="utf-8", errors="replace", timeout=7200, check=False,
+    )
+    (turn / "stdout.json").write_text(proc.stdout, encoding="utf-8")
+    (turn / "stderr.txt").write_text(proc.stderr, encoding="utf-8")
+    try:
+        if backend == "codex":
+            result = _codex_result(proc.stdout)
+        elif backend == "claude":
+            result = parse_claude_result(proc.stdout, model)
+            result["error"] |= result["model_mismatch"]
+        else:
+            result = _parse_event_stream(proc.stdout)
+            result["error"] = bool(result["errors"])
+    except (ValueError, KeyError) as exc:
+        raise RuntimeError(f"{backend} returned invalid reviewer metadata in {turn}") from exc
+    reported = result.get("session_id")
+    required = "resolve" if confirmation is not None else "file"
+    if proc.returncode or result["error"] or not reported or (session_id and reported != session_id):
+        raise RuntimeError(f"{backend} reviewer turn failed or lost its session in {turn}")
+    if not (turn / f"{required}.json").is_file():
+        raise RuntimeError(f"{backend} did not submit required findings {required} records in {turn}")
+    submissions = {
+        name: json.loads(path.read_text(encoding="utf-8"))
+        for name in ("file", "resolve") if (path := turn / f"{name}.json").is_file()
+    }
+    return {"session_id": reported, "usage": result.get("usage", {}), "submissions": submissions, "turn_dir": turn}
+
+
+def _reviewer_slot(slot_dir: Path, review_root: Path) -> Path:
+    slot, root = slot_dir.resolve(), review_root.resolve()
+    if slot.is_relative_to(root) or root.is_relative_to(slot):
+        raise ValueError("Reviewer slot and repository must be separate directories")
+    return slot
+
+
+def close_reviewer_session(*, slot_dir: Path, review_root: Path, model: str, session_id: str) -> None:
+    slot = _reviewer_slot(slot_dir, review_root)
+    backend, _ = split_review_backend_model(model)
+    if backend == "opencode":
+        subprocess.run(
+            ["opencode", "session", "delete", "--standalone", session_id],
+            cwd=review_root, capture_output=True, check=True,
+        )
+    shutil.rmtree(slot)

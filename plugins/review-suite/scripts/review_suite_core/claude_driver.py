@@ -131,6 +131,25 @@ def parse_claude_result(stdout: str, requested_model: str) -> dict[str, Any]:
     }
 
 
+def has_claude_subscription(claude: str, review_root: Path, env: dict | None = None) -> bool:
+    auth = subprocess.run(
+        [claude, "--safe-mode", "--restricted", "auth", "status"],
+        cwd=review_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    status = json.loads(auth.stdout) if auth.returncode == 0 else {}
+    return isinstance(status, dict) and bool(
+        status.get("loggedIn")
+        and status.get("authMethod") == "claude.ai"
+        and status.get("apiProvider") == "firstParty"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run one read-only Claude Code review."
@@ -164,21 +183,7 @@ def main() -> int:
         )
         return 127
     try:
-        auth = subprocess.run(
-            [claude, "--safe-mode", "--restricted", "auth", "status"],
-            cwd=review_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        status = json.loads(auth.stdout) if auth.returncode == 0 else {}
-        if not isinstance(status, dict) or not (
-            status.get("loggedIn")
-            and status.get("authMethod") == "claude.ai"
-            and status.get("apiProvider") == "firstParty"
-        ):
+        if not has_claude_subscription(claude, review_root):
             _metadata(
                 error_class="unavailable",
                 error_message="Claude Code subscription login is required",
