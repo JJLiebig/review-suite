@@ -764,7 +764,7 @@ def test_orchestrator_review_helper_records_stage_category_without_predecision_a
     prompt = str(captured["prompt"])
     assert prompt.strip()
     assert intro in prompt
-    assert "smallest repair that restores the contract" in prompt
+    assert "smallest repair that restores the contract" not in prompt
     assert "=== BEGIN DIFF ===" not in prompt
     assert "manual_prompt_mode" not in dict(captured["review_scope"])
     assert dict(captured["round_payload"])["runs"][0]["service_tier"] == "flex"
