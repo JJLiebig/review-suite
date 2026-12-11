@@ -16,6 +16,8 @@ from review_suite_core import (
 )
 from review_suite_core.config import default_state_dir
 from review_suite_core.cycle_status import (
+    LEGACY_RESTART_ARGS,
+    LEGACY_RESTART_NOTE,
     _load_output_round_payload,
     _public_status_payload,
     convergence_restart_decision,
@@ -24,8 +26,10 @@ from review_suite_core.cycle_status import (
     display_status,
     fast_retry_capped,
     json_status_payload,
+    legacy_restart_required,
     review_status_details,
     route_convergence,
+    uses_legacy_workflow,
 )
 from review_suite_core.orchestrator_profiles import MODE_STRICTNESS_ORDER
 from review_suite_core.orchestrator_state import (
@@ -312,6 +316,13 @@ def _orchestrator_action(
     summary: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
     stage = str(state.get("stage") or "").strip()
+    if summary is None:
+        summary = review_ladder_summary(state, current_head=current_head)
+    if legacy_restart_required(state):
+        return {
+            "cmd": _review_command(public_id, extra=LEGACY_RESTART_ARGS),
+            "note": LEGACY_RESTART_NOTE,
+        }
     if convergence_restart_decision(state):
         return {
             "cmd": _review_command(public_id, extra=("--restart-brief", "MARKDOWN", "--reason", "REASON")),
@@ -347,8 +358,6 @@ def _orchestrator_action(
         item = next(item for item in state["comments"]["items"] if item["status"] == "deadlock")
         action = {"cmd": _review_command(public_id, extra=("--decide", str(item["id"]), "accept|reject", "--reason", "REASON"))}
     elif stage in {"review-green", "local-green-handoff"}:
-        if summary is None:
-            summary = review_ladder_summary(state, current_head=current_head)
         if summary["done"]:
             return None
         if summary["review_ladder"] == "invalidated":
@@ -394,8 +403,14 @@ def _orchestrator_status_override(
         if not str(state.get("public_id") or "").strip():
             continue
         summary = review_ladder_summary(state, current_head=current_head)
-        if summary["review_ladder"] == "invalidated" and not green_review_head_change_summary(
-            state, summary=summary, include_paths=False
+        if uses_legacy_workflow(state):
+            recorded = review_ladder_summary(state, recorded=True)
+            if recorded["done"] and (not summary["done"] or recorded["accepted_head"] != current_head):
+                continue
+        if (
+            summary["review_ladder"] == "invalidated"
+            and not legacy_restart_required(state)
+            and not green_review_head_change_summary(state, summary=summary, include_paths=False)
         ):
             continue
         candidates.append((state, summary))
@@ -426,12 +441,19 @@ def _orchestrator_status_override(
         "accepted_findings_heads"
     ):
         payload["convergence"] = convergence
-    summary = green_review_head_change_summary(state, summary=summary) or summary
+    legacy_restart = legacy_restart_required(state)
+    if not legacy_restart:
+        summary = green_review_head_change_summary(state, summary=summary) or summary
     action = _orchestrator_action(
         state, public_id, state_dir=state_dir, current_head=current_head, summary=summary,
     )
     payload.update(summary)
-    if convergence.get("status") != "ACTIVE":
+    if legacy_restart and has_worktree_changes(review_cwd):
+        payload["next_action"] = "commit_or_stash"
+        action = {"note": "Commit intended changes or stash unrelated changes before continuing this review."}
+    elif legacy_restart:
+        payload["next_action"] = "restart_brief"
+    elif convergence.get("status") != "ACTIVE":
         route_convergence(payload, convergence, state=state)
     elif summary.get("review_ladder") == "invalidated":
         payload["status"] = "stale"
@@ -456,9 +478,8 @@ def _orchestrator_status_override(
             payload["next_action"] = "continue"
     else:
         payload["next_action"] = "none"
-    if action is not None:
-        if summary.get("review_ladder") != "invalidated":
-            payload["Action"] = action
+    if action is not None and (summary.get("review_ladder") != "invalidated" or legacy_restart):
+        payload["Action"] = action
     progress = _orchestrator_progress_label(state)
     if progress:
         payload["progress"] = progress

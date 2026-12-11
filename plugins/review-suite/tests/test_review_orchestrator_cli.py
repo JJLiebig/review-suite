@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -104,7 +105,9 @@ def _run_review(
         exit_code = review.main()
     if exit_code == 0 and not emitted:
         state_dir = Path(review.default_state_dir())
-        if "--id" in args:
+        if match := re.search(r"^review: (rvw_[a-z0-9]+)$", "\n".join(output), re.MULTILINE):
+            public_id = match[1]
+        elif "--id" in args:
             public_id = args[args.index("--id") + 1]
         elif match := re.search(r"--id (rvw_[a-z0-9]+)", "\n".join(output)):
             public_id = match[1]
@@ -1765,6 +1768,113 @@ def test_id_show_status_reports_cycle_without_advancing(
     assert "Action" not in payload
     assert len(review_calls) == before_calls
     assert _cycle_payload(state_dir, public_id) == before_state
+
+
+@pytest.mark.parametrize(
+    ("stage", "ci"), [("decision-pending", "pending"), ("review-green", "pending"),
+                      ("review-green", "passed"), ("aborted", "pending")],
+)
+def test_legacy_review_routes_to_linked_restart(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+    ci: str,
+) -> None:
+    from review_suite_core import review_branch_status
+
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    _init_repo(repo)
+    base = _commit_file(repo, "app.txt", "base\n", "base")
+    _git(repo, "switch", "-c", "feature")
+    head = _commit_file(repo, "app.txt", "feature\n", "feature")
+    state = review.create_cycle(
+        cwd=repo, base="main", branch="feature", head=head, merge_base=base,
+        requested_mode="base", effective_mode="base", selection="stable",
+        effective_selection="stable", review_brief="Check the feature.",
+    )
+    state.update(schema_version=1, stage=stage)
+    del state["comments"]
+    state["review_heads"]["last_reviewed_head"] = head
+    state["validation"].update(review_green="passed", full_suite="passed", ci=ci)
+    state = review.save_cycle(state_dir, state)
+    public_id = state["public_id"]
+    monkeypatch.setattr(review, "default_state_dir", lambda **_: state_dir)
+    monkeypatch.setattr(review_branch_status, "default_state_dir", lambda: state_dir)
+    calls = _stub_receipt_review(monkeypatch, "findings")
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", ["review.py", *args])
+        code = review.main()
+        output = capsys.readouterr()
+        with capsys.disabled():
+            print(f"\nreview.py {args!r} (exit {code})\n{output.out}{output.err}", end="")
+        return code, output.out
+
+    worker_code, worker = cli("--id", public_id)
+    _, by_id = cli("--id", public_id, "--show-status")
+    _, recorded = cli("--id", public_id, "--show-status", "--json")
+    _, branch = cli("--status", "--cd", str(repo), "--base", "main")
+    assert not calls
+    if stage == "aborted":
+        assert "--restart-brief" not in by_id + worker
+        assert json.loads(recorded)["next_action"] == "none"
+        assert public_id not in branch
+        return
+    if ci == "passed":
+        assert (worker_code, worker.strip()) == (0, f"done: accepted {head[:7]}")
+        assert json.loads(recorded)["accepted_head"] == head
+        assert json.loads(recorded)["done"]
+        assert "next_action: none" in by_id and "next_action: none" in branch
+        _commit_file(repo, "app.txt", "follow-up\n", "new change after acceptance")
+        worker_code, worker = cli("--id", public_id)
+        assert (worker_code, worker.strip()) == (0, f"done: accepted {head[:7]}")
+        _, branch = cli("--status", "--cd", str(repo), "--base", "main")
+        assert "--restart-brief" not in branch
+        _, recorded = cli("--id", public_id, "--show-status", "--json")
+        assert json.loads(recorded)["accepted_head"] == head
+        assert json.loads(recorded)["done"]
+        return
+
+    command = next(
+        (line for line in worker.splitlines() if " --id " in line and "--restart-brief" in line),
+        "",
+    )
+    if stage == "review-green":
+        _commit_file(repo, "app.txt", "follow-up\n", "new change while CI is pending")
+        scratch = repo / "scratch.txt"
+        scratch.write_text("uncommitted\n", encoding="utf-8")
+        _, dirty_branch = cli("--status", "--cd", str(repo), "--base", "main")
+        scratch.unlink()
+        _, clean_branch = cli("--status", "--cd", str(repo), "--base", "main")
+        if command:
+            _, flags = command.split(" --id ", 1)
+            restart = ["--id", *shlex.split(flags)]
+        else:
+            # Exercise restart on the previous implementation even when its
+            # worker output fails to advertise the command.
+            restart = ["--id", public_id, "--restart-brief", "MARKDOWN", "--reason", "REASON"]
+        restart[restart.index("MARKDOWN")] = state["review_brief"]
+        restart[restart.index("REASON")] = "Resume this review after the workflow update."
+        code, successor = cli(*restart)
+        assert code == 0
+        replacement_id = _cycle_payload(state_dir, public_id)["superseded_by"]["review"]
+        assert replacement_id != public_id
+        _, redirect = cli("--id", public_id, "--show-status")
+        assert f"--id {replacement_id}" in redirect
+        assert "--restart-brief" not in redirect
+        assert f"review: {replacement_id}" in successor
+        assert "#1 P1" in successor
+        assert "Concrete regression." in successor
+        assert f"reply --id {replacement_id}" in successor
+        assert "next_action: commit_or_stash" in dirty_branch
+        assert "--restart-brief" not in dirty_branch
+        assert command and command in clean_branch
+
+    assert worker_code == 0
+    assert command and command in by_id and command in branch
+    assert json.loads(recorded)["next_action"] == "restart_brief"
 
 
 @pytest.mark.parametrize(

@@ -54,6 +54,8 @@ from review_suite_core.orchestrator_profiles import (
 from review_suite_core.review_backend import split_review_backend_model
 from review_suite_core.review_branch_status import cmd_status as cmd_branch_status
 from review_suite_core.cycle_status import (
+    LEGACY_RESTART_ARGS,
+    LEGACY_RESTART_NOTE,
     _current_label,
     deslop_status,
     _public_convergence,
@@ -66,10 +68,12 @@ from review_suite_core.cycle_status import (
     cycle_status_fields,
     display_status,
     fast_retry_capped,
+    legacy_restart_required,
     load_status_cycle,
     public_cycle_status,
     recorded_acceptance,
     recorded_cycle_status,
+    uses_legacy_workflow,
 )
 from review_suite_core.orchestrator_runner import run_one_expensive_step
 from review_suite_core.orchestrator_state import (
@@ -1163,9 +1167,8 @@ def _show_status(
 
         if accepted_patch := acceptance(state, live_head or ""):
             payload["base_interaction"] = bound_interaction(state, accepted_patch)
-    if action:
-        if summary.get("review_ladder") != "invalidated":
-            payload["Action"] = action
+    if action and summary.get("review_ladder") != "invalidated":
+        payload["Action"] = action
     if as_json:
         write_text(json.dumps(public_cycle_status(payload, state), sort_keys=True))
         return 0
@@ -1179,8 +1182,10 @@ def _show_recorded_status(state: dict[str, Any], *, state_dir: Path, as_json: bo
         write_text(json.dumps(public_cycle_status(payload, state), sort_keys=True))
     else:
         action = _action_payload(state, state_dir=state_dir, summary=payload, recorded=True)
-        payload["next_action"] = conversation_next_action(state) or _next_action_label(payload, action)
-        if action and payload["review_ladder"] != "invalidated":
+        legacy_restart = legacy_restart_required(state)
+        if not legacy_restart:
+            payload["next_action"] = conversation_next_action(state) or _next_action_label(payload, action)
+        if action and (payload["review_ladder"] != "invalidated" or legacy_restart):
             payload["Action"] = action
         emit_toon(display_status(payload))
     return 0
@@ -2563,10 +2568,10 @@ def _action_payload(
     public_id = str(state.get("public_id") or "").strip()
     action: dict[str, Any] | None = None
     stage = state.get("stage")
-    if state.get("schema_version") != ORCHESTRATOR_STATE_SCHEMA_VERSION and stage not in {STAGE_ABORTED, STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
+    if legacy_restart_required(state):
         return {
-            "cmd": _review_command(public_id, "--restart-brief", "MARKDOWN", "--reason", "REASON", state_dir=state_dir),
-            "note": "Restart this review under the current workflow.",
+            "cmd": _review_command(public_id, *LEGACY_RESTART_ARGS, state_dir=state_dir),
+            "note": LEGACY_RESTART_NOTE,
         }
     if stage in {"convergence_pause", "convergence-decided"}:
         if convergence_restart_decision(state):
@@ -2598,6 +2603,8 @@ def _action_payload(
                 "note": f"Review {public_id} was superseded by {replacement_id}.",
             }
             return action
+    if stage in {STAGE_ABORTED, "dismissed"}:
+        return None
     arena_recovery = None if recorded else _arena_recovery_action(
         state, state_dir=state_dir, public_id=public_id
     )
@@ -2658,7 +2665,11 @@ def _render_worker(state, *, state_dir):
     refresh_git_reads()
     stage = state["stage"]
     head = _identity_head(state)
-    summary = review_ladder_summary(state, current_head=head)
+    legacy = uses_legacy_workflow(state)
+    summary = review_ladder_summary(state, current_head=head, recorded=legacy)
+    if legacy and summary["done"]:
+        write_text(f"done: accepted {summary['accepted_head'][:7]}")
+        return 0
     if summary["done"] and head:
         live = _current_cycle_identity_if_compatible(state)
         if live and live["head"] == head:
@@ -2679,7 +2690,7 @@ def _render_worker(state, *, state_dir):
                         write_text(f"done: accepted {head[:7]}")
                         return 0
                     summary = review_ladder_summary(saved, current_head=_identity_head(saved))
-    if stage in {"awaiting_reply", "deadlock", "fast_cap"}:
+    if not legacy and stage in {"awaiting_reply", "deadlock", "fast_cap"}:
         lines = comments.render_findings_list(
             state["comments"], round_id=conversation.current_round(state)["round_id"],
             include_replied=stage == "fast_cap",
@@ -2690,7 +2701,7 @@ def _render_worker(state, *, state_dir):
     action = _action_payload(state, state_dir=state_dir, summary=summary) or {
         "cmd": _review_command(state["public_id"], "--show-status", state_dir=state_dir),
     }
-    if stage == "ready" and conversation.current_round(state).get("confirmation_failed"):
+    if not legacy and stage == "ready" and conversation.current_round(state).get("confirmation_failed"):
         write_text("Reviewer confirmation failed. Retry this review to recover.")
     if choices := action.get("choices"):
         write_text("Caller decision required.")
@@ -2716,9 +2727,8 @@ def _render(state: dict[str, Any], *, state_dir: Path) -> None:
     summary = review_ladder_summary(state, current_head=current_head_value)
     action = _action_payload(state, state_dir=state_dir, summary=summary)
     summary = _add_review_ladder_fields(payload, state, action, summary=summary)
-    if action:
-        if summary.get("review_ladder") != "invalidated":
-            payload["Action"] = action
+    if action and summary.get("review_ladder") != "invalidated":
+        payload["Action"] = action
     github_review = dict(state.get("github_review") or {})
     github_status = str(github_review.get("status") or "").strip()
     if github_status and github_status != "unknown":
@@ -3156,6 +3166,8 @@ def main() -> int:
                 return _show_findings(state, state_dir=state_dir)
             if args.show_status:
                 return _show_recorded_status(state, state_dir=state_dir, as_json=bool(args.json))
+            if uses_legacy_workflow(state) and not _has_id_action(args):
+                return _render_worker(state, state_dir=state_dir)
             state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
             if not (args.restart_mode or has_restart_brief):
                 _require_current_cycle(state)
@@ -3190,8 +3202,8 @@ def main() -> int:
                     target_mode=str(args.restart_mode),
                     reason=_restart_reason(args),
                 )
-                _render(state, state_dir=state_dir)
-                return 0
+                write_text(f"review: {state['public_id']}")
+                return _render_worker(state, state_dir=state_dir)
             if has_restart_brief:
                 state = _restart_review_brief(
                     state,
@@ -3199,8 +3211,8 @@ def main() -> int:
                     review_brief=str(args.restart_brief),
                     reason=_restart_reason(args, option="--restart-brief"),
                 )
-                _render(state, state_dir=state_dir)
-                return 0
+                write_text(f"review: {state['public_id']}")
+                return _render_worker(state, state_dir=state_dir)
             if args.github_review:
                 resumed = _resume_progress(state, state_dir=state_dir)
                 if resumed != state:

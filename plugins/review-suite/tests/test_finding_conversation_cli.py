@@ -164,7 +164,8 @@ def flow(monkeypatch, tmp_path, capsys):
         # real command. Worker output is tested directly via raw=True.
         with monkeypatch.context() as patch:
             patch.setattr(review, "emit_toon", lambda payload: emitted.append(payload))
-            state = load_cycle_by_public_id(state_dir, REVIEW_ID)
+            match = re.search(r"^review: (rvw_[a-z0-9]+)$", output, re.MULTILINE)
+            state = load_cycle_by_public_id(state_dir, match[1] if match else REVIEW_ID)
             review._show_status(state, state_dir=state_dir)
         return emitted[-1]
 
