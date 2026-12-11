@@ -37,14 +37,14 @@ def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
     base = _commit_file(root, "src/a", "one\ntwo\nthree\nfour\n", "base file")
     _git(root, "rm", "deleted.txt")
     head = _commit_file(root, "src/a", "one\ntwo\nthree", "reviewed")
-    _commit_file(root, "src/a", "one\ntwo\nthree\nfour\n", "later head")
+    _commit_file(root, "src/a", "one\ntwo\nthree\nfour\nfive\n", "later head")
     (first / "target.json").write_text(json.dumps({"root": str(root), "head": head, "base": base}))
 
-    finding = {"severity": "P1", "path": str(root / "src/a"), "line": 3, "text": "Finding"}
+    finding = {"severity": "P1", "path": str(root / "src/a"), "line": 4, "text": "Finding"}
     deleted = {**finding, "path": "./deleted.txt", "line": 2}
     errors = (
         ({"line": 0}, "positive integer"),
-        ({"line": 4}, "valid lines are 1–3"),
+        ({"line": 5}, "valid lines are 1–4"),
         ({"path": "../outside"}, "inside the reviewed repository"),
         ({"path": "src"}, "has no file"),
     )
@@ -392,7 +392,7 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     root, slot = tmp_path / "repo", tmp_path / "slot"
     _init_repo(root)
     _commit_file(root, "deleted.txt", "removed contract\n", "original contract")
-    old = _commit_file(root, "shared.txt", "old contract\n", "base")
+    old = _commit_file(root, "shared.txt", "old contract\nsecond clause\n", "base")
     _commit_file(root, "unrelated.txt", "unrelated base hunk\n", "unrelated")
     _git(root, "rm", "deleted.txt")
     base = _commit_file(root, "shared.txt", "new contract\n", "change contract")
@@ -471,7 +471,7 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
     models = {"claude": "claude::claude-sonnet-5-5", "opencode": "opencode::opencode-go/glm-5.4"}
     findings = [
-        {"severity": "P1", "path": "shared.txt", "line": 1, "text": "Consumer violates contract"},
+        {"severity": "P1", "path": "shared.txt", "line": 2, "text": "Consumer violates contract"},
         {"severity": "P1", "path": "deleted.txt", "line": 1, "text": "Consumer still needs this contract"},
     ]
     result = reviewer_runtime.run_reviewer_turn(
