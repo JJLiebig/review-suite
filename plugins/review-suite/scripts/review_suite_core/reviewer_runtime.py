@@ -206,7 +206,7 @@ def run_reviewer_turn(
     )
     prefix = {"codex": "mcp__findings__", "claude": "mcp__findings__", "opencode": "findings_"}[backend]
     if confirmation is None:
-        prompt += "\n\n" + findings_file_instruction(prefix + "file")
+        prompt += "\n\n" + findings_file_instruction(prefix + "file") + " Pass the array as `records`."
     else:
         prompt += (
             f"\n\nCall `{prefix}resolve` once with all verdicts. {RESOLVE_RECORDS_DESCRIPTION} "
