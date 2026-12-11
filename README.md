@@ -33,7 +33,7 @@ Note, if reviews take too long, there is a circuit breaker.
 
 ### Resolve GitHub findings
 
-GitHub review output includes a `resolve` command. Use the inline finding's URL
+When explicitly requested, GitHub review output includes a `resolve` command. Use the inline finding's URL
 with either `--fixed <short-sha>` or `--reason "<why it is not relevant>"`:
 
 ```sh

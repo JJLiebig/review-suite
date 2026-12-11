@@ -13,7 +13,7 @@ Use a Python 3.14.7+ interpreter and resolve paths relative to this `SKILL.md`:
 | Local review or status | `plugins/review-suite/skills/review/SKILL.md` | `plugins/review-suite/scripts/review.py` |
 | Plan review | `plugins/review-suite/skills/review-plan/SKILL.md` | `plugins/review-suite/scripts/review_plan.py` |
 | One-off simplification | `plugins/review-suite/skills/review-deslop/SKILL.md` | `plugins/review-suite/scripts/review_deslop.py` |
-| GitHub review | `plugins/review-suite/skills/review-github/SKILL.md` | `plugins/review-suite/scripts/review.py` |
+| Manual GitHub review | `plugins/review-suite/skills/review-github/SKILL.md` | `plugins/review-suite/scripts/review.py` |
 
 Read the matching workflow and use the installed scripts. For ordinary local
 review, follow the two commands in the

@@ -7,6 +7,8 @@ Use the existing review id. Here, `review.py` means
   restoring the reviewer connection. Wait if a reviewer is still running.
   For exceptional inspection, use `--id <id> --show-status` for recorded status
   or `--status --cd <worktree>` for the live branch.
+- When a locally green review needs validation, use the emitted validation
+  reply for the current head. Local recovery ends at `done: accepted <head>`.
 - Follow any Arena reroll or grade action. Use `--id <id> --show-findings` if
   grading requires saved output. Trace each finding before rating it. Mark
   unnecessary scope `scope_bloat_loss` and immaterial triggers

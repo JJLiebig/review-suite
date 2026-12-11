@@ -9,13 +9,13 @@ Review Fast:
 Base review (2x gpt-6.2-sol medium) -> Done
 
 Review Base:
-Optional Arena (43 variants / 13 loops) -> Base review (2x gpt-6.2-sol medium) -> Deslop (1x gpt-6.2-astra high) -> Final sign-off (1x gpt-6.2-astra xhigh) -> GitHub review -> Done
+Optional Arena (43 variants / 13 loops) -> Base review (2x gpt-6.2-sol medium) -> Deslop (1x gpt-6.2-astra high) -> Final sign-off (1x gpt-6.2-astra xhigh) -> Done
 
 Review Deep:
-Base review (2x gpt-6.2-sol medium) -> Optional Arena (58 variants / 13 loops) -> Deep review (2x gpt-6.2-astra high) -> Deslop (1x gpt-6.2-astra high) -> Final sign-off (1x gpt-6.2-astra xhigh) -> GitHub review -> Done
+Base review (2x gpt-6.2-sol medium) -> Optional Arena (58 variants / 13 loops) -> Deep review (2x gpt-6.2-astra high) -> Deslop (1x gpt-6.2-astra high) -> Final sign-off (1x gpt-6.2-astra xhigh) -> Done
 
 ```
 
-Reviewers file findings and workers reply after validating fixes. Accepted P0/P1 correctness fixes start a fresh round. Deslop always resumes its original reviewer, including after a P0/P1 fix. The caller resolves deadlocks. Required validation must pass before completion. GitHub review uses its service-selected model.
+Reviewers file findings and workers reply after validating fixes. Accepted P0/P1 correctness fixes start a fresh round. Deslop always resumes its original reviewer, including after a P0/P1 fix. The caller resolves deadlocks. Required validation must pass before completion. GitHub review can be requested separately.
 
 Regenerate with `uv run --locked python scripts/generate-workflow.py`. CI runs the same command with `--check` to catch stale output.

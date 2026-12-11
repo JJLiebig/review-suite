@@ -776,7 +776,6 @@ def mark_decision_pending(
 def _archive_review_patch(state: dict[str, Any]) -> None:
     state.pop("accepted_review", None)
     state.pop("accepted_review_scope", None)
-    state.pop("accepted_review_github_head", None)
     if receipt := state.pop("review_patch", None):
         state.setdefault("review_patch_history", []).append(receipt)
 

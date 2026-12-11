@@ -5,8 +5,8 @@ Public modes describe risk, not model experiments:
 | Mode | Use | Ladder |
 | --- | --- | --- |
 | `fast` | UI-only, local presentation, and other small, well-tested changes | Dual configured base-model review; no cleanup; at most two local rounds |
-| `base` | Everything else | Optional base Arena rounds, dual configured base-model review with reviewer conversations, one deslop pass, single configured final sign-off, GitHub review |
-| `deep` | Billing, authentication/login, authorization/security, database integrity or migrations, concurrency, and similarly critical logic | Dual configured base-model review with reviewer conversations, optional deep Arena rounds, dual configured deep-model review with reviewer conversations, one deslop pass, single configured final sign-off, GitHub review |
+| `base` | Everything else | Optional base Arena rounds, dual configured base-model review with reviewer conversations, one deslop pass, single configured final sign-off |
+| `deep` | Billing, authentication/login, authorization/security, database integrity or migrations, concurrency, and similarly critical logic | Dual configured base-model review with reviewer conversations, optional deep Arena rounds, dual configured deep-model review with reviewer conversations, one deslop pass, single configured final sign-off |
 
 Omitting `--mode` creates a `base` review. Risk wins over labels: a UI change
 that crosses a trust or data-integrity boundary is not `fast`.
@@ -20,7 +20,7 @@ select or promote models.
 The [generated workflow diagram](review-workflow.md) shows the sequences,
 reviewer models, and optional Arena rounds from the shipped defaults.
 
-Arena uses its mixed-model roster when enabled. GitHub review uses the GitHub
+Arena uses its mixed-model roster when enabled. Manual GitHub review uses the GitHub
 Codex service; these model settings do not select its model. Workers reply to each finding after committing and validating fixes.
 Accepted P0/P1 fixes start a fresh correctness round. For other replies, Review
 Suite resumes the reviewer that filed the finding. A rejection the reviewer

@@ -56,7 +56,6 @@ from review_suite_core.review_branch_status import cmd_status as cmd_branch_stat
 from review_suite_core.cycle_status import (
     _current_label,
     deslop_status,
-    _mode_label,
     _public_convergence,
     _short_sha,
     _validation_summary,
@@ -75,7 +74,6 @@ from review_suite_core.cycle_status import (
 from review_suite_core.orchestrator_runner import run_one_expensive_step
 from review_suite_core.orchestrator_state import (
     CONVERGENCE_DECISIONS,
-    GITHUB_RESULT_CLEAN,
     GITHUB_RESULT_FINDINGS,
     GITHUB_RESULT_WAIVED,
     GITHUB_RESULT_COMMANDS,
@@ -262,19 +260,6 @@ def _runtime_uses_wsl(state: dict[str, Any]) -> bool:
 def _review_command(public_id: str, *extra: str, state_dir: Path | None = None) -> str:
     command = [sys.executable, str(_launcher_script_path()), "--id", public_id, *extra]
     return format_command(command)
-
-
-def _github_review_action_command(public_id: str, *, state_dir: Path) -> str:
-    return _review_command(public_id, "--github-review", state_dir=state_dir)
-
-
-def _github_result_command(
-    public_id: str, result: str, *extra: str, state_dir: Path
-) -> str:
-    return _review_command(
-        public_id, "--github-result", result, *extra, state_dir=state_dir
-    )
-
 
 
 def _arena_grade_command(
@@ -1128,30 +1113,19 @@ def _next_action_label(summary: dict[str, Any], action: dict[str, Any] | None) -
     if bool(summary.get("done")):
         return "none"
     if summary.get("review_ladder") == "invalidated":
-        return (
-            "continue"
-            if _action_recovers_pending_github_head_change(action)
-            else "rerun_review"
-        )
+        return "rerun_review"
+    if summary.get("review_ladder") == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER:
+        return "continue"
     if not action:
-        if summary.get("review_ladder") == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER:
-            return "inspect_changed_since_review"
         return "none"
     command = str(action.get("cmd") or "")
     if "--restart-mode" in command:
         return "restart_mode"
-    if "--github-review" in command:
-        return "github_review"
     if "--full-suite" in command or "--ci" in command:
         return "validation"
     if "--restart-brief" in command:
         return "restart_brief"
     return "continue"
-
-
-def _action_recovers_pending_github_head_change(action: dict[str, Any] | None) -> bool:
-    note = str(dict(action or {}).get("note") or "")
-    return "before a terminal GitHub result" in note
 
 
 def _add_review_ladder_fields(
@@ -1161,12 +1135,7 @@ def _add_review_ladder_fields(
     *,
     summary: dict[str, Any],
 ) -> dict[str, Any]:
-    if summary.get(
-        "review_ladder"
-    ) == "invalidated" and _action_recovers_pending_github_head_change(action):
-        summary = {**summary, "review_ladder": "pending"}
-    else:
-        summary = green_review_head_change_summary(state, summary=summary) or summary
+    summary = green_review_head_change_summary(state, summary=summary) or summary
     payload.update(summary)
     payload["next_action"] = conversation_next_action(state) or _next_action_label(summary, action)
     if summary.get("review_ladder") == "invalidated":
@@ -1402,7 +1371,7 @@ def _resume_progress(
             ):
                 return record_acceptance(state, accepted)
             return state
-        identity = _github_pending_head_change_identity(state)
+        identity = _changed_patch_identity(state)
         if not identity:
             return state
         head = str(identity.get("head") or "").strip()
@@ -1417,11 +1386,9 @@ def _resume_progress(
             merge_base_head=str(identity.get("merge_base") or "").strip(),
             base_drift=base_drift,
         )
-        next_state = _with_equivalent_base_drift_review_head(next_state, base_drift)
         from review_suite_core.patch_identity import reviewed_receipt
         next_state["patch_delta"] = reviewed_receipt(state)
         next_state["conversation_rounds"] = 0
-        next_state["github_review"] = {"status": "unknown"}
         return mark_latest_profile_step_rerun_needed(next_state, head=head)
     if stage == STAGE_GITHUB_FIX_PENDING:
         identity = _current_cycle_identity_if_compatible(state)
@@ -1495,7 +1462,6 @@ def _with_current_identity(
     if (accepted.get("accepted_head"), accepted.get("accepted_base")) != (head, merge_base_head):
         next_state.pop("accepted_review", None)
         next_state.pop("accepted_review_scope", None)
-        next_state.pop("accepted_review_github_head", None)
     review_heads = dict(next_state.get("review_heads") or {})
     review_heads["head"] = head
     review_heads["merge_base"] = merge_base_head
@@ -1503,33 +1469,6 @@ def _with_current_identity(
     if base_drift is not None:
         next_state["base_drift"] = base_drift
     return next_state
-
-
-def _with_equivalent_base_drift_review_head(
-    state: dict[str, Any],
-    base_drift: dict[str, Any] | None,
-) -> dict[str, Any]:
-    head = (base_drift or {}).get("equivalent_reviewed_head")
-    if not head:
-        return state
-    from review_suite_core.patch_identity import acceptance
-    accepted = acceptance(state, str(head))
-    return {**state, "accepted_review": accepted} if accepted else state
-
-
-
-def _green_cycle_needs_current_head_signoff(
-    state: dict[str, Any], *, head: str
-) -> bool:
-    if state.get("stage") not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
-        return False
-    github_status = _github_review_status(state)
-    if (
-        _mode_label(state) == "fast" and github_status == "unknown"
-    ) or github_status in {GITHUB_RESULT_CLEAN, GITHUB_RESULT_WAIVED}:
-        return False
-    summary = review_ladder_summary(state, current_head=head)
-    return summary.get("review_ladder") == "invalidated" or bool(summary.get("acceptance"))
 
 
 def _continuation_head_match_kind(
@@ -1591,8 +1530,9 @@ def _compatible_continuation_cycle(
         if _normalized_branch(str(identity.get("branch") or "")) != normalized_branch:
             continue
         state_stage = str(state.get("stage") or "")
-        if state_stage not in CONTINUATION_REDIRECT_STAGES and not (
-            _green_cycle_needs_current_head_signoff(state, head=head)
+        if state_stage not in CONTINUATION_REDIRECT_STAGES and (
+            state_stage not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}
+            or review_ladder_summary(state, recorded=True)["done"]
         ):
             continue
         recorded_merge_base = str(identity.get("merge_base") or "").strip()
@@ -2523,40 +2463,6 @@ def _record_github_result(
     )
 
 
-def _github_handoff_action(
-    state: dict[str, Any], *, state_dir: Path, current_head: str | None = None,
-) -> dict[str, Any]:
-    public_id = str(state.get("public_id") or "").strip()
-    action: dict[str, Any] = {
-        "cmd": _github_review_action_command(public_id, state_dir=state_dir),
-        "after": "PR create/update",
-        "result": {
-            GITHUB_RESULT_CLEAN: _github_result_command(
-                public_id, GITHUB_RESULT_CLEAN, state_dir=state_dir
-            ),
-            GITHUB_RESULT_FINDINGS: _github_result_command(
-                public_id, GITHUB_RESULT_FINDINGS, state_dir=state_dir
-            ),
-            GITHUB_RESULT_WAIVED: _github_result_command(
-                public_id,
-                GITHUB_RESULT_WAIVED,
-                "--github-note",
-                "REASON",
-                state_dir=state_dir,
-            ),
-        },
-    }
-    github_review = dict(state.get("github_review") or {})
-    if str(github_review.get("status") or "") == GITHUB_RESULT_FINDINGS:
-        action["note"] = (
-            "GitHub findings were fixed and locally signed off; request GitHub review again."
-        )
-    blockers = validation_blockers(state, current_head=current_head)
-    if blockers:
-        action["blocked_by"] = blockers
-    return action
-
-
 def _validation_status_command(
     public_id: str, blockers: list[str], *, state_dir: Path
 ) -> str:
@@ -2585,43 +2491,11 @@ def _validation_blocker_action(
     return {
         "cmd": _validation_status_command(public_id, blockers, state_dir=state_dir),
         "blocked_by": blockers,
-        "note": 'GitHub result is recorded; replace status placeholders with passed, or waived and append --validation-note "reason", before PR-final or merge-ready.',
+        "note": 'Replace validation status placeholders with passed, or waived and append --validation-note "reason", before PR-final or merge-ready.',
     }
 
 
-def _github_review_is_terminal(state: dict[str, Any]) -> bool:
-    github_review = dict(state.get("github_review") or {})
-    status = str(github_review.get("status") or "").strip()
-    if status not in {GITHUB_RESULT_CLEAN, GITHUB_RESULT_WAIVED}:
-        return False
-    reviewed_head = str(github_review.get("reviewed_head") or "").strip()
-    if not reviewed_head:
-        return False
-    current_head_value = _identity_head(state)
-    if not current_head_value:
-        current_head_value = str(
-            dict(state.get("review_heads") or {}).get("last_reviewed_head") or ""
-        ).strip()
-    if not current_head_value:
-        current_head_value = str(
-            dict(state.get("identity") or {}).get("head") or ""
-        ).strip()
-    if not current_head_value:
-        return False
-    if reviewed_head == current_head_value:
-        return True
-    summary = review_ladder_summary(state, current_head=current_head_value)
-    return summary.get("review_ladder") != "invalidated"
-
-
-def _github_review_status(state: dict[str, Any]) -> str:
-    return (
-        str(dict(state.get("github_review") or {}).get("status") or "unknown").strip()
-        or "unknown"
-    )
-
-
-def _github_pending_head_change_identity(
+def _changed_patch_identity(
     state: dict[str, Any],
 ) -> dict[str, Any] | None:
     if state.get("stage") not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
@@ -2663,15 +2537,6 @@ def _github_pending_head_change_identity(
     ):
         return None
     return identity
-
-
-def _github_terminal_action(
-    state: dict[str, Any], public_id: str, *, state_dir: Path, current_head: str | None = None,
-) -> dict[str, Any] | None:
-    blockers = validation_blockers(state, current_head=current_head)
-    if blockers:
-        return _validation_blocker_action(public_id, blockers, state_dir=state_dir)
-    return None
 
 
 def _action_payload(
@@ -2753,43 +2618,22 @@ def _action_payload(
             action["note"] = "Review round blocked. Retry this review to recover."
         return action
     if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
-        if recorded:
-            # The read already classified the stored record. Build only the
-            # corresponding command, with the recorded validation head.
-            next_action = (summary or {}).get("next_action")
-            recorded_head = (summary or {}).get("current_head", "")
-            if next_action == "github_review":
-                action = _github_handoff_action(state, state_dir=state_dir, current_head=recorded_head)
-            elif next_action == "validation":
-                action = _github_terminal_action(state, public_id, state_dir=state_dir, current_head=recorded_head)
-            elif next_action == "continue":
-                action = {"cmd": _review_command(public_id, state_dir=state_dir)}
-            return action
         if summary is None:
             summary = review_ladder_summary(state, current_head=_identity_head(state))
-        if summary.get("review_ladder") == "invalidated":
-            if green_review_head_change_summary(state, summary=summary):
-                action = {"cmd": _review_command(public_id, state_dir=state_dir),
-                          "note": "Review only the changed PR patch on this id; keep required current-head checks."}
-            elif _github_pending_head_change_identity(state):
-                action = {
-                    "cmd": _review_command(public_id, state_dir=state_dir),
-                    "note": "The PR patch changed before a terminal GitHub result; review only the changed patch on this id before GitHub review.",
-                }
-            else:
-                action = None
-        elif _github_review_is_terminal(state):
-            action = _github_terminal_action(state, public_id, state_dir=state_dir)
-        elif _mode_label(state) == "fast" and _github_review_status(state) == "unknown":
-            if summary.get("required_checks") == "current_head_required":
-                blockers = validation_blockers(state, current_head=summary.get("current_head"))
-                if blockers:
-                    action = {
-                        "cmd": _validation_status_command(public_id, blockers, state_dir=state_dir),
-                    }
-        else:
-            action = _github_handoff_action(state, state_dir=state_dir)
-        return action
+        if summary["done"]:
+            return None
+        if (summary.get("base_interaction") or {}).get("check"):
+            return {"cmd": _review_command(public_id, "--check-base-interaction", state_dir=state_dir)}
+        if (
+            summary["review_ladder"] == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER
+            or (not recorded and _changed_patch_identity(state))
+        ):
+            return {"cmd": _review_command(public_id, state_dir=state_dir)}
+        if summary["review_ladder"] == "invalidated":
+            return None
+        if blockers := validation_blockers(state, current_head=summary.get("current_head")):
+            return _validation_blocker_action(public_id, blockers, state_dir=state_dir)
+        return None
     return {"cmd": _review_command(public_id, state_dir=state_dir)}
 
 
@@ -2823,12 +2667,6 @@ def _render_worker(state, *, state_dir):
         write_text("Caller decision required.")
         write_text(_review_command(state["public_id"], "--convergence-decision", "|".join(choice.lower() for choice in choices), state_dir=state_dir))
     else:
-        if action.get("after") == "PR create/update":
-            write_text(
-                "For PR work, push the reviewed commit, create or update the PR, and run GitHub review. "
-                "Record the outcome with --github-result. For assigned local-only work with no remote or PR, "
-                "skip GitHub review and ask the caller to approve any GitHub and hosted CI waivers."
-            )
         next_command = action.get("next")
         if next_command:
             write_text(_review_command(state["public_id"], "--show-findings", state_dir=state_dir))
