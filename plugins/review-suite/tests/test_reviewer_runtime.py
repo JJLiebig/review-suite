@@ -1,11 +1,13 @@
 import json
 import subprocess
+import sys
 import tomllib
+from pathlib import Path
 
 import pytest
 
 from review_deslop import build_prompt as build_deslop_prompt
-from review_suite_core import reviewer_runtime
+from review_suite_core import lens_runtime, reviewer_runtime
 from review_suite_core.findings_tool import respond
 
 
@@ -66,22 +68,41 @@ def test_confirmation_validates_against_bound_session(tmp_path):
     assert not _call(tmp_path, "resolve", [[1, "addressed"]]).get("isError")
 
 
-@pytest.mark.parametrize("submit,reported,expected", [
-    (False, "native", "did not submit"),
-    (True, "other", "lost its session"),
-    (True, "native", None),
+@pytest.mark.parametrize("session,submit,reported,expected", [
+    ("native", False, "native", "did not submit"),
+    ("native", True, "other", "lost its session"),
+    ("native", True, "native", None),
+    (None, True, "native", None),
 ])
 def test_reviewer_requires_matching_session_and_tool_receipt(
-    tmp_path, monkeypatch, submit, reported, expected,
+    tmp_path, monkeypatch, session, submit, reported, expected,
 ):
-    root = tmp_path / "repo"
-    root.mkdir()
+    root = (tmp_path / ".worktrees" / "repo").resolve()
+    root.mkdir(parents=True)
     slot = tmp_path / "slot"
 
     def run(command, **kwargs):
-        assert command[-3:] == ["resume", "native", "-"]
+        assert command[-1] == "-"
+        if session:
+            assert command[-3:] == ["resume", session, "-"]
+        else:
+            assert "resume" not in command
         assert command[command.index("-s") + 1] == "read-only"
+        assert command[command.index("-C") + 1] == str(root)
+        assert command[command.index("--disable") + 1] == "hooks"
+        assert "--ignore-rules" in command
+        assert "--ignore-user-config" in command
+        assert 'approval_policy="never"' in command
         assert kwargs["cwd"] == root
+        projects = tomllib.loads(next(arg for arg in command if arg.startswith("projects=")))
+        assert projects == {"projects": {str(root): {"trust_level": "untrusted"}}}
+        turn = next(slot.iterdir()).resolve()
+        servers = tomllib.loads(next(arg for arg in command if arg.startswith("mcp_servers=")))
+        assert servers == {"mcp_servers": {"findings": {
+            "command": sys.executable,
+            "args": [str(Path(reviewer_runtime.__file__).with_name("findings_tool.py")), str(turn)],
+            "required": True, "default_tools_approval_mode": "approve",
+        }}}
         instructions = tomllib.loads(next(
             arg for arg in command if arg.startswith("developer_instructions=")
         ))["developer_instructions"]
@@ -93,7 +114,6 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
         assert "This is a simplification review." in kwargs["input"]
         assert "P0, P1, P2, or P3" in kwargs["input"]
         assert "positive integer" in kwargs["input"]
-        turn = next(slot.iterdir())
         if submit:
             _call(turn, "file", [])
         output = "\n".join(map(json.dumps, [
@@ -104,12 +124,12 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
         kwargs["stdout"].write(output.encode())
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(reviewer_runtime, "_codex_command_prefix",
-                        lambda **kwargs: ["codex", "exec", "-s", "read-only"])
+    monkeypatch.setattr(lens_runtime, "validate_codex_runtime", lambda **kwargs: None)
+    monkeypatch.setattr(lens_runtime, "_isolated_runtime_user_config_args", lambda: [])
     monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
     kwargs = dict(
         slot_dir=slot, review_root=root, model="gpt-6.2-sol", reasoning_effort="low",
-        prompt=build_deslop_prompt(base="main"), session_id="native",
+        prompt=build_deslop_prompt(base="main"), session_id=session,
     )
     if expected:
         with pytest.raises(RuntimeError, match=expected):
