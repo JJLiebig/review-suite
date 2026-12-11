@@ -38,6 +38,7 @@ def flow(monkeypatch, tmp_path, capsys):
     responses = []
     turns = []
     resolves = {}
+    native_usage = {}
     closed = []
     during_turn = []
     before_collection = []
@@ -111,8 +112,7 @@ def flow(monkeypatch, tmp_path, capsys):
             result = {
                 "submissions": response,
                 "session_id": kwargs["session_id"],
-                "usage": {"output_tokens": 7},
-                "cost_usd": 0.02,
+                "usage": native_usage.get(kwargs["session_id"], {"output_tokens": 7}),
             }
         result["turn_dir"] = str(turn)
         (turn / "result.json").write_text(json.dumps(result))
@@ -174,6 +174,7 @@ def flow(monkeypatch, tmp_path, capsys):
         "cli": cli,
         "turns": turns,
         "resolves": resolves,
+        "native_usage": native_usage,
         "closed": closed,
         "during_turn": during_turn,
         "before_collection": before_collection,
@@ -597,7 +598,7 @@ def test_ready_and_confirming_status_and_resume_cost_receipt(flow):
     assert turn["confirmation_id"] == flow["turns"][0]["turn_id"]
     assert turn["session_id"] == "round-1-alpha"
     assert turn["usage"] == {"output_tokens": 7}
-    assert turn["cost_usd"] == 0.02
+    assert turn["cost_usd"] == review_suite_local.compute_cost_usd(turn, turn["usage"])
 
 
 def test_fast_cap_leaves_unrelated_tip_unaccepted(flow):
@@ -673,7 +674,6 @@ def test_paid_confirmation_without_receipt_is_accounted_for_without_a_verdict(fl
         {
             "turn_dir": "turn-without-receipt",
             "usage": {"output_tokens": 7},
-            "cost_usd": 0.02,
         },
     )
     with pytest.warns(UserWarning, match="Missing resolve receipt"):
@@ -688,7 +688,7 @@ def test_paid_confirmation_without_receipt_is_accounted_for_without_a_verdict(fl
     (turn,) = record["confirmation_turns"]
     assert turn["review_status"] == "failed"
     assert turn["usage"] == {"output_tokens": 7}
-    assert turn["cost_usd"] == 0.02
+    assert turn["cost_usd"] == review_suite_local.compute_cost_usd(turn, turn["usage"])
 
 
 def test_deslop_confirmed_fix_keeps_one_session_then_final_signoff_can_restart(flow):
@@ -721,7 +721,7 @@ def test_deslop_confirmed_fix_keeps_one_session_then_final_signoff_can_restart(f
     assert branch["deslop_comments"] == payload["deslop_comments"]
     assert "final sign-off" in payload["current"]
     record = flow["state"]()["rounds"][1]
-    assert review.conversation.read_round(record)["confirmation_turns"][0]["cost_usd"] == 0.02
+    assert review.conversation.read_round(record)["confirmation_turns"][0]["cost_usd"] == 0.00021
 
     cli()
     fix = _commit_file(flow["repo"], "app.txt", "corrected", "final sign-off fix")
@@ -760,6 +760,18 @@ def test_confirmation_restart_recovers_paid_verdict_before_charging_again(flow, 
     low = {**FINDING, "severity": "P2"}
     flow["responses"].append([[low], []])
     flow["start"](mode)
+    initial_usage = dict(
+        input_tokens=100760, output_tokens=1142, cached_input_tokens=71424,
+        reasoning_output_tokens=83, cache_write_input_tokens=0,
+    )
+    record = flow["state"]()["rounds"][0]
+    payload = review.conversation.read_round(record)
+    payload["runs"][0].update(model="gpt-6.2-sol", usage=initial_usage)
+    write_round(Path(record["round_state_dir"]), payload)
+    flow["native_usage"]["round-1-alpha"] = dict(
+        input_tokens=193502, output_tokens=1715, cached_input_tokens=158720,
+        reasoning_output_tokens=122, cache_write_input_tokens=0,
+    )
     fixed = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
     cli("findings", "reply", json.dumps([[1, "fixed", fixed, "Corrected"]]))
     flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "addressed"]]}
@@ -777,7 +789,11 @@ def test_confirmation_restart_recovers_paid_verdict_before_charging_again(flow, 
     assert state["comments"]["items"][0]["status"] == "replied"
     record = state["rounds"][0]
     (receipt,) = review.conversation.read_round(record)["confirmation_turns"]
-    assert receipt["cost_usd"] == 0.02
+    assert receipt["usage"] == dict(
+        input_tokens=92742, output_tokens=573, cached_input_tokens=87296,
+        reasoning_output_tokens=39, cache_write_input_tokens=0,
+    )
+    assert receipt["cost_usd"] == 0.025352
 
     turn_path = flow["turns"][0]["slot_dir"] / flow["turns"][0]["turn_id"]
     assert not (turn_path / "wrapper.stdout").exists()
@@ -915,7 +931,7 @@ def test_rejected_head_confirmation_cannot_be_recovered_as_green(flow, monkeypat
     record = flow["state"]()["rounds"][0]
     (receipt,) = review.conversation.read_round(record)["confirmation_turns"]
     assert receipt["review_status"] == "failed"
-    assert receipt["cost_usd"] == 0.02
+    assert receipt["cost_usd"] == review_suite_local.compute_cost_usd(receipt, receipt["usage"])
 
     _git(flow["repo"], "reset", "--hard", fixed)
     result = cli()
@@ -962,3 +978,46 @@ def test_dead_confirmation_recovers_paid_usage_without_masking_sibling(flow, mon
     assert _run_seconds(payload, [first, second]) >= 0
     assert [item["status"] for item in flow["state"]()["comments"]["items"]] == ["withdrawn", "replied"]
     assert [attempt["session_id"] for attempt in flow["turns"]] == ["round-1-alpha"]
+
+
+def test_claude_confirmation_accounts_for_prior_paid_failure_in_same_session():
+    attempt = {"slot": "alpha", "session_id": "native", "confirmation_id": "confirm-2"}
+    run = {
+        "model": "claude::claude-opus-5-5",
+        "usage": dict(input_tokens=20108, output_tokens=503, cached_input_tokens=16619,
+                      cache_write_tokens=3483, total_tokens=20611),
+        "cost_usd": 0.0206359,
+    }
+    result = {
+        "usage": dict(input_tokens=35835, output_tokens=748, cached_input_tokens=31347,
+                      cache_write_tokens=4478, total_tokens=36583),
+        "cost_usd": 0.0285467,
+    }
+    account = review.conversation.confirmation_accounting
+    usage, cost = account(run, result, attempt, [])
+    assert usage == dict(input_tokens=15727, output_tokens=245, cached_input_tokens=14728,
+                         cache_write_tokens=995, total_tokens=15972)
+    assert cost == pytest.approx(0.0079108)
+    failed = {**attempt, "confirmation_id": "confirm-1", "review_status": "failed",
+              "usage": usage, "cost_usd": cost}
+    next_turn = dict(input_tokens=500, output_tokens=50, cached_input_tokens=300,
+                     cache_write_tokens=100, total_tokens=550)
+    cumulative = {key: result["usage"][key] + value for key, value in next_turn.items()}
+    second = {"usage": cumulative, "cost_usd": 0.0305467}
+    usage, cost = account(run, second, attempt, [
+        failed,
+        {**failed, "slot": "bravo"},
+        {**failed, "session_id": "replaced"},
+        {**attempt, "usage": next_turn, "cost_usd": 0.002},
+    ])
+    assert usage == next_turn
+    assert cost == pytest.approx(0.002)
+    assert account(run, {}, attempt, [failed]) == ({}, None)
+
+
+def test_opencode_confirmation_preserves_latest_turn_usage_and_native_cost():
+    turn = {"usage": {"input_tokens": 20, "output_tokens": 4}, "cost_usd": 0.004}
+    run = {"model": "opencode::provider/model", "usage": {"input_tokens": 100}, "cost_usd": 0.02}
+    assert review.conversation.confirmation_accounting(run, turn, {}, []) == (
+        turn["usage"], turn["cost_usd"],
+    )
