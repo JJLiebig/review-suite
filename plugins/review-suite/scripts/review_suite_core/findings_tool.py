@@ -12,6 +12,30 @@ if __name__ == "__main__":
 from review_suite_core.comments import add_round_comments, apply_confirm_verdicts, new_ledger
 
 
+RESOLVE_RECORDS_DESCRIPTION = (
+    'Pass one tuple per pending finding in `records`. '
+    'For finding #7, use the integer 7. '
+    'Use `[[7, "addressed"]]` for a verified fix, `[[7, "withdraw"]]` to agree with a rejection, '
+    'or `[[7, "maintain", "reason"]]` to uphold the finding.'
+)
+FILE_RECORD_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "severity": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+        "path": {"type": "string", "description": "File path for the finding."},
+        "line": {"type": "integer", "minimum": 1, "description": "One-based line number."},
+        "text": {"type": "string", "description": "Finding and supporting evidence."},
+    },
+    "required": ["severity", "path", "line", "text"],
+}
+RESOLVE_RECORD_SCHEMA = {
+    "type": "array",
+    "items": {},
+    "minItems": 2,
+    "maxItems": 3,
+}
+
+
 def submit(turn: Path, name: str, records: list, confirmation: dict | None) -> str:
     if name == "file":
         add_round_comments(
@@ -48,20 +72,18 @@ def respond(turn: Path, request: dict) -> dict:
         return {}
     context = turn / "confirmation.json"
     if method == "tools/list":
-        tools = {
-            "file": "File findings [{severity,path,line,text}]. Submit [] if clean.",
-        }
+        tools = [("file", "File one array of findings. Pass [] in records if clean.", FILE_RECORD_SCHEMA)]
         if context.exists():
-            tools["resolve"] = "Resolve findings: [id, addressed], [id, withdraw], or [id, maintain, reason]."
+            tools.append(("resolve", RESOLVE_RECORDS_DESCRIPTION, RESOLVE_RECORD_SCHEMA))
         return {"tools": [
             {
                 "name": name, "description": description,
                 "inputSchema": {
                     "type": "object", "required": ["records"],
-                    "properties": {"records": {"type": "array", "items": {}}},
+                    "properties": {"records": {"type": "array", "items": record_schema}},
                 },
             }
-            for name, description in tools.items()
+            for name, description, record_schema in tools
         ]}
     if method == "tools/call":
         try:
