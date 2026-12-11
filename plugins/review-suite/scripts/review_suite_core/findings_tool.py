@@ -161,6 +161,8 @@ def _validate_locations(turn: Path, records: list, items: list) -> list:
         return records
     target = json.loads((turn / "target.json").read_text(encoding="utf-8"))
     root = Path(target["root"])
+    revisions = (target["head"], target["base"], target.get("previous_head"))
+    interaction = target.get("base_interaction")
     line_counts = {}
     canonical = []
     for record, item in zip(records, items):
@@ -170,19 +172,21 @@ def _validate_locations(turn: Path, records: list, items: list) -> list:
             raise ValueError(f"Path {submitted!r} must identify a file inside the reviewed repository. {FILE_RETRY}")
         relative = path.relative_to(root).as_posix()
         if relative not in line_counts:
-            blob = _blob_at(root, target["head"], relative)
-            if blob is None and target["base"]:
-                blob = _blob_at(root, target["base"], relative)
-            if blob is None and (previous_head := target.get("previous_head")):
-                blob = _blob_at(root, previous_head, relative)
-            # A flagged base change may itself have deleted the file before the PR diff starts.
-            interaction = target.get("base_interaction")
-            if blob is None and interaction and relative in interaction["paths"]:
-                blob = _blob_at(root, interaction["old_base"], relative)
-            if blob is None:
+            applicable = revisions
+            if interaction and relative in interaction["paths"]:
+                applicable += (interaction["old_base"],)
+            blobs = {
+                blob for revision in applicable
+                if revision and (blob := _blob_at(root, revision, relative))
+            }
+            if not blobs:
                 raise ValueError(f"Path {relative!r} has no file in the reviewed snapshot. {FILE_RETRY}")
-            content = git(root, "cat-file", "blob", blob)
-            line_counts[relative] = content.count(b"\n") + bool(content and not content.endswith(b"\n"))
+            count = 0
+            for blob in blobs:
+                content = git(root, "cat-file", "blob", blob)
+                lines = content.count(b"\n") + bool(content and not content.endswith(b"\n"))
+                count = max(count, lines)
+            line_counts[relative] = count
         count = line_counts[relative]
         if item["line"] > count:
             valid_lines = f"valid lines are 1–{count}" if count else "the file is empty"

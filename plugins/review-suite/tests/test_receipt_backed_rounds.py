@@ -24,6 +24,8 @@ from test_review_orchestrator_cli import _commit_file, _git, _init_repo
 def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, omit_receipt, delta):
     repository = tmp_path / "repo"
     _init_repo(repository)
+    if delta:
+        _commit_file(repository, "removed.py", "one\n", "base file")
     base = _commit_file(repository, "src.py", "before\n", "base")
     if delta:
         previous_head = _commit_file(repository, "removed.py", "one\ntwo\nthree\n", "previous patch")
