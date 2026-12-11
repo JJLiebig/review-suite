@@ -1471,15 +1471,6 @@ def _with_current_identity(
     return next_state
 
 
-def _green_cycle_needs_current_head_signoff(
-    state: dict[str, Any], *, head: str
-) -> bool:
-    if state.get("stage") not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
-        return False
-    summary = review_ladder_summary(state, current_head=head)
-    return not summary["done"] or state["identity"]["head"] != head
-
-
 def _continuation_head_match_kind(
     state: dict[str, Any], *, head: str
 ) -> str | None:
@@ -1539,8 +1530,9 @@ def _compatible_continuation_cycle(
         if _normalized_branch(str(identity.get("branch") or "")) != normalized_branch:
             continue
         state_stage = str(state.get("stage") or "")
-        if state_stage not in CONTINUATION_REDIRECT_STAGES and not (
-            _green_cycle_needs_current_head_signoff(state, head=head)
+        if state_stage not in CONTINUATION_REDIRECT_STAGES and (
+            state_stage not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}
+            or review_ladder_summary(state, recorded=True)["done"]
         ):
             continue
         recorded_merge_base = str(identity.get("merge_base") or "").strip()

@@ -1011,6 +1011,7 @@ def test_review_state_status_resumes_green_cycle_when_the_patch_changes(
         },
     )
     monkeypatch.setattr(review_state, "resolve_repo_root", lambda cd: repo)
+    monkeypatch.setattr(review_state, "has_worktree_changes", lambda repo: False)
     monkeypatch.setattr(
         review_state,
         "inspect_workflow_status",

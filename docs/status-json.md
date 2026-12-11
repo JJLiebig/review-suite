@@ -56,7 +56,8 @@ Local review reports `done: true` when the reviewed patch and applicable
 validation cover the accepted head. Use the validation reply when
 `next_action` is `validation`. A manually recorded GitHub result is review
 history. For `head_changed_after_review`, continue the same id to review
-the changed patch.
+the changed patch. Live branch status reports `commit_or_stash` when the
+worktree must be cleaned before that recheck.
 
 Finding conversations report `done: false` until the round closes.
 `awaiting_reply` means the worker has pending findings. Use the same id to

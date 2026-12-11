@@ -281,7 +281,9 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
     status_command = command.split(" reply ")[0] + f" --id {handoff_id} --show-status --json"
     before = json.loads(run_command(status_command))
     assert before["next_action"] == "validation"
-    assert_branch_status(flow, before)
+    live = json.loads(flow["branch_status"]())
+    assert live["next_action"] == "validation"
+    assert live["done"] is before["done"] is False
     output = run_command(command.replace("FULL_SUITE_STATUS", "passed").replace("CI_STATUS", "passed"))
     head = _git(flow["repo"], "rev-parse", "HEAD")
     assert output == f"done: accepted {head[:7]}\n"
@@ -289,7 +291,52 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
     assert after["next_action"] == "none"
     assert after["accepted_head"] == head
     assert_branch_status(flow, after, "accepted_head")
+
+    (flow["repo"] / "app.txt").write_text("uncommitted edit", encoding="utf-8")
+    result = run_command(status_command.removesuffix(" --show-status --json"))
+    assert "done: accepted" not in result
+    assert json.loads(run_command(status_command))["accepted_head"] == head
     assert [step["step_name"] for step in flow["rounds"]] == ["base-signoff", "deslop", "final-signoff"]
+
+
+def test_completed_cycles_prioritize_live_acceptance_and_allow_a_fresh_start(flow):
+    repo = flow["repo"]
+    flow["responses"].extend([[[], []], [[], []], [[], []]])
+    first_head = _git(repo, "rev-parse", "HEAD")
+    assert flow["start"](raw=True) == f"done: accepted {first_head[:7]}\n"
+    second_head = _commit_file(repo, "app.txt", "second patch", "second")
+    args = [sys.executable, "review.py", "--cd", str(repo), "--base", "main", "--mode", "fast", "--no-arena", "--skip-deslop"]
+    run = flow["run_command"]
+    assert run(shlex.join([*args, "--id", "rvw_secondreview"])) == f"done: accepted {second_head[:7]}\n"
+
+    _git(repo, "reset", "--hard", first_head)
+    status = json.loads(flow["branch_status"]())
+    assert status["review"] == REVIEW_ID
+    assert status["accepted_head"] == first_head[:7]
+
+    latest_head = _commit_file(repo, "app.txt", "third patch", "third")
+    (repo / "app.txt").write_text("uncommitted edit", encoding="utf-8")
+    status = json.loads(flow["branch_status"]())
+    assert status["review"] == "rvw_secondreview"
+    assert status["next_action"] == "commit_or_stash"
+    text_status = flow["branch_status"](as_json=False)
+    assert "before continuing this review" in text_status
+    assert "  cmd:" not in text_status
+    _git(repo, "restore", "app.txt")
+    assert run(shlex.join(args)) == f"done: accepted {latest_head[:7]}\n"
+
+
+def test_deep_review_finishes_with_validation_reply(flow):
+    flow["responses"].extend([[[], []], [[], []], [[]]])
+    status = flow["start"]("deep")
+    assert status["next_action"] == "validation"
+    assert status["Action"]["blocked_by"] == ["full_suite:unknown", "ci:unknown"]
+    assert "--github" not in status["Action"]["cmd"]
+    head = _git(flow["repo"], "rev-parse", "HEAD")
+    assert flow["cli"]("reply", "[]", "--full-suite", "passed", "--ci", "passed", raw=True) == (
+        f"done: accepted {head[:7]}\n"
+    )
+    assert_branch_status(flow, json.loads(flow["cli"]("--show-status", "--json")), "accepted_head")
 
 
 def test_failed_confirmation_stops_before_another_paid_turn(flow):
