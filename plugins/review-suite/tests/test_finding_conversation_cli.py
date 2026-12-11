@@ -10,7 +10,7 @@ from test_review_orchestrator_cli import _git, _commit_file, _init_repo, _run_re
 import review_orchestrator as review
 import review_suite_arena
 import review_suite_local
-from review_suite_core import orchestrator_runner, reviewer_runtime
+from review_suite_core import orchestrator_runner, review_branch_status, reviewer_runtime
 from review_suite_core.orchestrator_store import load_cycle_by_public_id
 from review_suite_local import write_round
 
@@ -140,19 +140,18 @@ def flow(monkeypatch, tmp_path, capsys):
         return payload
 
     def branch_status(*, as_json=True):
-        return subprocess.check_output(
-            [
-                sys.executable, str(Path(review.__file__).with_name("review.py")),
+        # A separate checkout launcher can defer unrelated Windows migration
+        # tests because their process check cannot inspect its isolated state env.
+        with monkeypatch.context() as patch:
+            patch.setattr(review_branch_status, "default_state_dir", lambda: state_dir)
+            patch.setattr(sys, "argv", [
+                "review.py",
                 "--status", "--cd", str(repo), "--base", "main",
                 *(("--json",) if as_json else ()),
-            ],
-            env={
-                **os.environ,
-                "REVIEW_SUITE_STATE_DIR": str(state_dir),
-                "REVIEW_SUITE_DISABLE_RUNTIME_BOOTSTRAP": "1",
-            },
-            text=True,
-        )
+            ])
+            capsys.readouterr()
+            assert review.main() == 0
+            return capsys.readouterr().out
 
     return {
         "repo": repo,
