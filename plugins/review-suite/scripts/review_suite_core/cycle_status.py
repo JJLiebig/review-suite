@@ -16,6 +16,10 @@ from .cycle_store import UnknownReviewIdError, load_cycle_by_public_id
 from .state_locations import read_state_dir
 
 
+ORCHESTRATOR_STATE_SCHEMA_VERSION = 3
+LEGACY_RESTART_ARGS = ("--restart-brief", "MARKDOWN", "--reason", "REASON")
+LEGACY_RESTART_NOTE = "Restart this review under the current workflow with the review brief and your reason."
+
 STAGE_REVIEW_GREEN = "review-green"
 STAGE_LOCAL_GREEN_HANDOFF = "local-green-handoff"
 DECISION_CLEAN = "clean"
@@ -835,7 +839,7 @@ def public_cycle_status(payload: dict[str, Any], state: dict[str, Any]) -> dict[
         if key in payload:
             public[key] = payload[key]
     convergence = convergence_summary(state)
-    if convergence["status"] != "ACTIVE":
+    if convergence["status"] != "ACTIVE" and not legacy_restart_required(state, payload):
         route_convergence(public, convergence, state=state)
     return public
 
@@ -869,7 +873,19 @@ def conversation_next_action(state: dict[str, Any]) -> str | None:
     return CONVERSATION_ACTIONS.get(conversation_status(state))
 
 
+def legacy_restart_required(state: dict[str, Any], summary: dict[str, Any]) -> bool:
+    return (
+        state.get("schema_version", ORCHESTRATOR_STATE_SCHEMA_VERSION) != ORCHESTRATOR_STATE_SCHEMA_VERSION
+        and not summary["done"]
+        and state.get("stage") not in {"aborted", "dismissed"}
+    )
+
+
 def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str:
+    if legacy_restart_required(state, summary):
+        return "restart_brief"
+    if state.get("stage") in {"aborted", "dismissed"}:
+        return "continue" if (state.get("superseded_by") or {}).get("review") else "none"
     conversation_action = conversation_next_action(state)
     if conversation_action:
         return conversation_action
@@ -890,7 +906,8 @@ def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str
 
 def recorded_cycle_status(state: dict[str, Any], *, state_dir: Path) -> dict[str, Any]:
     summary = review_ladder_summary(state, recorded=True)
-    summary = green_review_head_change_summary(state, summary=summary, include_paths=False) or summary
+    if not legacy_restart_required(state, summary):
+        summary = green_review_head_change_summary(state, summary=summary, include_paths=False) or summary
     payload = cycle_status_fields(state, state_dir=state_dir)
     payload.update(summary)
     payload["next_action"] = _recorded_next_action(state, summary)
