@@ -113,7 +113,9 @@ def test_github_read_allows_reads_and_refuses_writes(tmp_path, monkeypatch):
         ("pr", "merge", "42"), ("issue", "comment", "1", "--body", "x"), ("api", "-X", "POST", "repos/o/r/issues"),
         ("api", "--method=DELETE", "repos/o/r"), ("api", "graphql", "-f", "query=mutation { x }"),
         ("auth", "status", "--show-token"), ("secret", "list"), ("pr", "view", "42", "--web"),
-        ("api", "repos/o/r/issues", "--input", "body.json"),
+        ("api", "repos/o/r/issues", "--input", "body.json"), ("api", "-XPOST", "repos/o/r/issues"),
+        ("api", "-iXPUT", "repos/o/r/pulls/1/merge"),
+        ("api", "graphql", "-f", "query=query A { viewer { login } } mutation B { x }", "-f", "operationName=B"),
     ]:
         assert read(*args)["isError"], args
     assert calls == []

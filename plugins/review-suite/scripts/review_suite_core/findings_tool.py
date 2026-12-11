@@ -88,11 +88,18 @@ def _read_only_gh_args(args: list) -> list[str]:
     if any(arg.split("=", 1)[0] in GITHUB_BLOCKED_FLAGS for arg in args):
         raise ValueError("That gh flag is not available to reviewers.")
     group = args[0]
+    if group == "api" and any(
+        arg.startswith("-") and not arg.startswith("--") and "X" in arg.split("=", 1)[0] for arg in args
+    ):
+        raise ValueError("gh api requests are GET only.")
     if group == "api":
         endpoint = next((arg for arg in args[1:] if not arg.startswith("-")), "")
         if endpoint == "graphql":
             queries = [arg.split("=", 1)[1] for arg in args if arg.startswith("query=")]
-            if not queries or any(not re.match(r"\s*(query\b|\{)", query) for query in queries):
+            if not queries or any(
+                not re.match(r"\s*(query\b|\{)", query) or re.search(r"\b(mutation|subscription)\b", query)
+                for query in queries
+            ):
                 raise ValueError("Only GraphQL queries are allowed.")
             return args
         return ["api", "--method", "GET", *args[1:]]
@@ -112,6 +119,9 @@ def github_read(turn: Path, arguments: dict) -> str:
     if result.returncode == 4 or "HTTP 401" in result.stderr:
         raise ValueError("GitHub authentication is required. Check gh auth status on the host.")
     output = result.stdout if result.returncode == 0 else f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+    if args[:2] != ["pr", "diff"] and not (args[0] == "api" and any("diff" in arg for arg in args)):
+        commits = [target.get("base"), target.get("head"), target.get("previous_head")]
+        output = display_commit_mentions(output, *commits)
     if len(output) > GITHUB_OUTPUT_LIMIT:
         omitted = len(output) - GITHUB_OUTPUT_LIMIT
         output = output[:GITHUB_OUTPUT_LIMIT] + f"\n[{omitted} characters omitted; narrow the query with --jq, --limit or a path to read the rest]"

@@ -2640,6 +2640,13 @@ def _action_payload(
         action = {"cmd": _review_command(public_id, state_dir=state_dir)}
         if state.get("rounds") and state["rounds"][-1].get("review_blocked"):
             action["note"] = "Review round blocked. Retry this review to recover."
+            try:
+                runs = _load_output_round_payload(state_dir, state["rounds"][-1]).get("runs") or []
+            except (OSError, ValueError):
+                runs = []
+            if cause := next((str(run.get("status_summary") or "") for run in runs
+                              if isinstance(run, dict) and run.get("grade_blocked")), ""):
+                action["note"] += f"\nReviewer error: {cause[:400]}"
         return action
     if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         if summary is None:
