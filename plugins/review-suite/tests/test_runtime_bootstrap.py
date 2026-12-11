@@ -342,7 +342,7 @@ def test_runtime_hash_ignores_volatile_state(tmp_path: Path) -> None:
     assert content_hash(plugin_root) == initial_hash
 
 
-def test_findings_command_uses_launcher_script_path_after_reexec(
+def test_reply_command_uses_launcher_script_path_after_reexec(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     runtime_script = (
@@ -353,7 +353,7 @@ def test_findings_command_uses_launcher_script_path_after_reexec(
     monkeypatch.setattr(review, "__file__", str(runtime_script))
     monkeypatch.setenv(runtime_bootstrap.LAUNCHER_SCRIPT_ENV, str(launcher_script))
 
-    command = review._findings_command("rvw_123", "list")
+    command = review._reply_command("rvw_123", "JSON_ARRAY")
 
     assert str(launcher_script) in command
     assert str(runtime_script) not in command

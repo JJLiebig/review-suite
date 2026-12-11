@@ -359,6 +359,7 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
     payload["confirmation_turns"] = list(recorded_turns.values())
     write_round(Path(record["round_state_dir"]), payload)
     apply_review_cost_delta_best_effort(state_dir=state_dir, review_cwd=root, record=payload)
+    record["confirmation_failed"] = any(turn["review_status"] == "failed" for _, _, _, turn in outcomes)
     record.pop("pending_confirmations")
     update_stage(state, record)
     return head_matches

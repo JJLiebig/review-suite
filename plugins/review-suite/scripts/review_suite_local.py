@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -189,11 +190,30 @@ def includes_deep_review_effort(items: list[dict[str, Any]]) -> bool:
     )
 
 
+_quiet_review_progress: ContextVar[bool] = ContextVar("quiet_review_progress", default=False)
+
+
+@contextmanager
+def quiet_review_progress():
+    token = _quiet_review_progress.set(True)
+    try:
+        yield
+    finally:
+        _quiet_review_progress.reset(token)
+
+
+def review_progress_enabled() -> bool:
+    return not _quiet_review_progress.get()
+
+
+def print_review_progress(message: str) -> None:
+    if review_progress_enabled():
+        print(message, file=sys.stderr, flush=True)
+
+
 def print_deep_review_wait_note() -> None:
-    print(
-        "[review-suite] this step includes high-reasoning reviewers; reviews can take a long time. Wait for wrapper output.",
-        file=sys.stderr,
-        flush=True,
+    print_review_progress(
+        "[review-suite] this step includes high-reasoning reviewers; reviews can take a long time. Wait for wrapper output."
     )
 
 
@@ -4467,7 +4487,7 @@ def collect_round_results(
     announced_terminal_states: set[str] = set()
     stall_warned_slots: set[str] = set()
     live_completion_statuses: dict[str, str] = {}
-    print(_reviewer_wait_line(round_payload), file=sys.stderr, flush=True)
+    print_review_progress(_reviewer_wait_line(round_payload))
     while True:
         alive = [
             run for run in round_payload["runs"] if _process_is_running(run.get("pid"))
@@ -4508,7 +4528,8 @@ def collect_round_results(
             )
             item.update(terminal_summary)
             write_round(state_dir, round_payload)
-            _print_live_completed_run(terminal_summary)
+            if review_progress_enabled() or terminal_summary["review_status"] != "completed":
+                _print_live_completed_run(terminal_summary)
             live_completion_statuses[slot] = reviewer_completion_status(
                 terminal_summary
             )
@@ -4521,7 +4542,8 @@ def collect_round_results(
             return round_payload
         now = time.monotonic()
         if now - last_progress >= progress_interval_seconds:
-            _print_transport_events(alive)
+            if review_progress_enabled():
+                _print_transport_events(alive)
             for item in list(alive):
                 variant = dict(indexed[str(item["variant_id"])])
                 deadline_reason = _reviewer_deadline_reason(
@@ -4570,7 +4592,7 @@ def collect_round_results(
                 review_cwd=review_cwd,
                 warned_slots=stall_warned_slots,
             )
-            print(_progress_status_line(alive), file=sys.stderr, flush=True)
+            print_review_progress(_progress_status_line(alive))
             last_progress = now
         time.sleep(1.0)
 

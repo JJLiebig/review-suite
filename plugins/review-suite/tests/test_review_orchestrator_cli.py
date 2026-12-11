@@ -91,6 +91,11 @@ def _run_review(
     )
 
     exit_code = review.main()
+    if exit_code == 0 and not emitted and "--id" in args:
+        state_dir, state = review._load_cycle_and_state_dir(
+            Path(review.default_state_dir()), args[args.index("--id") + 1]
+        )
+        review._show_status(state, state_dir=state_dir)
 
     assert len(emitted) == 1
     return exit_code, emitted[0]
@@ -1548,9 +1553,6 @@ def test_id_auto_records_structured_clean_and_runs_next_step(
     )
 
     assert exit_code == 0
-    assert len(review_calls) == 2
-    assert final["conformance"] == "CONFORMS"
-    _, final = _run_review(monkeypatch, ["--id", public_id])
     assert len(review_calls) == 3
     _assert_github_handoff(
         final["Action"],
@@ -1816,7 +1818,7 @@ def test_id_collects_running_round_without_spawning_duplicate(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     review_calls = _stub_review(
-        monkeypatch, "phase_review-round-1", "phase_review-round-duplicate"
+        monkeypatch, "phase_review-round-1", "phase_review-final"
     )
     resume_calls: list[dict[str, object]] = []
     repo = tmp_path / "repo"
@@ -1869,13 +1871,12 @@ def test_id_collects_running_round_without_spawning_duplicate(
 
     assert exit_code == 0
     assert payload["review"] == public_id
-    assert len(review_calls) == 1
+    assert [call["step_name"] for call in review_calls] == ["base-signoff", "final-signoff"]
     assert len(resume_calls) == 1
     assert resume_calls[0]["round_id"] == round_id
     saved = _cycle_payload(state_dir, public_id)
-    assert saved["stage"] == "created"
-    assert saved["pending_action"]["kind"] == "run-review-step"
-    assert [item["round_id"] for item in saved["rounds"]] == [round_id]
+    assert saved["stage"] == "review-green"
+    assert [item["round_id"] for item in saved["rounds"]] == [round_id, "phase_review-final"]
     assert saved["rounds"][0]["output_refs"] == [
         "rollout://phase_review-round-1/alpha"
     ]
@@ -1915,8 +1916,7 @@ def test_restart_brief_supersedes_invalid_cycle_with_fresh_same_mode_ladder(
     _run_review(
         monkeypatch,
         [
-            "--id",
-            old_id,
+            "reply", "--id", old_id, "[]",
             "--focused-validation",
             "passed",
             "--full-suite",
@@ -2560,7 +2560,7 @@ def test_installed_status_reads_moved_cycle_without_running_subprocesses(tmp_pat
     [
         (["--show-status", "--json"], "json"),
         (["--show-status"], "toon"),
-        ([], "toon"),
+        (["--show-findings"], "toon"),
     ],
 )
 def test_unknown_id_is_an_error(
