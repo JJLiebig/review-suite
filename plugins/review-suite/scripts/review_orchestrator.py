@@ -2378,7 +2378,10 @@ def _reply_cli(argv):
     parser.add_argument("--focused-validation", choices=CLI_VALIDATION_STATUSES)
     parser.add_argument("--full-suite", choices=CLI_VALIDATION_STATUSES)
     parser.add_argument("--ci", choices=CLI_VALIDATION_STATUSES)
-    parser.add_argument("--validation-note")
+    parser.add_argument(
+        "--validation-note",
+        help="Required waiver reason with --full-suite waived or --ci waived. Omit otherwise.",
+    )
     args = parser.parse_args(argv)
     replies = json.loads(args.replies)
     if not isinstance(replies, list):
@@ -2821,7 +2824,11 @@ def _render_worker(state, *, state_dir):
         write_text(_review_command(state["public_id"], "--convergence-decision", "|".join(choice.lower() for choice in choices), state_dir=state_dir))
     else:
         if action.get("after") == "PR create/update":
-            write_text("Push the reviewed commit and create or update the PR. Record the outcome with --github-result after review.")
+            write_text(
+                "For PR work, push the reviewed commit, create or update the PR, and run GitHub review. "
+                "Record the outcome with --github-result. For assigned local-only work with no remote or PR, "
+                "skip GitHub review and ask the caller to approve any GitHub and hosted CI waivers."
+            )
         next_command = action.get("next")
         if next_command:
             write_text(_review_command(state["public_id"], "--show-findings", state_dir=state_dir))

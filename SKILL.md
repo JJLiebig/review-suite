@@ -16,9 +16,10 @@ Use a Python 3.14.7+ interpreter and resolve paths relative to this `SKILL.md`:
 | GitHub review | `plugins/review-suite/skills/review-github/SKILL.md` | `plugins/review-suite/scripts/review.py` |
 
 Read the matching workflow and use the installed scripts. For ordinary local
-review, start once and reply in one batch to the findings printed in the
-output. The [review workflow](plugins/review-suite/skills/review/SKILL.md)
-shows both commands and the validation flags.
+review, follow the two commands in the
+[review workflow](plugins/review-suite/skills/review/SKILL.md) and the next
+action printed by the launcher. `done: accepted <7-char sha>` is enough for
+worker handoff.
 
 In the workflows, `<review-suite-plugin-root>` is the installed
 `plugins/review-suite/` directory or marketplace plugin root. The default
