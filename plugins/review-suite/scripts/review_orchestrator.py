@@ -3280,8 +3280,6 @@ def main() -> int:
             state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
             if not (args.restart_mode or has_restart_brief):
                 _require_current_cycle(state)
-            if state.get("base_interaction_pending") and state["stage"] not in conversation.STAGES and not _has_id_action(args):
-                return _render_worker(state, state_dir=state_dir)
             if args.decide:
                 record = conversation.current_round(state) if state["stage"] == "deadlock" else None
                 if record is None:
@@ -3350,14 +3348,15 @@ def main() -> int:
                 saved = _save_and_mirror(state_dir, state)
                 _render(saved, state_dir=state_dir)
                 return 0
-            with quiet_review_progress():
-                return _render_worker(_drive_review(state, state_dir=state_dir), state_dir=state_dir)
-        state = _create_or_resume_cycle(args=args, state_dir=state_dir)
-        state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
-        state = _advance_without_decision(state, state_dir=state_dir)
-        saved = _save_and_mirror(state_dir, state)
-        _render(saved, state_dir=state_dir)
-        return 0
+        else:
+            state = _create_or_resume_cycle(args=args, state_dir=state_dir)
+            state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
+            if not state.get("public_id"):
+                state = save_cycle(state_dir, state)
+        if state.get("base_interaction_pending") and state["stage"] not in conversation.STAGES:
+            return _render_worker(state, state_dir=state_dir)
+        with quiet_review_progress():
+            return _render_worker(_drive_review(state, state_dir=state_dir), state_dir=state_dir)
     except (ValueError, OSError) as exc:
         status = "usage_error" if isinstance(exc, ValueError) else "error"
         if args is not None and args.json and args.show_status:

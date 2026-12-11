@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -179,8 +181,16 @@ def flow(monkeypatch, tmp_path, capsys):
             assert review.main() == 0
             return capsys.readouterr().out
 
+    def run_command(command):
+        _, _, *args = shlex.split(command)
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", ["review.py", *args])
+            assert launcher.main() == 0
+        return capsys.readouterr().out
+
     return {
         "repo": repo,
+        "run_command": run_command,
         "responses": responses,
         "rounds": rounds,
         "cli": cli,
@@ -229,6 +239,35 @@ def test_bare_id_runs_clean_base_deslop_and_signoff_in_one_call(flow, monkeypatc
     assert "Push the reviewed commit and create or update the PR." in prerequisite
     assert "--github-result" in prerequisite
     assert command.endswith(f"--id {REVIEW_ID} --github-review")
+    assert [step["step_name"] for step in flow["rounds"]] == ["base-signoff", "deslop", "final-signoff"]
+
+
+@pytest.mark.orchestrator_cli
+@pytest.mark.parametrize("has_findings", [False, True])
+def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_findings):
+    flow["responses"].extend([[[FINDING] if has_findings else [], []], [[]], [[]]])
+    start_command = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
+    assert "--id" not in start_command
+    run_command = flow["run_command"]
+    output = run_command(start_command)
+
+    if has_findings:
+        finding, reply_command = output.splitlines()
+        assert finding == "#1 P1 app.txt:1 — The result is incorrect."
+        public_id = re.search(r"reply --id (rvw_[a-z0-9]+)", reply_command)[1]
+        assert len(flow["rounds"]) == 1
+        assert run_command(start_command) == output
+        assert len(flow["rounds"]) == 1
+        flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "withdraw"]]}
+        payload = '[[1,"rejected","Outside deployment"]]'
+        output = run_command(reply_command.replace("JSON_ARRAY", shlex.quote(payload)))
+
+    prerequisite, command = output.splitlines()
+    assert "Push the reviewed commit and create or update the PR." in prerequisite
+    assert "--github-result" in prerequisite
+    handoff_id = re.search(r"--id (rvw_[a-z0-9]+) --github-review$", command)[1]
+    if has_findings:
+        assert handoff_id == public_id
     assert [step["step_name"] for step in flow["rounds"]] == ["base-signoff", "deslop", "final-signoff"]
 
 

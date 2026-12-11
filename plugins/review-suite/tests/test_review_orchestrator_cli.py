@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -90,15 +91,39 @@ def _run_review(
         sys, "argv", ["review.py", *_without_state_dir_args(monkeypatch, args)]
     )
 
-    exit_code = review.main()
-    if exit_code == 0 and not emitted and "--id" in args:
-        state_dir, state = review._load_cycle_and_state_dir(
-            Path(review.default_state_dir()), args[args.index("--id") + 1]
-        )
-        review._show_status(state, state_dir=state_dir)
+    output: list[str] = []
+    write_text = review.write_text
+
+    def capture(text, **kwargs):
+        output.append(str(text))
+        write_text(text, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review, "write_text", capture)
+        exit_code = review.main()
+    if exit_code == 0 and not emitted:
+        state_dir = Path(review.default_state_dir())
+        if "--id" in args:
+            public_id = args[args.index("--id") + 1]
+        elif match := re.search(r"--id (rvw_[a-z0-9]+)", "\n".join(output)):
+            public_id = match[1]
+        else:
+            # Accepted output only prints the short commit SHA.
+            (path,) = orchestrator_store.cycles_dir(state_dir).glob("*.json")
+            public_id = json.loads(path.read_text(encoding="utf-8"))["public_id"]
+        review._show_status(orchestrator_store.load_cycle_by_public_id(state_dir, public_id), state_dir=state_dir)
 
     assert len(emitted) == 1
     return exit_code, emitted[0]
+
+
+def _prepare_review_step(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> str:
+    """Arrange an intermediate checkpoint for recovery and continuation tests."""
+    parsed = review.build_parser().parse_args(_without_state_dir_args(monkeypatch, args))
+    state_dir = Path(review.default_state_dir())
+    state = review._create_or_resume_cycle(args=parsed, state_dir=state_dir)
+    state = review._advance_without_decision(state, state_dir=state_dir)
+    return review.save_cycle(state_dir, state)["public_id"]
 
 
 def test_main_emits_structured_runtime_error_for_artifact_cleanup(
@@ -340,7 +365,7 @@ def test_repo_no_arena_preference_handles_spaces_and_can_be_cleared(
     )
     state = _cycle_payload(state_dir, str(created["review"]))
     assert all(step["kind"] != "arena" for step in state["review_plan"]["steps"])
-    assert len(review_calls) == 1
+    assert [call["step_name"] for call in review_calls] == ["base-signoff", "final-signoff"]
 
     _, cleared = _run_review(monkeypatch, ["--clear-no-arena", "--cd", str(repo)])
     assert cleared["arena"] == "global-default"
@@ -390,7 +415,7 @@ def test_no_arena_skips_arena_for_one_cycle_without_setting_repo_preference(
     state = _cycle_payload(state_dir, str(created["review"]))
     assert all(step["kind"] != "arena" for step in state["review_plan"]["steps"])
     assert state["arena_disabled"] == "cli"
-    assert len(review_calls) == 1
+    assert [call["step_name"] for call in review_calls] == ["base-signoff", "final-signoff"]
     assert not review._repo_has_no_arena(repo)
 
 
@@ -1507,7 +1532,9 @@ def test_skip_deslop_does_not_resume_same_head_sidecar_cycle(
     )
 
     assert sidecar["review"] != skipped["review"]
-    assert len(review_calls) == 2
+    assert [call["step_name"] for call in review_calls] == [
+        "broad-discovery", "base-signoff", "deslop", "broad-discovery", "base-signoff",
+    ]
     assert len(list((state_dir / "orchestrator" / "cycles").glob("*.json"))) == 2
     assert not _cycle_payload(state_dir, str(sidecar["review"])).get("skip_deslop")
     assert _cycle_payload(state_dir, str(skipped["review"]))["skip_deslop"]
@@ -1524,32 +1551,11 @@ def test_id_auto_records_structured_clean_and_runs_next_step(
     _git(repo, "checkout", "-b", "feature/auto-clean")
     _commit_file(repo, "app.txt", "feature\n", "feature")
 
-    _, created = _run_review(
-        monkeypatch,
-        [
-            "--mode",
-            "base",
-            "--cd",
-            str(repo),
-            "--base",
-            "main",
-            "--state-dir",
-            str(state_dir),
-        ],
-    )
-    public_id = str(created["review"])
-    state = _cycle_payload(state_dir, public_id)
-    assert len(review_calls) == 1
-    assert state["rounds"][0]["command"] == "clean"
-    assert state["pending_action"] == {
-        "kind": "run-review-step",
-        "step_index": 1,
-        "step": "deslop",
-        "step_kind": "deslop",
-    }
-
+    public_id = "rvw_autoclean"
     exit_code, final = _run_review(
-        monkeypatch, ["--id", public_id, "--state-dir", str(state_dir)]
+        monkeypatch,
+        ["--id", public_id, "--mode", "base", "--cd", str(repo), "--base", "main",
+         "--state-dir", str(state_dir)],
     )
 
     assert exit_code == 0
@@ -1838,8 +1844,7 @@ def test_id_collects_running_round_without_spawning_duplicate(
         "--state-dir",
         str(state_dir),
     ]
-    _, created = _run_review(monkeypatch, args)
-    public_id = str(created["review"])
+    public_id = _prepare_review_step(monkeypatch, args)
 
     state = _cycle_payload(state_dir, public_id)
     round_id = str(state["rounds"][0]["round_id"])
@@ -1897,7 +1902,7 @@ def test_restart_brief_supersedes_invalid_cycle_with_fresh_same_mode_ladder(
     _git(repo, "checkout", "-b", "feature/restart-brief")
     _commit_file(repo, "app.txt", "feature\n", "feature")
 
-    _, created = _run_review(
+    old_id = _prepare_review_step(
         monkeypatch,
         [
             "--mode",
@@ -1912,7 +1917,6 @@ def test_restart_brief_supersedes_invalid_cycle_with_fresh_same_mode_ladder(
             str(state_dir),
         ],
     )
-    old_id = str(created["review"])
     _run_review(
         monkeypatch,
         [
@@ -2678,7 +2682,7 @@ def test_mode_rerun_allows_non_overlapping_merge_base_drift_without_rerunning_de
     _git(repo, "checkout", "-b", "feature/base-drift")
     original_head = _commit_file(repo, "src/app.txt", "feature\n", "feature")
 
-    _, created = _run_review(
+    public_id = _prepare_review_step(
         monkeypatch,
         [
             "--mode",
@@ -2691,7 +2695,6 @@ def test_mode_rerun_allows_non_overlapping_merge_base_drift_without_rerunning_de
             str(state_dir),
         ],
     )
-    public_id = str(created["review"])
 
     _git(repo, "checkout", "main")
     current_base = _commit_file(repo, "docs/notes.md", "main notes\n", "main moves")
@@ -2716,7 +2719,9 @@ def test_mode_rerun_allows_non_overlapping_merge_base_drift_without_rerunning_de
 
     assert exit_code == 0
     assert resumed["review"] == public_id
-    assert len(review_calls) == 2
+    assert [call["step_name"] for call in review_calls] == [
+        "broad-discovery", "base-signoff", "deslop",
+    ]
     assert len(list((state_dir / "orchestrator" / "cycles").glob("*.json"))) == 1
     state = _cycle_payload(state_dir, public_id)
     assert state["identity"]["head"] == rebased_head
@@ -2739,7 +2744,7 @@ def test_mode_rerun_after_non_equivalent_base_drift_starts_fresh_cycle(
     _git(repo, "checkout", "-b", "feature/base-drift-edit")
     _commit_file(repo, "src/app.txt", "feature\n", "feature")
 
-    _, created = _run_review(
+    old_id = _prepare_review_step(
         monkeypatch,
         [
             "--mode",
@@ -2752,7 +2757,6 @@ def test_mode_rerun_after_non_equivalent_base_drift_starts_fresh_cycle(
             str(state_dir),
         ],
     )
-    old_id = str(created["review"])
 
     _git(repo, "checkout", "main")
     _commit_file(repo, "docs/notes.md", "main notes\n", "main moves")
@@ -2796,7 +2800,7 @@ def test_mode_rerun_after_initial_review_commit_reuses_cycle(
     _git(repo, "checkout", "-b", "feature/deslop-new-commit")
     _commit_file(repo, "app.txt", "feature\n", "feature")
 
-    _, created = _run_review(
+    old_id = _prepare_review_step(
         monkeypatch,
         [
             "--mode",
@@ -2809,7 +2813,6 @@ def test_mode_rerun_after_initial_review_commit_reuses_cycle(
             str(state_dir),
         ],
     )
-    old_id = str(created["review"])
     new_head = _commit_file(repo, "app.txt", "feature\nnew work\n", "continue feature")
 
     exit_code, fresh = _run_review(
@@ -2830,7 +2833,9 @@ def test_mode_rerun_after_initial_review_commit_reuses_cycle(
     assert fresh["review"] == old_id
     state = _cycle_payload(state_dir, old_id)
     assert state["identity"]["head"] == new_head
-    assert len(review_calls) == 2
+    assert [call["step_name"] for call in review_calls] == [
+        "broad-discovery", "base-signoff", "deslop",
+    ]
     assert state["rounds"][-1]["reviewed_head"] == new_head
     assert len(list((state_dir / "orchestrator" / "cycles").glob("*.json"))) == 1
 
