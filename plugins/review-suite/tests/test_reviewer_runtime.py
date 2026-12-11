@@ -164,3 +164,20 @@ def test_claude_subscription_preflight_reports_unavailability(tmp_path, monkeypa
             reasoning_effort="low", prompt="Review.", base="main",
         )
     assert exc.value.result["backend_error"] == "unavailable"
+
+
+def test_missing_provider_executable_is_an_adapter_error(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setattr(reviewer_runtime, "_launch", lambda *args: (["opencode"], None, None))
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("opencode")
+
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", missing)
+    with pytest.raises(reviewer_runtime.ReviewerTurnError, match="opencode CLI executable was not found") as exc:
+        reviewer_runtime.run_reviewer_turn(
+            slot_dir=tmp_path / "slot", review_root=root, model="opencode::opencode-go/glm-5.4",
+            reasoning_effort="low", prompt="Review.",
+        )
+    assert exc.value.result["backend_error"] == "adapter"

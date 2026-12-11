@@ -224,8 +224,12 @@ def test_codex_unsupported_model_blocks_configured_variant(tmp_path):
     assert collected["grade_block_reason"] == "selected_model_not_supported"
 
 
-def test_capacity_retry_reads_provider_error_when_wrapper_was_interrupted(tmp_path, monkeypatch):
-    error = {"type": "error", "error": {"name": "APIError", "data": {"message": "429 Too Many Requests"}}}
+@pytest.mark.parametrize(("model", "error"), [
+    ("opencode::opencode-go/glm-5.4",
+     {"type": "error", "error": {"name": "APIError", "data": {"message": "429 Too Many Requests"}}}),
+    ("gpt-6.2-sol", {"type": "turn.failed", "error": {"message": "Selected model is at capacity."}}),
+])
+def test_capacity_retry_reads_provider_error_when_wrapper_was_interrupted(tmp_path, monkeypatch, model, error):
     (tmp_path / "stdout.json").write_text(json.dumps(error))
     run = {"slot": "alpha", "variant_id": "open", "reviewer_slot_dir": str(tmp_path.parent),
            "reviewer_turn_dir": str(tmp_path), "stdout_path": str(tmp_path / "empty-wrapper"),
@@ -240,8 +244,26 @@ def test_capacity_retry_reads_provider_error_when_wrapper_was_interrupted(tmp_pa
 
     monkeypatch.setattr(local, "_launch_reviewer_process", replace_child)
     kwargs = dict(round_payload={"runs": [run]}, run=run, state_dir=tmp_path, review_cwd=tmp_path,
-                  indexed={"open": {"model": "opencode::opencode-go/glm-5.4"}})
+                  indexed={"open": {"model": model}})
     assert local._maybe_retry_capacity_run(**kwargs)
     assert not local._maybe_retry_capacity_run(**kwargs)
     assert len(launches) == 1
     assert "transport_stalled" not in launches[0]
+
+
+@pytest.mark.parametrize(("result", "reason", "eligible"), [
+    ({"missing_receipt": True, "session_id": "native"}, "missing_reviewer_output", True),
+    ({"backend_error": "adapter", "preflight": True}, "review_tooling_failure", False),
+])
+def test_arena_only_marks_provider_missing_output_for_cooldown(tmp_path, result, reason, eligible):
+    stdout = tmp_path / "wrapper.json"
+    stdout.write_text(json.dumps({**result, "error": "Specific diagnostic"}))
+    collected = local._collect_completed_run_from_artifacts(
+        item={"slot": "alpha", "variant_id": "open", "reviewer_slot_dir": str(tmp_path.parent),
+              "reviewer_turn_dir": str(tmp_path), "stdout_path": str(stdout)},
+        indexed={"open": {"model": "opencode::opencode-go/glm-5.4", "reasoning_effort": "low"}},
+        sqlite_path=tmp_path / "unused.sqlite", review_cwd=tmp_path,
+    )
+    assert collected["grade_block_reason"] == reason
+    assert collected["cooldown_eligible"] is eligible
+    assert collected["status_summary"] == "Specific diagnostic"

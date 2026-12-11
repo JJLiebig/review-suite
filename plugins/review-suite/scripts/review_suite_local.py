@@ -3420,7 +3420,7 @@ def _classify_review_result(
         in (rollout_error or "").lower()
     )
     capacity = _capacity_interruption_detected(
-        stderr_text=stderr_text, reviewer_output=output
+        stderr_text=f"{stderr_text}\n{rollout_error or ''}", reviewer_output=output
     )
     interrupted = _review_interrupted_detected(
         stderr_text=stderr_text, reviewer_output=output
@@ -4128,7 +4128,8 @@ def _collect_completed_run_from_artifacts(
             stderr = _stderr_text_for_run(item)
             classification = classify_review_capture(
                 reviewer_output="", stderr_text=stderr,
-                session_id=None, thread_id=None, timed_out=timed_out,
+                session_id=result.get("session_id") if result.get("missing_receipt") else None,
+                thread_id=None, timed_out=timed_out,
                 transport_stalled=transport_stalled, backend_error=result.get("backend_error"),
                 claude_error=variant["model"].startswith(CLAUDE_MODEL_PREFIX),
                 rollout_error=result.get("rollout_error") or stderr,
@@ -4139,8 +4140,11 @@ def _collect_completed_run_from_artifacts(
                     status_summary=result["error"] if isinstance(result.get("error"), str)
                     else "Reviewer did not complete a findings submission.",
                 )
-            elif result.get("preflight"):
+            elif result.get("preflight") or result.get("missing_receipt"):
                 classification["status_summary"] = result["error"]
+            run["cooldown_eligible"] = bool(
+                result.get("missing_receipt") and variant["model"].startswith((CLAUDE_MODEL_PREFIX, OPENCODE_MODEL_PREFIX))
+            )
             run.update(classification)
             return run
         backend, _ = split_review_backend_model(variant["model"])
@@ -4187,6 +4191,7 @@ def _maybe_retry_capacity_run(
         summary = _classify_review_result(
             reviewer_output="", stderr_text=_stderr_text_for_run(run) if result.get("error") else "",
             session_id=None, thread_id=None, backend_error=result.get("backend_error"),
+            rollout_error=result.get("rollout_error") or "",
         )
     else:
         summary = _summarize_live_run(run)

@@ -122,7 +122,11 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         env = windows_wsl_codex_child_env(root, allow_unsafe_windows_wsl_fallback)
     elif backend == "claude":
         env = {key: value for key, value in os.environ.items() if key not in CLAUDE_AUTH_ENV}
-        if not has_claude_subscription("claude", root, env):
+        try:
+            signed_in = has_claude_subscription("claude", root, env)
+        except FileNotFoundError as exc:
+            raise _missing_executable(backend, turn) from exc
+        if not signed_in:
             raise ReviewerTurnError(
                 "Claude Code subscription login is required",
                 {"turn_dir": str(turn), "backend_error": "unavailable", "preflight": True},
@@ -221,10 +225,13 @@ def run_reviewer_turn(
     cwd = effective_execution_cwd(root, allow_unsafe_windows_wsl_fallback) if backend == "codex" else root
     stdout_path, stderr_path = turn / "stdout.json", turn / "stderr.txt"
     with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
-        proc = subprocess.run(
-            command, cwd=cwd, env=env, input=prompt, stdout=stdout, stderr=stderr,
-            encoding="utf-8", errors="replace", timeout=7200, check=False,
-        )
+        try:
+            proc = subprocess.run(
+                command, cwd=cwd, env=env, input=prompt, stdout=stdout, stderr=stderr,
+                encoding="utf-8", errors="replace", timeout=7200, check=False,
+            )
+        except FileNotFoundError as exc:
+            raise _missing_executable(backend, turn) from exc
     turn_result = read_reviewer_turn_artifacts(turn, model_spec, proc.returncode)
     reported = turn_result["session_id"]
     if backend == "opencode" and reported and (not session_id or reported == session_id):
@@ -239,9 +246,17 @@ def run_reviewer_turn(
         raise ReviewerTurnError(f"{backend} reviewer turn failed or lost its session", turn_result)
     required = "resolve" if confirmation is not None else "file"
     if required not in turn_result["submissions"]:
+        turn_result["missing_receipt"] = True
         raise ReviewerTurnError(f"{backend} did not submit required findings {required} records", turn_result)
     turn_result["turn_dir"] = turn
     return turn_result
+
+
+def _missing_executable(backend: str, turn: Path) -> ReviewerTurnError:
+    return ReviewerTurnError(
+        f"The {backend} CLI executable was not found. Install it or correct PATH before retrying.",
+        {"turn_dir": str(turn), "backend_error": "adapter", "preflight": True},
+    )
 
 
 def _reviewer_slot(slot_dir: Path, review_root: Path) -> Path:
