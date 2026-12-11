@@ -236,7 +236,14 @@ def respond(turn: Path, request: dict) -> dict:
         return {}
     context = turn / "confirmation.json"
     if method == "tools/list":
-        tools = [("file", "File one array of findings. Pass [] in records if clean.", FILE_RECORD_SCHEMA)]
+        tools = [(
+            "file",
+            "Finish reviewing, then submit one complete records array of every actionable P0–P3 finding "
+            "(new regressions only during resolution) before final output. "
+            "Do not leave actionable findings only in prose. Pass [] if clean; omit non-blocking scope questions. "
+            "A successful filing is final; if rejected as invalid, correct and resubmit the full array.",
+            FILE_RECORD_SCHEMA,
+        )]
         if context.exists():
             tools.append(("resolve", RESOLVE_RECORDS_DESCRIPTION, RESOLVE_RECORD_SCHEMA))
         submission_tools = [

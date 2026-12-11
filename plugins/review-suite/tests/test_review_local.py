@@ -106,10 +106,12 @@ def test_correctness_finding_tool_prompt_keeps_scope_questions_out_of_findings()
     command = "review.py findings file --id rvw_test1234"
     prompt = build_base_instructions("commit `abc123`", findings_command=command)
 
-    assert f"call `{command}` once with a single array" in prompt
+    assert f"Finish reviewing, then call `{command}` with one complete array of every actionable P0–P3 finding before final output" in prompt
+    assert "Do not leave actionable findings only in prose" in prompt
     assert "`severity`, `path`, `line`, and `text`" in prompt
     assert "Pass an empty array when there are no findings" in prompt
     assert "Keep non-blocking scope questions out of the array" in prompt
+    assert "A successful filing is final; if rejected as invalid, correct and resubmit the full array" in prompt
     assert "Review result:" not in prompt
 
 

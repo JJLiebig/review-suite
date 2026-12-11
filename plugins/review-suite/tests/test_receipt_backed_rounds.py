@@ -71,6 +71,8 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
 
     def fake_provider(command, *, input, **kwargs):
         assert input.count("mcp__findings__file") == 1
+        assert "one complete array of every actionable P0–P3 finding before final output" in input
+        assert "Do not leave actionable findings only in prose" in input
         assert "Use seven-character Git commit references in finding text." in input
         assert "Review result:" not in input
         assert f"commit range `{base[:7]}..{head[:7]}`" in input

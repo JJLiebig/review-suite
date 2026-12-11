@@ -61,11 +61,13 @@ TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS = (
 
 def findings_file_instruction(command: str) -> str:
     return (
-        f"At the end of the review, call `{command}` once with a single array of findings. "
+        f"Finish reviewing, then call `{command}` with one complete array of every actionable P0–P3 finding before final output. "
+        "Do not leave actionable findings only in prose. "
         "Each item is an object with `severity`, `path`, `line`, and `text`. "
         "Use P0, P1, P2, or P3 for severity, a file path, and a positive integer line number. "
         "Pass an empty array when there are no findings. "
-        "Keep non-blocking scope questions out of the array."
+        "Keep non-blocking scope questions out of the array. "
+        "A successful filing is final; if rejected as invalid, correct and resubmit the full array."
     )
 
 

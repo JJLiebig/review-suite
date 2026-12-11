@@ -71,6 +71,12 @@ def test_published_tools_describe_the_records_for_each_turn(tmp_path):
     assert read_tool["name"] == "github_read"
     assert read_tool["inputSchema"]["required"] == ["operation", "number"]
     assert file_tool["name"] == "file"
+    description = file_tool["description"]
+    assert "Finish reviewing, then submit one complete records array of every actionable P0–P3 finding" in description
+    assert "before final output" in description
+    assert "Do not leave actionable findings only in prose" in description
+    assert "Pass [] if clean; omit non-blocking scope questions" in description
+    assert "A successful filing is final; if rejected as invalid, correct and resubmit the full array" in description
     schema = file_tool["inputSchema"]
     assert schema["required"] == ["records"]
     record_schema = schema["properties"]["records"]["items"]
@@ -79,7 +85,8 @@ def test_published_tools_describe_the_records_for_each_turn(tmp_path):
     assert record_schema["properties"]["line"]["minimum"] == 1
 
     (tmp_path / "confirmation.json").touch()
-    _, _, resolve_tool = respond(tmp_path, request)["tools"]
+    _, confirmation_file_tool, resolve_tool = respond(tmp_path, request)["tools"]
+    assert "new regressions only during resolution" in confirmation_file_tool["description"]
     assert resolve_tool["name"] == "resolve"
     assert resolve_tool["inputSchema"]["properties"]["records"]["items"]["type"] == "array"
     for example in ('[[7, "addressed"]]', '[[7, "withdraw"]]', '[[7, "maintain", "reason"]]'):
@@ -437,6 +444,8 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
         assert all("unrelated" not in path.read_text() for path in files)
         assert all(str(path) in kwargs["input"] for path in files)
         assert kwargs["input"].count(global_rules) == (0 if session_id else 1)
+        assert "one complete array of every actionable P0–P3 finding before final output" in kwargs["input"]
+        assert "Do not leave actionable findings only in prose" in kwargs["input"]
         if backend == "opencode":
             assert ("--session" in command) == bool(session_id)
             assert all(command[command.index(str(path)) - 1] == "--file" for path in files)
