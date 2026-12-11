@@ -73,6 +73,7 @@ from review_suite_core.cycle_status import (
     public_cycle_status,
     recorded_acceptance,
     recorded_cycle_status,
+    uses_legacy_workflow,
 )
 from review_suite_core.orchestrator_runner import run_one_expensive_step
 from review_suite_core.orchestrator_state import (
@@ -1181,7 +1182,7 @@ def _show_recorded_status(state: dict[str, Any], *, state_dir: Path, as_json: bo
         write_text(json.dumps(public_cycle_status(payload, state), sort_keys=True))
     else:
         action = _action_payload(state, state_dir=state_dir, summary=payload, recorded=True)
-        legacy_restart = legacy_restart_required(state, payload)
+        legacy_restart = legacy_restart_required(state)
         if not legacy_restart:
             payload["next_action"] = conversation_next_action(state) or _next_action_label(payload, action)
         if action and (payload["review_ladder"] != "invalidated" or legacy_restart):
@@ -2561,14 +2562,11 @@ def _action_payload(
     public_id = str(state.get("public_id") or "").strip()
     action: dict[str, Any] | None = None
     stage = state.get("stage")
-    if state.get("schema_version") != ORCHESTRATOR_STATE_SCHEMA_VERSION:
-        if summary is None:
-            summary = review_ladder_summary(state, current_head=_identity_head(state))
-        if legacy_restart_required(state, summary):
-            return {
-                "cmd": _review_command(public_id, *LEGACY_RESTART_ARGS, state_dir=state_dir),
-                "note": LEGACY_RESTART_NOTE,
-            }
+    if legacy_restart_required(state):
+        return {
+            "cmd": _review_command(public_id, *LEGACY_RESTART_ARGS, state_dir=state_dir),
+            "note": LEGACY_RESTART_NOTE,
+        }
     if stage in {"convergence_pause", "convergence-decided"}:
         if convergence_restart_decision(state):
             return {
@@ -2661,12 +2659,12 @@ def _render_worker(state, *, state_dir):
     refresh_git_reads()
     stage = state["stage"]
     head = _identity_head(state)
-    summary = review_ladder_summary(state, current_head=head)
-    if summary["done"] and head and _current_cycle_identity_if_compatible(state):
+    legacy = uses_legacy_workflow(state)
+    summary = review_ladder_summary(state, current_head=head, recorded=legacy)
+    if summary["done"] and (legacy or (head and _current_cycle_identity_if_compatible(state))):
         write_text(f"done: accepted {summary['accepted_head'][:7]}")
         return 0
-    current_workflow = state.get("schema_version") == ORCHESTRATOR_STATE_SCHEMA_VERSION
-    if current_workflow and stage in {"awaiting_reply", "deadlock", "fast_cap"}:
+    if not legacy and stage in {"awaiting_reply", "deadlock", "fast_cap"}:
         lines = comments.render_findings_list(
             state["comments"], round_id=conversation.current_round(state)["round_id"],
             include_replied=stage == "fast_cap",
@@ -2677,7 +2675,7 @@ def _render_worker(state, *, state_dir):
     action = _action_payload(state, state_dir=state_dir, summary=summary) or {
         "cmd": _review_command(state["public_id"], "--show-status", state_dir=state_dir),
     }
-    if current_workflow and stage == "ready" and conversation.current_round(state).get("confirmation_failed"):
+    if not legacy and stage == "ready" and conversation.current_round(state).get("confirmation_failed"):
         write_text("Reviewer confirmation failed. Retry this review to recover.")
     if choices := action.get("choices"):
         write_text("Caller decision required.")
@@ -3142,7 +3140,7 @@ def main() -> int:
                 return _show_findings(state, state_dir=state_dir)
             if args.show_status:
                 return _show_recorded_status(state, state_dir=state_dir, as_json=bool(args.json))
-            if state.get("schema_version") != ORCHESTRATOR_STATE_SCHEMA_VERSION and not _has_id_action(args):
+            if uses_legacy_workflow(state) and not _has_id_action(args):
                 return _render_worker(state, state_dir=state_dir)
             state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
             if not (args.restart_mode or has_restart_brief):

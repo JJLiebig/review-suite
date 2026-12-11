@@ -29,6 +29,7 @@ from review_suite_core.cycle_status import (
     legacy_restart_required,
     review_status_details,
     route_convergence,
+    uses_legacy_workflow,
 )
 from review_suite_core.orchestrator_profiles import MODE_STRICTNESS_ORDER
 from review_suite_core.orchestrator_state import (
@@ -317,7 +318,7 @@ def _orchestrator_action(
     stage = str(state.get("stage") or "").strip()
     if summary is None:
         summary = review_ladder_summary(state, current_head=current_head)
-    if legacy_restart_required(state, summary):
+    if legacy_restart_required(state):
         return {
             "cmd": _review_command(public_id, extra=LEGACY_RESTART_ARGS),
             "note": LEGACY_RESTART_NOTE,
@@ -402,9 +403,13 @@ def _orchestrator_status_override(
         if not str(state.get("public_id") or "").strip():
             continue
         summary = review_ladder_summary(state, current_head=current_head)
+        if uses_legacy_workflow(state):
+            recorded = review_ladder_summary(state, recorded=True)
+            if recorded["done"] and (not summary["done"] or recorded["accepted_head"] != current_head):
+                continue
         if (
             summary["review_ladder"] == "invalidated"
-            and not legacy_restart_required(state, summary)
+            and not legacy_restart_required(state)
             and not green_review_head_change_summary(state, summary=summary, include_paths=False)
         ):
             continue
@@ -436,14 +441,17 @@ def _orchestrator_status_override(
         "accepted_findings_heads"
     ):
         payload["convergence"] = convergence
-    legacy_restart = legacy_restart_required(state, summary)
+    legacy_restart = legacy_restart_required(state)
     if not legacy_restart:
         summary = green_review_head_change_summary(state, summary=summary) or summary
     action = _orchestrator_action(
         state, public_id, state_dir=state_dir, current_head=current_head, summary=summary,
     )
     payload.update(summary)
-    if legacy_restart:
+    if legacy_restart and has_worktree_changes(review_cwd):
+        payload["next_action"] = "commit_or_stash"
+        action = {"note": "Commit intended changes or stash unrelated changes before continuing this review."}
+    elif legacy_restart:
         payload["next_action"] = "restart_brief"
     elif convergence.get("status") != "ACTIVE":
         route_convergence(payload, convergence, state=state)

@@ -839,7 +839,7 @@ def public_cycle_status(payload: dict[str, Any], state: dict[str, Any]) -> dict[
         if key in payload:
             public[key] = payload[key]
     convergence = convergence_summary(state)
-    if convergence["status"] != "ACTIVE" and not legacy_restart_required(state, payload):
+    if convergence["status"] != "ACTIVE" and not legacy_restart_required(state):
         route_convergence(public, convergence, state=state)
     return public
 
@@ -873,16 +873,20 @@ def conversation_next_action(state: dict[str, Any]) -> str | None:
     return CONVERSATION_ACTIONS.get(conversation_status(state))
 
 
-def legacy_restart_required(state: dict[str, Any], summary: dict[str, Any]) -> bool:
+def uses_legacy_workflow(state: dict[str, Any]) -> bool:
+    return state.get("schema_version", ORCHESTRATOR_STATE_SCHEMA_VERSION) != ORCHESTRATOR_STATE_SCHEMA_VERSION
+
+
+def legacy_restart_required(state: dict[str, Any]) -> bool:
     return (
-        state.get("schema_version", ORCHESTRATOR_STATE_SCHEMA_VERSION) != ORCHESTRATOR_STATE_SCHEMA_VERSION
-        and not summary["done"]
+        uses_legacy_workflow(state)
         and state.get("stage") not in {"aborted", "dismissed"}
+        and not review_ladder_summary(state, recorded=True)["done"]
     )
 
 
 def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str:
-    if legacy_restart_required(state, summary):
+    if legacy_restart_required(state):
         return "restart_brief"
     if state.get("stage") in {"aborted", "dismissed"}:
         return "continue" if (state.get("superseded_by") or {}).get("review") else "none"
@@ -906,7 +910,7 @@ def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str
 
 def recorded_cycle_status(state: dict[str, Any], *, state_dir: Path) -> dict[str, Any]:
     summary = review_ladder_summary(state, recorded=True)
-    if not legacy_restart_required(state, summary):
+    if not legacy_restart_required(state):
         summary = green_review_head_change_summary(state, summary=summary, include_paths=False) or summary
     payload = cycle_status_fields(state, state_dir=state_dir)
     payload.update(summary)

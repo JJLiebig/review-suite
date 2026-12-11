@@ -1826,6 +1826,14 @@ def test_legacy_review_routes_to_linked_restart(
         assert json.loads(recorded)["accepted_head"] == head
         assert json.loads(recorded)["done"]
         assert "next_action: none" in by_id and "next_action: none" in branch
+        _commit_file(repo, "app.txt", "follow-up\n", "new change after acceptance")
+        worker_code, worker = cli("--id", public_id)
+        assert (worker_code, worker.strip()) == (0, f"done: accepted {head[:7]}")
+        _, branch = cli("--status", "--cd", str(repo), "--base", "main")
+        assert "--restart-brief" not in branch
+        _, recorded = cli("--id", public_id, "--show-status", "--json")
+        assert json.loads(recorded)["accepted_head"] == head
+        assert json.loads(recorded)["done"]
         return
 
     command = next(
@@ -1833,6 +1841,12 @@ def test_legacy_review_routes_to_linked_restart(
         "",
     )
     if stage == "review-green":
+        _commit_file(repo, "app.txt", "follow-up\n", "new change while CI is pending")
+        scratch = repo / "scratch.txt"
+        scratch.write_text("uncommitted\n", encoding="utf-8")
+        _, dirty_branch = cli("--status", "--cd", str(repo), "--base", "main")
+        scratch.unlink()
+        _, clean_branch = cli("--status", "--cd", str(repo), "--base", "main")
         if command:
             _, flags = command.split(" --id ", 1)
             restart = ["--id", *shlex.split(flags)]
@@ -1853,6 +1867,9 @@ def test_legacy_review_routes_to_linked_restart(
         assert "#1 P1" in successor
         assert "Concrete regression." in successor
         assert f"reply --id {replacement_id}" in successor
+        assert "next_action: commit_or_stash" in dirty_branch
+        assert "--restart-brief" not in dirty_branch
+        assert command and command in clean_branch
 
     assert worker_code == 0
     assert command and command in by_id and command in branch
