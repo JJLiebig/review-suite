@@ -238,14 +238,15 @@ def test_combined_round_waits_and_only_comment_bearing_slot_resumes(flow):
 def test_grouped_cross_slot_fix_is_atomic_and_findings_keep_independent_ids(flow):
     cli = flow["cli"]
     flow["responses"].extend([
-        [[{**FINDING, "path": "z.py"}, {**FINDING, "line": 10}],
-         [{**FINDING, "path": "./app.txt"}, {**FINDING, "text": "A different defect."}]],
+        [[{**FINDING, "path": "aaa.py"}, {**FINDING, "line": 10}],
+         [{**FINDING, "path": str(flow["repo"] / FINDING["path"])},
+          {**FINDING, "text": "A different defect."}]],
         [[], []],
     ])
     flow["start"]()
     listed = cli("findings", "list")
     assert [line.split()[0] for line in listed.splitlines() if line.startswith("#")] == [
-        "#3", "#4", "#2", "#1",
+        "#1", "#3", "#4", "#2",
     ]
     assert "#4 P1 app.txt:1 — A different defect." in listed
     before = flow["state"]()
@@ -392,7 +393,7 @@ def test_deadlock_exposes_caller_command_and_records_decision(flow, choice):
         assert len(flow["turns"]) == 1
 
 
-def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_replies(
+def test_fast_cap_requires_escalation_for_blocking_fixes_and_retains_mixed_rejections(
     flow,
 ):
     cli = flow["cli"]
@@ -421,7 +422,8 @@ def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_repl
     assert "Worker rejected: Outside the deployment" in listed
     assert f"#3 P1 app.txt:1 — {FINDING['text']}" in listed
     assert f"Worker fixed at {second_fix[:7]}: Correct second result" in listed
-    assert "#1 " not in listed and "#4 " not in listed
+    assert "#1 " not in listed
+    assert "#4 P2 app.txt:1" in listed and "Worker rejected: Intentional behavior" in listed
     assert "findings reply" not in listed and "--restart-mode base" in listed
     error = cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
     assert "Resolve blocking findings" in error
@@ -432,7 +434,8 @@ def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_repl
     assert not flow["turns"]
     items = flow["state"]()["comments"]["items"]
     assert items[1]["status"] == "replied"
-    assert [event["kind"] for event in items[3]["thread"]] == ["rejected", "round_cap"]
+    assert items[3]["status"] == "replied"
+    assert [event["kind"] for event in items[3]["thread"]] == ["rejected"]
     flow["responses"].append([[], []])
     arguments = result["Action"]["cmd"].split("--restart-mode ", 1)[1].split()
     successor = cli("--restart-mode", *arguments[:-1], "Fast review reached its cap")[
@@ -517,6 +520,35 @@ def test_three_fresh_fixes_pause_and_continue_is_available_once(flow):
     assert result["status"] == "convergence_pause"
     assert set(result["Action"]["choices"]) == {"REPLAN", "RESLICE"}
     assert len(flow["rounds"]) == 4
+
+
+def test_mixed_fixes_count_each_accepted_head_before_fresh_review(flow):
+    cli = flow["cli"]
+    objection = {**FINDING, "severity": "P2", "text": "Unsupported objection."}
+    flow["responses"].extend([[[FINDING, objection], []], [[], []]])
+    flow["start"]("base")
+    heads = []
+    for blocking_id in (1, 3, 5):
+        fix = _commit_file(flow["repo"], "app.txt", f"fix {blocking_id}", "fix")
+        heads.append({"head": fix})
+        rejected_id = blocking_id + 1
+        cli("findings", "reply", json.dumps([
+            [blocking_id, "fixed", fix, "Correct the result"],
+            [rejected_id, "rejected", "Outside deployment"],
+        ]))
+        flow["resolves"]["round-1-alpha"] = {
+            "resolve": [[rejected_id, "withdraw"]],
+            "file": [FINDING, objection] if blocking_id < 5 else [],
+        }
+        result = cli()
+        assert result["status"] == ("awaiting_reply" if blocking_id < 5 else "convergence_pause")
+    assert flow["state"]()["convergence"]["accepted_findings_heads"] == heads
+    assert len(flow["turns"]) == 2 and len(flow["rounds"]) == 1
+    cli("--convergence-decision", "continue")
+    assert cli()["status"] == "ready"
+    assert len(flow["turns"]) == 3 and len(flow["rounds"]) == 1
+    cli()
+    assert len(flow["rounds"]) == 2
 
 
 @pytest.mark.parametrize("mode", ["base", "fast"])

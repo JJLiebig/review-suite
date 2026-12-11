@@ -2295,16 +2295,15 @@ def _advance_conversation(state, *, state_dir):
             item for item in open_items
             if not needs_fresh or item["thread"][-1]["kind"] == "rejected"
         ]
-        fresh = not recovering and needs_fresh and not to_confirm
-        if fresh:
+        if not recovering and needs_fresh:
             convergence = state["convergence"]
             heads = convergence["accepted_findings_heads"]
-            if not heads or heads[-1]["head"] != live["head"]:
-                heads.append({"head": live["head"]})
-                if len(heads) >= (4 if convergence.get("continue_used") else 3):
-                    convergence.update(status="DECISION_REQUIRED", reason="budget_exhausted", decision=None)
-                    state["stage"] = "convergence_pause"
-                    return state
+            if len(heads) >= (4 if convergence.get("continue_used") else 3):
+                convergence.update(status="DECISION_REQUIRED", reason="budget_exhausted", decision=None)
+                state["stage"] = "convergence_pause"
+                return state
+        fresh = not recovering and needs_fresh and not to_confirm
+        if fresh:
             comments.supersede_round(state["comments"], round_id=record["round_id"])
             record.update(status="decided", command="findings")
             if record["lane"] == "base-interaction":
@@ -2411,6 +2410,7 @@ def _list_findings(state, *, state_dir):
     write_text(comments.render_findings_list(
         state["comments"], round_id=record["round_id"],
         include_replied=state["stage"] == "fast_cap",
+        review_root=str(cwd_path_from_normalized(state["identity"]["cwd"])),
     ))
     public_id = state["public_id"]
     if state["stage"] == "deadlock":

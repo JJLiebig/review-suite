@@ -3,6 +3,7 @@
 from collections import Counter
 from copy import deepcopy
 from datetime import UTC, datetime
+from os.path import normcase
 from posixpath import normpath
 from typing import Any
 
@@ -241,8 +242,14 @@ def _label(item: Comment) -> str:
 
 
 def render_findings_list(
-    ledger: Ledger, *, round_id: str, include_replied: bool = False,
+    ledger: Ledger, *, round_id: str, include_replied: bool = False, review_root: str = "",
 ) -> str:
+    root_prefix = normpath(normcase(review_root).replace("\\", "/")).rstrip("/") + "/"
+
+    def sort_key(item: Comment) -> tuple[str, int, int]:
+        path = normpath(normcase(item["path"]).replace("\\", "/"))
+        return path.removeprefix(root_prefix), item["line"], item["id"]
+
     def render(item: Comment) -> str:
         if item["status"] == "replied":
             reply = item["thread"][-1]
@@ -259,10 +266,7 @@ def render_findings_list(
         return "\n".join(lines)
 
     return "\n".join(
-        render(item) for item in sorted(
-            _round_items(ledger, round_id),
-            key=lambda item: (normpath(item["path"].replace("\\", "/")), item["line"], item["id"]),
-        )
+        render(item) for item in sorted(_round_items(ledger, round_id), key=sort_key)
         if item["status"] in PENDING | {"deadlock"}
         or (include_replied and item["status"] == "replied")
     )

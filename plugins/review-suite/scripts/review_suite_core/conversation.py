@@ -136,12 +136,17 @@ def reply(state, replies, *, root, head, equivalent_head=None):
             raise ValueError(invalid_fix)
         event["sha"] = sha
     state["comments"] = ledger
+    needs_fresh = comments.has_accepted_p1_fix(ledger, round_id=record["round_id"])
+    if any(item["severity"] in comments.BLOCKING and item["step"] != "deslop" for item in fixed):
+        heads = state["convergence"]["accepted_findings_heads"]
+        if not heads or heads[-1]["head"] != head:
+            heads.append({"head": head})
     if cap_reached(state):
-        dispose_capped_replies(record, answered, head, equivalent_head)
+        dispose_capped_replies(record, answered, head, equivalent_head, needs_fresh=needs_fresh)
     update_stage(state, record)
 
 
-def dispose_capped_replies(record, answered, head, equivalent_head):
+def dispose_capped_replies(record, answered, head, equivalent_head, *, needs_fresh):
     previously_reviewed = (
         equivalent_head
         or record.get("conversation_head")
@@ -152,9 +157,10 @@ def dispose_capped_replies(record, answered, head, equivalent_head):
     if head != previously_reviewed and not any(item["thread"][-1].get("sha") == head for item in replied):
         return
     for item in replied:
-        if item["severity"] in comments.BLOCKING:
+        kind = item["thread"][-1]["kind"]
+        if item["severity"] in comments.BLOCKING or (needs_fresh and kind == "rejected"):
             continue
-        if item["thread"][-1]["kind"] == "fixed":
+        if kind == "fixed":
             record["conversation_head"] = head
         item["status"] = "superseded"
         item["thread"].append({"actor": "review-suite", "kind": "round_cap"})
