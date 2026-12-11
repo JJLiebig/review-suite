@@ -124,10 +124,11 @@ def review_ladder_summary(
         or accepted["accepted_base"] != accepted["reviewed_base"]
     ):
         base_interaction = bound_interaction(state, accepted, recorded=recorded)
+        if state.get("base_interaction_pending"):
+            base_interaction.update(check=True, status="outstanding")
         ready = (
             not validation_blockers(state, current_head=validation_head)
             and not base_interaction["check"]
-            and not state.get("base_interaction_pending")
         )
         original = accepted["reviewed_head"]
         return {**summary, "done": ready, "review_ladder": "complete" if ready else "pending",
@@ -162,9 +163,9 @@ def review_ladder_summary(
         )
         return summary
 
-    if not state.get("base_interaction_pending") and (
-        _effective_mode(state) == "fast" or not validation_blockers(state, current_head=validation_head)
-    ):
+    if state.get("base_interaction_pending"):
+        summary["base_interaction"] = {"check": True, "status": "outstanding"}
+    elif _effective_mode(state) == "fast" or not validation_blockers(state, current_head=validation_head):
         summary.update({"done": True, "review_ladder": "complete", "accepted_head": comparison_head})
     return summary
 

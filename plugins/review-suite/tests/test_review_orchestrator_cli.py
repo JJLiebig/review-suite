@@ -20,7 +20,8 @@ if str(SCRIPT_DIR) not in sys.path:
 import review_orchestrator as review
 import review_suite_arena
 import review_suite_local
-from review_suite_core import orchestrator_runner, orchestrator_store
+from review_suite_core import orchestrator_runner, orchestrator_store, review_branch_status
+from review_suite_core.patch_identity import acceptance
 from review_suite_local import write_round
 
 
@@ -2914,7 +2915,8 @@ def _interaction_cycle(tmp_path: Path, *, shared_path: bool = True) -> tuple[Pat
     return repo, state_dir, state["public_id"]
 
 
-def test_worker_completion_persists_equivalent_head(tmp_path, capsys):
+@pytest.mark.parametrize("move_during_save", [False, True])
+def test_worker_completion_persists_equivalent_head(tmp_path, capsys, monkeypatch, move_during_save):
     repo, state_dir, public_id = _interaction_cycle(tmp_path, shared_path=False)
     head = _git(repo, "rev-parse", "HEAD")
     state = _cycle_payload(state_dir, public_id)
@@ -2925,12 +2927,45 @@ def test_worker_completion_persists_equivalent_head(tmp_path, capsys):
     state = orchestrator_store.save_cycle(state_dir, state)
     assert not review.recorded_cycle_status(state, state_dir=state_dir)["done"]
 
+    if move_during_save:
+        def move_head(*args, **kwargs):
+            _commit_file(repo, "app.py", "different patch\n", "change during PR mirror")
+
+        monkeypatch.setattr(review.pr_comment, "sync_pr_comment", move_head)
+
     review._render_worker(state, state_dir=state_dir)
 
-    assert capsys.readouterr().out.strip() == f"done: accepted {head[:7]}"
+    output = capsys.readouterr().out.strip()
+    if move_during_save:
+        assert "done: accepted" not in output
+    else:
+        assert output == f"done: accepted {head[:7]}"
     saved = _cycle_payload(state_dir, public_id)
     recorded = review.recorded_cycle_status(saved, state_dir=state_dir)
     assert recorded["done"] and recorded["accepted_head"] == head
+
+
+def test_pending_base_check_offers_continuation_after_rebase_undo(tmp_path, capsys, monkeypatch):
+    repo, state_dir, public_id = _interaction_cycle(tmp_path)
+    state = _cycle_payload(state_dir, public_id)
+    head = _git(repo, "rev-parse", "HEAD")
+    accepted = acceptance(state, head)
+    state["base_interaction_pending"] = {
+        "binding": {"head": head, "base": accepted["accepted_base"], "patch": accepted["patch"]},
+        "stage": state["stage"],
+        "pending_action": state["pending_action"],
+        "review_heads": state["review_heads"],
+    }
+    orchestrator_store.save_cycle(state_dir, state)
+    _git(repo, "reset", "--hard", state["identity"]["head"])
+    monkeypatch.setattr(review_branch_status, "default_state_dir", lambda: state_dir)
+    monkeypatch.setattr(sys, "argv", ["review.py", "--status", "--cd", str(repo), "--base", "main", "--json"])
+
+    assert review.main() == 0
+
+    status = json.loads(capsys.readouterr().out)
+    assert not status["done"]
+    assert status["next_action"] == "continue"
 
 
 def test_equivalent_github_receipt_survives_return_to_original_head(monkeypatch, tmp_path):

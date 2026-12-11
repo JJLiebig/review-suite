@@ -2667,8 +2667,12 @@ def _render_worker(state, *, state_dir):
             if saved and not saved.get("superseded_by"):
                 recorded = recorded_cycle_status(saved, state_dir=state_dir)
                 if recorded["done"] and recorded["accepted_head"] == head:
-                    write_text(f"done: accepted {head[:7]}")
-                    return 0
+                    refresh_git_reads()
+                    current = _current_cycle_identity_if_compatible(saved)
+                    if current and (current["head"], current["merge_base"]) == (head, live["merge_base"]):
+                        write_text(f"done: accepted {head[:7]}")
+                        return 0
+                    summary = review_ladder_summary(saved, current_head=_identity_head(saved))
     if stage in {"awaiting_reply", "deadlock", "fast_cap"}:
         lines = comments.render_findings_list(
             state["comments"], round_id=conversation.current_round(state)["round_id"],
