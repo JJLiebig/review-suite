@@ -304,17 +304,25 @@ def test_three_fresh_fixes_pause_and_continue_is_available_once(flow):
     assert len(flow["rounds"]) == 4
 
 
-def test_github_findings_review_only_changed_patch_and_preserve_validation_gate(flow):
+@pytest.mark.parametrize("mode", ["base", "fast"])
+def test_github_findings_review_only_changed_patch_and_preserve_validation_gate(
+    flow, mode
+):
     cli = flow["cli"]
     flow["responses"].extend([[[], []], [[]], [[]]])
-    flow["start"]("base")
-    assert not cli()["done"]
+    result = flow["start"](mode)
+    if mode == "base":
+        assert not cli()["done"]
+    else:
+        assert result["done"]
+    local_rounds = len(flow["rounds"])
     before = _git(flow["repo"], "rev-parse", "HEAD")
-    cli("--github-result", "findings", "--github-note", "Correct the GitHub finding")
-    assert not cli()["done"]
-    assert len(flow["rounds"]) == 2
     after = _commit_file(flow["repo"], "app.txt", "fix GitHub finding", "fix")
-    assert not cli()["done"]
+    cli("--github-result", "findings", "--github-note", "Correct the GitHub finding")
+    assert len(flow["rounds"]) == local_rounds
+    result = cli()
+    assert not result["done"]
+    assert "--github-review" in result["Action"]["cmd"]
     assert flow["rounds"][-1]["review_scope"]["patch_delta"]["reviewed_head"] == before
     assert flow["rounds"][-1]["review_scope"]["reviewed_head"] == after
     assert not cli("--github-result", "clean")["done"]
@@ -344,10 +352,12 @@ def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
     assert flow["closed"] == ["round-1-bravo"]
 
 
-def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow):
+@pytest.mark.parametrize("has_finding", [False, True])
+def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, has_finding):
     cli = flow["cli"]
     repo = flow["repo"]
-    flow["responses"].extend([[[], []], [[]]])
+    filings = [FINDING] if has_finding else []
+    flow["responses"].extend([[[], []], [filings]])
     assert flow["start"]()["done"]
     _git(repo, "switch", "main")
     # Keep the patch equivalent by structuring the base change as a path rename
@@ -356,8 +366,16 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow):
     _git(repo, "commit", "-m", "rename shared contract")
     _git(repo, "switch", "change")
     _git(repo, "rebase", "main")
-    cli()
     result = cli("--check-base-interaction")
+    if has_finding:
+        assert result["status"] == "awaiting_reply"
+        cli(
+            "findings",
+            "reply",
+            '[[1,"rejected","The old contract has no callers here."]]',
+        )
+        flow["resolves"]["round-2-alpha"] = {"resolve": [[1, "withdraw"]]}
+        result = cli()
     state = flow["state"]()
     assert result["accepted_head"] == _git(repo, "rev-parse", "HEAD")
     assert state["base_interaction_receipt"]["status"] == "checked"
@@ -365,3 +383,23 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow):
         repo, "rev-parse", "HEAD"
     )
     assert "Review result:" not in flow["rounds"][-1]["prompt"]
+
+
+def test_fast_cap_accepts_only_the_head_with_recorded_low_severity_fixes(flow):
+    cli = flow["cli"]
+    low = {**FINDING, "severity": "P2"}
+    flow["responses"].extend([[[FINDING], []], [[low], []]])
+    flow["start"]()
+    first_fix = _commit_file(
+        flow["repo"], "app.txt", "first fix", "fix blocking finding"
+    )
+    cli("findings", "reply", json.dumps([[1, "fixed", first_fix, "First fix"]]))
+    assert cli()["status"] == "awaiting_reply"
+    second_fix = _commit_file(
+        flow["repo"], "app.txt", "second fix", "fix minor finding"
+    )
+    cli("findings", "reply", json.dumps([[2, "fixed", second_fix, "Second fix"]]))
+    result = cli()
+    assert result["done"] and result["accepted_head"] == second_fix
+    assert len(flow["rounds"]) == 2
+    assert not flow["turns"]

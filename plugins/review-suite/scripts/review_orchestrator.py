@@ -1471,7 +1471,6 @@ def _resume_progress(
             delta = reviewed_receipt(state)
             state = _bind_live_head(state, identity)
             state["patch_delta"] = delta
-            state["github_review"] = {"status": "unknown"}
             state["conversation_rounds"] = 0
             return mark_latest_profile_step_rerun_needed(state, head=identity["head"])
     return state
@@ -2305,10 +2304,10 @@ def _collect_findings(state, *, state_dir, persist=True):
     if payload.get("status") != "completed":
         return state
     scope = payload["review_scope"]
+    state = _bind_live_head(state, {"head": scope["reviewed_head"], "merge_base": scope["merge_base"]})
     if record["lane"] != "base-interaction":
-        state = _bind_live_head(state, {"head": scope["reviewed_head"], "merge_base": scope["merge_base"]})
         state.pop("patch_delta", None)
-        record = conversation.current_round(state)
+    record = conversation.current_round(state)
     record["reviewed_base"] = scope["merge_base"]
     conversation.add_receipts(state, record, payload)
     if conversation.round_items(state, record):
@@ -2366,7 +2365,11 @@ def _advance_conversation(state, *, state_dir):
                 raise ValueError("Review branch changed while reviewers were running")
     elif conversation.cap_reached(state):
         conversation.update_stage(state, record)
-        if open_items and not comments.active_sessions(state["comments"], round_id=record["round_id"]):
+        if any(
+            item["status"] == "superseded" and item["thread"][-1]["kind"] == "round_cap"
+            and item["thread"][-2]["kind"] == "fixed"
+            for item in items
+        ):
             record["conversation_head"] = live["head"]
     if not fresh and not comments.active_sessions(state["comments"], round_id=record["round_id"]):
         state = _finish_findings(state, record)
@@ -3449,7 +3452,10 @@ def main() -> int:
                     saved, state_dir=state_dir, force=bool(args.github_force)
                 )
             if args.github_result:
-                resumed = _resume_progress(state, state_dir=state_dir)
+                resumed = (
+                    state if args.github_result == GITHUB_RESULT_FINDINGS
+                    else _resume_progress(state, state_dir=state_dir)
+                )
                 if resumed != state and resumed.get("stage") not in {
                     STAGE_REVIEW_GREEN,
                     STAGE_LOCAL_GREEN_HANDOFF,
