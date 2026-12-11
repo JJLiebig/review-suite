@@ -551,6 +551,5 @@ def interaction_prompt(accepted: dict[str, Any], scope: dict[str, Any]) -> str:
         "Report only material correctness defects with a reachable trigger. "
         f"Current head: {head}; base: {base}. Flag reason: {scope['reason']}.\n"
         f"Flagged base diff command: {base_command}\n"
-        f"Shared-path PR hunks command: {pr_command}\n"
-        "End with `Review result: clean` or `Review result: findings`."
+        f"Shared-path PR hunks command: {pr_command}"
     )

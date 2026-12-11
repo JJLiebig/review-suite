@@ -50,8 +50,12 @@ carried forward to a new head and any base interaction checks. Use
 finished, or waiting on the caller. An unknown id exits with code 2 and prints
 `{"error": "unknown review cycle id: <id>", "status": "usage_error"}`.
 
-An unsuperseded decided `reslice` cycle (or a budget-exhausted `replan` with
-active findings) reports `done: false` and `next_action: "restart_brief"` in
+Finding conversations report `awaiting_reply`, `deadlock`, or
+`convergence_pause` with `done: false`. The `comments` object counts findings
+by status. Its keys are `open`, `replied`, `not_addressed`, `deadlock`,
+`addressed`, `withdrawn`, and `decided_reject`.
+
+An unsuperseded decided `reslice` or `replan` cycle reports `done: false` and `next_action: "restart_brief"` in
 both status modes. Use the linked-successor command shown in text status.
 For any supported `--restart-brief`, the current head and merge-base must
 equal or descend from the corresponding recorded commits.

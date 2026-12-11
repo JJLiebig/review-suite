@@ -15,15 +15,10 @@ from .paths import normalize_cwd, utc_now_iso
 
 WORKFLOW_SCHEMA_VERSION = 1
 ANCHOR_HISTORY_LIMIT = 20
-FOLLOWUP_MAX_COMMITS = 5
+TARGETED_REVIEW_MAX_COMMITS = 5
 COHERENCE_MAX_FILES = 6
 COHERENCE_MAX_LINES = 600
 TOP_PATH_LIMIT = 3
-BRANCH_PRESSURE_MAX_COMMITS = 25
-BRANCH_PRESSURE_MAX_RECORDED_ANCHORS = 12
-BRANCH_PRESSURE_MAX_FOLLOWUP_ANCHORS = 5
-BRANCH_PRESSURE_MAX_FULL_REVIEW_ANCHORS = 4
-FOLLOWUP_CYCLE_LIMIT = 2
 SAME_TIER_REVIEW_CAUTION_THRESHOLD = 6
 SAME_TIER_REVIEW_HIGH_PRESSURE_THRESHOLD = 10
 LANE_STAGE_RANK = {
@@ -834,18 +829,18 @@ def classify_delta_recommendation(delta: dict[str, Any]) -> dict[str, str]:
         return {
             "recommendation": "coherence-review",
             "reason": "diff_churn_exceeded",
-            "note": "The post-review delta is large enough that coherence/reset review is safer than another narrow follow-up.",
+            "note": "The post-review delta is large enough that coherence/reset review is safer than a targeted review.",
         }
-    if int(delta["commits_since_anchor"]) > FOLLOWUP_MAX_COMMITS:
+    if int(delta["commits_since_anchor"]) > TARGETED_REVIEW_MAX_COMMITS:
         return {
             "recommendation": "full-review",
             "reason": "commit_churn_exceeded",
             "note": "Too many commits landed after the last review anchor for a narrow interdiff follow-up.",
         }
     return {
-        "recommendation": "review-followup",
+        "recommendation": "full-review",
         "reason": "small_delta_after_review",
-        "note": "Use the interdiff follow-up lane against the last reviewed head.",
+        "note": "Start a correctness review for the current patch.",
     }
 
 
@@ -893,24 +888,6 @@ def latest_full_review_anchor(state: dict[str, Any] | None) -> dict[str, Any] | 
     ]
     for anchor in reversed(anchors):
         if str(anchor.get("lane") or "") in {"review_base", "review_deep"}:
-            return anchor
-    return None
-
-
-def latest_followup_pressure_checkpoint_anchor(
-    state: dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    if not state:
-        return None
-    anchors = [
-        item for item in list(state.get("anchors") or []) if isinstance(item, dict)
-    ]
-    for anchor in reversed(anchors):
-        if str(anchor.get("lane") or "") in {
-            "review_base",
-            "review_deep",
-            "review-github",
-        }:
             return anchor
     return None
 
@@ -1023,7 +1000,7 @@ def same_tier_review_pressure(
         "same_tier_true_run_count": count,
         "caution_threshold": SAME_TIER_REVIEW_CAUTION_THRESHOLD,
         "high_pressure_threshold": SAME_TIER_REVIEW_HIGH_PRESSURE_THRESHOLD,
-        "note": "This count only includes full tiered review runs, not review-followup anchors.",
+        "note": "This count only includes full tiered review runs, excluding historical interdiff anchors.",
         "instruction": instruction,
     }
 
@@ -1065,86 +1042,7 @@ def commit_distance(review_cwd: Path, start_ref: str, end_ref: str = "HEAD") -> 
     return int(count_text or 0)
 
 
-def followup_cycle_pressure(*, state: dict[str, Any] | None) -> dict[str, Any] | None:
-    checkpoint = latest_followup_pressure_checkpoint_anchor(state)
-    if checkpoint is None:
-        return None
-    anchors = [
-        item for item in list(state.get("anchors") or []) if isinstance(item, dict)
-    ]
-    checkpoint_index = anchors.index(checkpoint)
-    trailing = anchors[checkpoint_index + 1 :]
-    followup_anchor_count = sum(
-        1 for item in trailing if str(item.get("lane") or "") == "review-followup"
-    )
-    if followup_anchor_count <= FOLLOWUP_CYCLE_LIMIT:
-        return None
-    return {
-        "last_full_review_lane": str(checkpoint.get("lane") or ""),
-        "last_full_review_head": str(checkpoint.get("reviewed_head") or ""),
-        "followup_anchor_count_since_full_review": followup_anchor_count,
-        "recommendation": "coherence-review",
-        "reason": "followup_cycle_limit_exceeded",
-        "note": (
-            f"The branch already used {followup_anchor_count} follow-up rounds "
-            f"since the last full checkpoint {str(checkpoint.get('lane') or '')} at {str(checkpoint.get('reviewed_head') or '')[:12]}. "
-            "Stop chaining more narrow interdiff follow-ups on this branch. Run a fresh branch-wide correctness review or split the next logical slice into a new stacked PR."
-        ),
-    }
-
-
-def branch_review_pressure(
-    *,
-    state: dict[str, Any] | None,
-    review_cwd: Path,
-    base: str,
-    merge_base_ref: str | None = None,
-) -> dict[str, Any] | None:
-    if not state or not str(base or "").strip():
-        return None
-    anchors = [
-        item for item in list(state.get("anchors") or []) if isinstance(item, dict)
-    ]
-    if not anchors:
-        return None
-    resolved_merge_base = str(merge_base_ref or "").strip() or merge_base(
-        review_cwd, str(base), "HEAD"
-    )
-    commits_since_base = commit_distance(review_cwd, resolved_merge_base, "HEAD")
-    recorded_anchor_count = len(anchors)
-    followup_anchor_count = sum(
-        1 for item in anchors if str(item.get("lane") or "") == "review-followup"
-    )
-    full_review_anchor_count = sum(
-        1
-        for item in anchors
-        if str(item.get("lane") or "") in {"review_base", "review_deep"}
-    )
-    if commits_since_base < BRANCH_PRESSURE_MAX_COMMITS:
-        return None
-    if recorded_anchor_count < BRANCH_PRESSURE_MAX_RECORDED_ANCHORS:
-        return None
-    if (
-        followup_anchor_count < BRANCH_PRESSURE_MAX_FOLLOWUP_ANCHORS
-        and full_review_anchor_count < BRANCH_PRESSURE_MAX_FULL_REVIEW_ANCHORS
-    ):
-        return None
-    return {
-        "branch_commits_since_base": commits_since_base,
-        "recorded_review_anchor_count": recorded_anchor_count,
-        "followup_anchor_count": followup_anchor_count,
-        "full_review_anchor_count": full_review_anchor_count,
-        "recommendation": "coherence-review",
-        "reason": "branch_review_pressure_exceeded",
-        "note": (
-            f"The branch already carries {commits_since_base} commits since base and {recorded_anchor_count} recorded review anchors "
-            f"({followup_anchor_count} follow-up, {full_review_anchor_count} graded full-review). "
-            "Stop using narrow interdiff loops on this branch. Run a fresh branch-wide correctness review and consider splitting or checkpointing the reviewed subset before more signoff."
-        ),
-    }
-
-
-def best_followup_anchor(
+def best_review_anchor(
     *, state: dict[str, Any] | None, review_cwd: Path, head: str
 ) -> dict[str, Any] | None:
     if not state:
@@ -1221,7 +1119,7 @@ def inspect_workflow_status(
         payload.update(decision)
         return finalize()
 
-    anchor = best_followup_anchor(state=state, review_cwd=review_cwd, head=head)
+    anchor = best_review_anchor(state=state, review_cwd=review_cwd, head=head)
     if anchor is None:
         latest_reviewed_head = str(
             latest.get("reviewed_head") or state.get("last_reviewed_head") or ""
@@ -1332,8 +1230,6 @@ def inspect_workflow_status(
             anchor_base = stored_anchor_base or requested_status_base
     else:
         anchor_base = str(base or stored_anchor_base).strip()
-    branch_pressure: dict[str, Any] | None = None
-    cycle_pressure = followup_cycle_pressure(state=state)
     current_merge_base: str | None = None
     base_drift_patch_equivalent = False
     if recorded_merge_base and anchor_base:
@@ -1374,9 +1270,9 @@ def inspect_workflow_status(
                 payload.update(
                     stage_decision(
                         {
-                            "recommendation": "review-followup",
+                            "recommendation": "full-review",
                             "reason": "base_merge_base_changed",
-                            "note": "The PR patch changed. Review only the changed portion with review_followup.py --since <reviewed-head> --note <scope>; check base interactions. Never restart because main moved.",
+                            "note": "The PR patch changed. Review the current patch and check interactions with the changed base.",
                         }
                     )
                 )
@@ -1385,18 +1281,6 @@ def inspect_workflow_status(
             reviewed_head = head
             payload["accepted_head"] = head
             payload["base_drift_review_equivalent"] = True
-        branch_pressure = branch_review_pressure(
-            state=state,
-            review_cwd=review_cwd,
-            base=anchor_base,
-            merge_base_ref=current_merge_base,
-        )
-    elif anchor_base:
-        branch_pressure = branch_review_pressure(
-            state=state,
-            review_cwd=review_cwd,
-            base=anchor_base,
-        )
     if not base_drift_patch_equivalent and not is_ancestor(
         review_cwd, reviewed_head, head
     ):
@@ -1429,7 +1313,7 @@ def inspect_workflow_status(
                             "ignored_dirty_paths": unrelated_paths[:TOP_PATH_LIMIT],
                             "recommendation": "none",
                             "reason": "dirty_worktree_outside_branch_diff",
-                            "note": "Current HEAD already matches the latest recorded review anchor. Dirty worktree paths are outside the committed branch diff and do not require follow-up.",
+                            "note": "Current HEAD already matches the latest recorded review anchor. Dirty worktree paths are outside the committed branch diff and do not require review.",
                         }
                     )
                     return finalize()
@@ -1439,12 +1323,6 @@ def inspect_workflow_status(
                 f"{item['path']} (+{item['added']}/-{item['deleted']})"
                 for item in list(delta.get("top_paths") or [])
             ]
-            if cycle_pressure is not None:
-                payload.update(stage_decision(cycle_pressure))
-                return finalize()
-            if branch_pressure is not None:
-                payload.update(stage_decision(branch_pressure))
-                return finalize()
             decision = classify_delta_recommendation(delta)
             if str(decision.get("recommendation") or "") == "coherence-review":
                 payload.update(
@@ -1452,16 +1330,16 @@ def inspect_workflow_status(
                         {
                             "recommendation": "coherence-review",
                             "reason": "dirty_worktree_churn_exceeded",
-                            "note": "Current HEAD matches the latest recorded review anchor, but the dirty worktree delta is too large for another narrow follow-up.",
+                            "note": "Current HEAD matches the latest recorded review anchor, but the dirty worktree delta is too large for a targeted review.",
                         }
                     )
                 )
                 return finalize()
             payload.update(
                 {
-                    "recommendation": "review-followup",
+                    "recommendation": "commit-or-stash",
                     "reason": "dirty_worktree_after_review",
-                    "note": "Current HEAD already matches the latest recorded review anchor, but the worktree has uncommitted follow-up changes.",
+                    "note": "Current HEAD already matches the latest recorded review anchor, but the worktree has uncommitted changes.",
                 }
             )
             return finalize()
@@ -1479,11 +1357,5 @@ def inspect_workflow_status(
         f"{item['path']} (+{item['added']}/-{item['deleted']})"
         for item in list(delta.get("top_paths") or [])
     ]
-    if cycle_pressure is not None:
-        payload.update(stage_decision(cycle_pressure))
-        return finalize()
-    if branch_pressure is not None:
-        payload.update(stage_decision(branch_pressure))
-        return finalize()
     payload.update(stage_decision(classify_delta_recommendation(delta)))
     return finalize()

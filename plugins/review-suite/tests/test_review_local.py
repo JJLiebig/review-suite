@@ -15,7 +15,6 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import review_orchestrator as review
 import review_deslop
-import review_followup
 import review_github
 import review_plan
 import review_suite_arena
@@ -532,7 +531,6 @@ def test_agent_wrapper_help_omits_low_roi_runtime_knobs() -> None:
     help_texts = [
         review_plan.build_parser().format_help(),
         review_deslop.build_parser().format_help(),
-        review_followup.build_parser().format_help(),
         _subparser_help(review_github.build_parser(), "run"),
         _subparser_help(review_suite_arena.build_parser(), "run"),
         _subparser_help(review_suite_arena.build_parser(), "run-round"),
@@ -562,7 +560,6 @@ def test_primary_wrappers_hide_operator_state_knobs_from_help() -> None:
     )
     help_texts = [
         review.build_parser().format_help(),
-        review_followup.build_parser().format_help(),
         _subparser_help(review_github.build_parser(), "run"),
     ]
 
@@ -575,7 +572,6 @@ def test_agent_wrapper_help_keeps_useful_targeting_controls_visible() -> None:
     assert "--input-file" in review_plan.build_parser().format_help()
     assert "--skip-git-repo-check" in review_plan.build_parser().format_help()
     assert "--focus" in review_deslop.build_parser().format_help()
-    assert "--note-file" in review_followup.build_parser().format_help()
     assert "--pr-number" in _subparser_help(review_github.build_parser(), "run")
     assert "--base" in review.build_parser().format_help()
     assert "--status" in review.build_parser().format_help()
@@ -601,7 +597,6 @@ def test_review_plan_prompt_chooses_the_best_credible_solution_shape() -> None:
 
 def test_local_review_wrappers_expose_short_wsl_flag() -> None:
     for help_text in (
-        review_followup.build_parser().format_help(),
         review_plan.build_parser().format_help(),
         review_deslop.build_parser().format_help(),
     ):

@@ -714,11 +714,11 @@ def test_render_review_cost_markdown_groups_by_repo(
 
     assert "# sample-api" in markdown
     assert (
-        "| Date | Folder | Branch | PR | Worker Model | Impl Tokens | Impl Cost | Base | Deep | FU | Review Time | Review Tokens | Review Cost | Total Cost |"
+        "| Date | Folder | Branch | PR | Worker Model | Impl Tokens | Impl Cost | Base | Deep | Review Time | Review Tokens | Review Cost | Total Cost |"
         in markdown
     )
     assert (
-        "| 2026-04-27 | sample-api-wt-alpha | feat/cost-ledger | 123 | gpt-5.4 medium | 1k | $0.00 | 1 | 0 | 0 | 1m 00s | 120 | $0.00 | $0.01 |"
+        "| 2026-04-27 | sample-api-wt-alpha | feat/cost-ledger | 123 | gpt-5.4 medium | 1k | $0.00 | 1 | 0 | 1m 00s | 120 | $0.00 | $0.01 |"
         in markdown
     )
 

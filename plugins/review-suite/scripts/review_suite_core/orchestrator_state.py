@@ -6,6 +6,7 @@ from hashlib import blake2s
 from pathlib import Path
 from typing import Any
 
+from .comments import has_open_p1, new_ledger
 from .cycle_status import (
     CONVERGENCE_DECISIONS as CONVERGENCE_DECISIONS,
     DEFAULT_ACCEPTED_FINDINGS_LIMIT as DEFAULT_ACCEPTED_FINDINGS_LIMIT,
@@ -37,23 +38,18 @@ from .orchestrator_profiles import SUPPORTED_MODES, SUPPORTED_SELECTIONS
 from .paths import normalize_cwd
 
 
-ORCHESTRATOR_STATE_SCHEMA_VERSION = 1
+ORCHESTRATOR_STATE_SCHEMA_VERSION = 2
 
 STAGE_CREATED = "created"
 STAGE_RUNNING = "running"
 STAGE_DECISION_PENDING = "decision-pending"
-STAGE_FIX_PENDING = "fix-pending"
-STAGE_FOLLOWUP_PENDING = "followup-pending"
+STAGE_GITHUB_FIX_PENDING = "github-fix-pending"
 STAGE_BLOCKED = "blocked"
 STAGE_CRASHED = "crashed"
 STAGE_RETRY_REQUESTED = "retry-requested"
 STAGE_DISMISSED = "dismissed"
 STAGE_ABORTED = "aborted"
 
-
-CONTRACT_CONFLICTS = set(
-    "goal acceptance scope stop-condition owner authorized-behavior unit-boundary".split()
-)
 
 GITHUB_RESULT_FINDINGS = "findings"
 GITHUB_RESULT_COMMANDS = {
@@ -68,20 +64,12 @@ DESLOP_STATUS_SKIPPED = "skipped"
 CONFORMANCE_VERDICTS = {"CONFORMS", "MATERIALLY_DRIFTED", "NOT_APPLICABLE"}
 NO_WORK_STAGES = {
     STAGE_DECISION_PENDING,
-    STAGE_FIX_PENDING,
+    STAGE_GITHUB_FIX_PENDING,
     STAGE_BLOCKED,
     STAGE_CRASHED,
     STAGE_RUNNING,
 }
 CLI_VALIDATION_STATUSES = ("passed", "failed", "pending", "waived")
-FIXES_VALIDATED_NOTE = "Fixed and validated; no repeat review required."
-FIX_REVIEW_POLICY = (
-    "After fixing accepted findings, run relevant validation. Do not rerun review when every fix is either "
-    "docs/test-only, preserving intended behavior and test coverage, or a low-blast-radius P2 or lower, "
-    "outside high-stakes or business-critical behavior such as security, billing, data integrity, or concurrency. "
-    "Otherwise, rerun on the same review id. Do not rerun solely for a clean verdict, a changed commit hash, "
-    "or extra confidence. Commit/amend fixes before recording completion or repeating review."
-)
 VALIDATION_STATUSES = {"unknown", *CLI_VALIDATION_STATUSES}
 
 
@@ -224,7 +212,6 @@ def create_cycle(
             "merge_base": identity["merge_base"],
             "last_reviewed_head": None,
             "last_fix_head": None,
-            "last_followup_head": None,
         },
         "validation": {
             "review_green": "unknown",
@@ -245,8 +232,7 @@ def create_cycle(
             "completed_steps": [],
         },
         "rounds": [],
-        "decisions": [],
-        "active_findings": None,
+        "comments": new_ledger(),
         "convergence": deepcopy(CONVERGENCE_DEFAULTS),
     }
     if restart is not None:
@@ -272,19 +258,12 @@ def _last_reviewed_head(state: dict[str, Any]) -> str | None:
     review_heads = dict(state.get("review_heads") or {})
     for key in (
         "last_reviewed_head",
-        "last_followup_head",
         "head",
     ):
         value = _optional_text(review_heads.get(key))
         if value:
             return value
     return None
-
-
-def _round_kind(lane: str) -> str:
-    if lane == "review-followup":
-        return "followup"
-    return "review"
 
 
 def _upsert_round(
@@ -303,7 +282,7 @@ def _upsert_round(
         {
             "round_id": resolved_round_id,
             "lane": resolved_lane,
-            "kind": _round_kind(resolved_lane),
+            "kind": "review",
             "status": status,
             "reviewed_head": reviewed_head,
             "command": command,
@@ -319,96 +298,11 @@ def _upsert_round(
     return payload
 
 
-def _upsert_decision(
-    state: dict[str, Any],
-    *,
-    round_id: str,
-    lane: str,
-    command: str,
-    reviewed_head: str,
-) -> None:
-    if command not in DECISION_COMMANDS:
-        raise ValueError(
-            f"decision command must be one of: {', '.join(sorted(DECISION_COMMANDS))}"
-        )
-    payload = _compact(
-        {
-            "round_id": _required_text(round_id, field="round_id"),
-            "lane": _required_text(lane, field="lane"),
-            "command": command,
-            "reviewed_head": reviewed_head,
-        }
-    )
-    decisions = state.setdefault("decisions", [])
-    for item in decisions:
-        if not isinstance(item, dict) or item.get("round_id") != payload["round_id"]:
-            continue
-        existing = str(item.get("command") or "")
-        if existing != command:
-            raise ValueError(
-                f"round {payload['round_id']} already has decision command {existing}"
-            )
-        item.update(payload)
-        return
-    decisions.append(payload)
-
-
 def _set_stage(
     state: dict[str, Any], stage: str, pending_action: dict[str, Any] | None = None
 ) -> None:
     state["stage"] = stage
     state["pending_action"] = _compact(deepcopy(pending_action or {})) or None
-
-
-def _require_convergence_decision_inplace(
-    state: dict[str, Any], *, reason: str, conflict: str | None = None
-) -> None:
-    convergence = _convergence(state)
-    if convergence.get("status") == "DECISION_REQUIRED":
-        return
-    convergence.update(
-        status="DECISION_REQUIRED", reason=reason, conflict=conflict, decision=None
-    )
-    _set_stage(
-        state,
-        "decision-required",
-        {"kind": "convergence-decision", "reason": reason},
-    )
-
-
-def _record_accepted_findings_head_inplace(
-    state: dict[str, Any], *, reviewed_head: str, reviewed_tree: str | None
-) -> None:
-    convergence = _convergence(state)
-    material_id = _optional_text(reviewed_tree) or _required_text(
-        reviewed_head, field="reviewed_head"
-    )
-    heads = convergence["accepted_findings_heads"]
-    if any(
-        isinstance(item, dict) and item.get("tree") == material_id
-        for item in _effective_findings_heads(state)
-    ):
-        return
-    heads.append({"head": reviewed_head, "tree": material_id})
-    continued_head = bool(convergence.pop("continue_pending", False))
-    if (
-        continued_head
-        or len(_effective_findings_heads(state)) >= DEFAULT_ACCEPTED_FINDINGS_LIMIT
-    ):
-        _require_convergence_decision_inplace(state, reason="budget_exhausted")
-
-
-def record_contract_conflict(state: dict[str, Any], *, conflict: str) -> dict[str, Any]:
-    resolved = _required_text(conflict, field="conflict")
-    if state.get("stage") != STAGE_FIX_PENDING or not isinstance(
-        state.get("active_findings"), dict
-    ):
-        raise ValueError("--contract-conflict requires findings awaiting a fix")
-    next_state = _copy_state(state)
-    _require_convergence_decision_inplace(
-        next_state, reason="contract_conflict", conflict=resolved
-    )
-    return next_state
 
 
 def record_convergence_decision(
@@ -421,39 +315,6 @@ def record_convergence_decision(
         )
     next_state = _copy_state(state)
     convergence = _convergence(next_state)
-    if (resolved, convergence.get("status"), convergence.get("continue_pending")) == (
-        "CONTINUE",
-        "ACTIVE",
-        True,
-    ):
-        if (
-            next_state.get("stage") == STAGE_FIX_PENDING
-            and next_state.get("active_findings") is None
-        ):
-            current = _review_progress(next_state).get("current_step") or {}
-            for round_record in next_state.get("rounds", []):
-                if (
-                    round_record.get("round_id") == current.get("round_id")
-                    and round_record.get("kind") == "review"
-                    and round_record.get("status") == STAGE_DECISION_PENDING
-                    and not round_record.get("command")
-                ):
-                    # Earlier CONTINUE versions erased this completed round's action.
-                    profile = _profile_step_for_round(
-                        next_state, round_record["round_id"]
-                    )
-                    return mark_review_step_pending(
-                        next_state,
-                        round_id=round_record["round_id"],
-                        lane=round_record["lane"],
-                        step_index=profile["index"],
-                        step_name=profile["name"],
-                        reviewed_head=round_record["reviewed_head"],
-                        grading_required=bool(profile.get("grading_required")),
-                        arena_round=bool(profile.get("arena_round")),
-                        post_findings_rerun=bool(profile.get("post_findings_rerun")),
-                    )
-        return next_state
     if (
         convergence.get("status") == "DECIDED"
         and convergence.get("decision") == resolved
@@ -469,66 +330,11 @@ def record_convergence_decision(
     convergence["decision"] = resolved
     if resolved == "CONTINUE":
         convergence.update(status="ACTIVE", continue_used=True, continue_pending=True)
-        if next_state.get("stage") == "decision-required" and isinstance(
-            next_state.get("active_findings"), dict
-        ):
-            _set_stage(next_state, STAGE_FIX_PENDING)
+        next_state["stage"] = "awaiting_reply"
     else:
         convergence["status"] = "DECIDED"
         _set_stage(next_state, "convergence-decided")
     return next_state
-
-
-def record_contract_replan(state: dict[str, Any], *, conflict: str) -> dict[str, Any]:
-    pending = dict(state.get("pending_action") or {})
-    convergence = convergence_summary(state)
-    stage = state.get("stage")
-    active = state.get("active_findings")
-    recorded_conflict = (
-        convergence.get("reason") == "contract_conflict"
-        and convergence.get("conflict") == conflict
-        and (
-            (stage, convergence["status"]) == ("decision-required", "DECISION_REQUIRED")
-            or (stage, convergence["status"], convergence.get("decision"))
-            == ("convergence-decided", "DECIDED", "REPLAN")
-        )
-    )
-    if active is None:
-        has_findings = convergence["accepted_findings_heads"] > 0
-        eligible_stage = (
-            stage == STAGE_CREATED and pending.get("kind") == "run-review-step"
-        )
-    else:
-        has_findings = isinstance(active, dict)
-        eligible_stage = stage in {STAGE_FIX_PENDING, STAGE_FOLLOWUP_PENDING}
-    if not has_findings or not (
-        recorded_conflict or eligible_stage and convergence["status"] == "ACTIVE"
-    ):
-        raise ValueError(
-            "contract replan requires findings awaiting a fix or follow-up, "
-            "or an idle checkpoint between review steps after accepted findings"
-        )
-    if active is None and (
-        (state.get("deslop") or {}).get("status") == DESLOP_STATUS_DONE
-        or (state.get("review_progress") or {}).get("current_step")
-    ):
-        raise ValueError("cannot replan while a review is running or awaiting a decision")
-    if pending.get("wrapper_pid") is not None:
-        from review_suite_local import _process_is_running
-
-        if _process_is_running(pending["wrapper_pid"]):
-            raise ValueError(
-                "cannot replan while the follow-up wrapper is running; finish or stop its owning review command"
-            )
-    next_state = _copy_state(state)
-    if recorded_conflict:
-        return record_convergence_decision(next_state, decision="REPLAN")
-    _require_convergence_decision_inplace(
-        next_state,
-        reason="contract_conflict",
-        conflict=_required_text(conflict, field="conflict"),
-    )
-    return record_convergence_decision(next_state, decision="REPLAN")
 
 
 def _nonnegative_int(value: Any, *, field: str) -> int:
@@ -578,32 +384,6 @@ def _review_step_name(state: dict[str, Any], step_index: int) -> str | None:
     if step_index < 0 or step_index >= len(steps):
         return None
     return _optional_text(steps[step_index].get("name"))
-
-
-def _review_step_rerun_on_findings(state: dict[str, Any], step_index: int) -> bool:
-    steps = _review_plan_steps(state)
-    if step_index < 0 or step_index >= len(steps):
-        return False
-    return bool(steps[step_index].get("rerun_on_findings"))
-
-
-def _review_step_max_review_rounds(
-    state: dict[str, Any], step_index: int
-) -> int | None:
-    steps = _review_plan_steps(state)
-    if step_index < 0 or step_index >= len(steps):
-        return None
-    value = steps[step_index].get("max_review_rounds")
-    if value is None:
-        return None
-    rounds = _nonnegative_int(value, field="review_plan.steps[].max_review_rounds")
-    if rounds == 0:
-        raise ValueError("review_plan.steps[].max_review_rounds must be > 0")
-    return rounds
-
-
-def _findings_use_followup(state: dict[str, Any]) -> bool:
-    return _effective_mode(state) == "deep"
 
 
 def _profile_step_kind(step: dict[str, Any]) -> str:
@@ -686,8 +466,6 @@ def mark_review_step_pending(
     reviewed_head: str | None = None,
     grading_required: bool = False,
     arena_round: bool = False,
-    post_findings_rerun: bool = False,
-    fix_verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     index = _nonnegative_int(step_index, field="step_index")
     name = _required_text(step_name, field="step_name")
@@ -702,10 +480,6 @@ def mark_review_step_pending(
         action["grading_required"] = True
     if arena_round:
         action["arena_round"] = True
-    if post_findings_rerun:
-        action["post_findings_rerun"] = True
-    if isinstance(fix_verification, dict) and fix_verification:
-        action["fix_verification"] = _compact(deepcopy(fix_verification))
     next_state = mark_decision_pending(
         state,
         round_id=round_id,
@@ -719,17 +493,10 @@ def mark_review_step_pending(
         "round_id": _required_text(round_id, field="round_id"),
         "lane": _required_text(lane, field="lane"),
     }
-    if _review_step_rerun_on_findings(next_state, index):
-        profile_step["rerun_on_findings"] = True
-    max_review_rounds = _review_step_max_review_rounds(next_state, index)
-    if max_review_rounds is not None:
-        profile_step["max_review_rounds"] = max_review_rounds
     if grading_required:
         profile_step["grading_required"] = True
     if arena_round:
         profile_step["arena_round"] = True
-    if post_findings_rerun:
-        profile_step["post_findings_rerun"] = True
     for item in list(next_state.get("rounds") or []):
         if isinstance(item, dict) and item.get("round_id") == round_id:
             item["profile_step"] = {
@@ -737,11 +504,8 @@ def mark_review_step_pending(
                 for key in (
                     "index",
                     "name",
-                    "rerun_on_findings",
-                    "max_review_rounds",
                     "grading_required",
                     "arena_round",
-                    "post_findings_rerun",
                 )
                 if key in profile_step
             }
@@ -777,11 +541,6 @@ def _profile_step_for_round(
             payload["arena_round"] = True
         if pending.get("grading_required"):
             payload["grading_required"] = True
-        if pending.get("post_findings_rerun"):
-            payload["post_findings_rerun"] = True
-        max_review_rounds = _review_step_max_review_rounds(state, int(payload["index"]))
-        if max_review_rounds is not None:
-            payload["max_review_rounds"] = max_review_rounds
         return payload
     for item in list(state.get("rounds") or []):
         if not isinstance(item, dict) or item.get("round_id") != round_id:
@@ -794,36 +553,15 @@ def _profile_step_for_round(
                 "round_id": round_id,
                 "lane": item.get("lane"),
             }
-            if bool(profile_step.get("rerun_on_findings")):
-                payload["rerun_on_findings"] = True
-            if profile_step.get("max_review_rounds") is not None:
-                payload["max_review_rounds"] = profile_step.get("max_review_rounds")
             if bool(profile_step.get("arena_round")):
                 payload["arena_round"] = True
             if bool(profile_step.get("grading_required")):
                 payload["grading_required"] = True
-            if bool(profile_step.get("post_findings_rerun")):
-                payload["post_findings_rerun"] = True
             if bool(item.get("arena_round")):
                 payload["arena_round"] = True
             if bool(item.get("grading_required")):
                 payload["grading_required"] = True
             return payload
-    return None
-
-
-def _profile_round_id_for_findings(
-    state: dict[str, Any], active: dict[str, Any]
-) -> str | None:
-    candidates = (
-        active.get("profile_round_id"),
-        active.get("previous_round_id"),
-        active.get("round_id"),
-    )
-    for candidate in candidates:
-        round_id = _optional_text(candidate)
-        if round_id and _profile_step_for_round(state, round_id):
-            return round_id
     return None
 
 
@@ -864,21 +602,6 @@ def _complete_profile_step_from_metadata(
         completed_steps=completed,
     )
     return True
-
-
-def _complete_profile_step(
-    state: dict[str, Any], *, round_id: str, lane: str, reviewed_head: str
-) -> bool:
-    profile_step = _profile_step_for_round(state, round_id)
-    if not profile_step:
-        return False
-    return _complete_profile_step_from_metadata(
-        state,
-        profile_step=profile_step,
-        round_id=round_id,
-        lane=lane,
-        reviewed_head=reviewed_head,
-    )
 
 
 def _profile_step_is_discovery(profile_step: dict[str, Any]) -> bool:
@@ -923,99 +646,6 @@ def _advance_after_clean_discovery_or_arena(
         _set_review_progress(state, next_step_index=len(steps), current_step=None)
 
 
-def _profile_step_reruns_after_findings(
-    state: dict[str, Any], profile_step: dict[str, Any]
-) -> bool:
-    if bool(profile_step.get("rerun_on_findings")):
-        return True
-    try:
-        index = _nonnegative_int(profile_step.get("index"), field="profile_step.index")
-    except ValueError:
-        return False
-    return _review_step_rerun_on_findings(state, index)
-
-
-def _profile_step_has_fixed_findings_budget(
-    state: dict[str, Any], profile_step: dict[str, Any]
-) -> bool:
-    try:
-        index = _nonnegative_int(profile_step.get("index"), field="profile_step.index")
-    except ValueError:
-        return False
-    if index + 1 >= len(_review_plan_steps(state)):
-        return False
-    if bool(profile_step.get("rerun_on_findings")) or _review_step_rerun_on_findings(
-        state, index
-    ):
-        return False
-    return _profile_step_is_discovery(profile_step) or bool(
-        profile_step.get("arena_round")
-    )
-
-
-def _profile_step_max_review_rounds(
-    state: dict[str, Any], profile_step: dict[str, Any]
-) -> int | None:
-    if bool(profile_step.get("rerun_on_findings")):
-        return None
-    try:
-        index = _nonnegative_int(profile_step.get("index"), field="profile_step.index")
-    except ValueError:
-        return None
-    if _review_step_rerun_on_findings(state, index):
-        return None
-    value = profile_step.get("max_review_rounds")
-    if value is None:
-        return _review_step_max_review_rounds(state, index)
-    rounds = _nonnegative_int(value, field="profile_step.max_review_rounds")
-    if rounds == 0:
-        raise ValueError("profile_step.max_review_rounds must be > 0")
-    return rounds
-
-
-def _findings_fix_context(active: dict[str, Any]) -> dict[str, Any]:
-    return _compact(
-        {
-            "source_round_id": active.get("round_id"),
-            "source_lane": active.get("lane"),
-            "findings_reviewed_head": active.get("reviewed_head"),
-            "fix_head": active.get("fix_head"),
-            "github_note": active.get("note"),
-        }
-    )
-
-
-def _mark_profile_fix_review_needed_inplace(
-    state: dict[str, Any], active: dict[str, Any]
-) -> bool:
-    profile_round_id = _profile_round_id_for_findings(state, active)
-    profile_step = (
-        _profile_step_for_round(state, profile_round_id) if profile_round_id else None
-    )
-    if not profile_step:
-        return False
-    state["active_findings"] = None
-    if _profile_step_has_fixed_findings_budget(state, profile_step):
-        _complete_profile_step_from_metadata(
-            state,
-            profile_step=profile_step,
-            round_id=_required_text(
-                active.get("round_id"), field="active_findings.round_id"
-            ),
-            lane=_required_text(active.get("lane"), field="active_findings.lane"),
-            reviewed_head=_required_text(
-                active.get("reviewed_head"), field="active_findings.reviewed_head"
-            ),
-        )
-        action = _next_profile_step_action(state)
-    else:
-        action = _rewind_profile_step_action(state, profile_step)
-    action["fix_verification"] = _findings_fix_context(active)
-    _set_review_green(state, "unknown")
-    _set_stage(state, STAGE_CREATED, action)
-    return True
-
-
 def _last_completed_profile_round_id(state: dict[str, Any]) -> str | None:
     for item in reversed(_review_progress(state)["completed_steps"]):
         if not isinstance(item, dict):
@@ -1051,15 +681,6 @@ def mark_latest_profile_step_rerun_needed(
     _set_review_green(next_state, "unknown")
     _set_stage(next_state, STAGE_CREATED, action)
     return next_state
-
-
-def _next_github_round_id(state: dict[str, Any]) -> str:
-    count = sum(
-        1
-        for item in list(state.get("rounds") or [])
-        if isinstance(item, dict) and str(item.get("lane") or "") == "review-github"
-    )
-    return f"github-review-{count + 1}"
 
 
 def deslop_is_ready(state: dict[str, Any]) -> bool:
@@ -1128,8 +749,6 @@ def mark_deslop_done(
         "retry_count": int(recovery.get("retry_count") or 0),
     }
     action = _next_profile_step_action(next_state)
-    if context := dict(next_state.get("pending_action") or {}).get("fix_verification"):
-        action["fix_verification"] = context
     _set_stage(next_state, STAGE_CREATED, action)
     return next_state
 
@@ -1186,8 +805,6 @@ def mark_deslop_failed(
         "retry_count": int(recovery.get("retry_count") or 0) + 1,
     }
     action = {"kind": "run-deslop"}
-    if context := dict(next_state.get("pending_action") or {}).get("fix_verification"):
-        action["fix_verification"] = context
     _set_stage(next_state, STAGE_RETRY_REQUESTED, action)
     return next_state
 
@@ -1231,8 +848,6 @@ def mark_review_step_running(
     round_state_dir: str | None = None,
     grading_required: bool = False,
     arena_round: bool = False,
-    post_findings_rerun: bool = False,
-    fix_verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     index = _nonnegative_int(step_index, field="step_index")
     name = _required_text(step_name, field="step_name")
@@ -1251,10 +866,6 @@ def mark_review_step_running(
         action["grading_required"] = True
     if arena_round:
         action["arena_round"] = True
-    if post_findings_rerun:
-        action["post_findings_rerun"] = True
-    if isinstance(fix_verification, dict) and fix_verification:
-        action["fix_verification"] = _compact(deepcopy(fix_verification))
     _set_stage(next_state, STAGE_RUNNING, action)
     profile_step = {
         "index": index,
@@ -1262,17 +873,10 @@ def mark_review_step_running(
         "round_id": _required_text(round_id, field="round_id"),
         "lane": _required_text(lane, field="lane"),
     }
-    if _review_step_rerun_on_findings(next_state, index):
-        profile_step["rerun_on_findings"] = True
-    max_review_rounds = _review_step_max_review_rounds(next_state, index)
-    if max_review_rounds is not None:
-        profile_step["max_review_rounds"] = max_review_rounds
     if grading_required:
         profile_step["grading_required"] = True
     if arena_round:
         profile_step["arena_round"] = True
-    if post_findings_rerun:
-        profile_step["post_findings_rerun"] = True
     for item in list(next_state.get("rounds") or []):
         if isinstance(item, dict) and item.get("round_id") == round_id:
             item["profile_step"] = {
@@ -1280,11 +884,8 @@ def mark_review_step_running(
                 for key in (
                     "index",
                     "name",
-                    "rerun_on_findings",
-                    "max_review_rounds",
                     "grading_required",
                     "arena_round",
-                    "post_findings_rerun",
                 )
                 if key in profile_step
             }
@@ -1321,196 +922,6 @@ def mark_decision_pending(
     return next_state
 
 
-def record_findings_decision(
-    state: dict[str, Any],
-    *,
-    round_id: str,
-    lane: str,
-    reviewed_head: str | None = None,
-    reviewed_tree: str | None = None,
-) -> dict[str, Any]:
-    next_state = _copy_state(state)
-    head = reviewed_head or _state_head(next_state)
-    profile_step = _profile_step_for_round(next_state, round_id)
-    _upsert_decision(
-        next_state,
-        round_id=round_id,
-        lane=lane,
-        command=DECISION_FINDINGS,
-        reviewed_head=head,
-    )
-    _upsert_round(
-        next_state,
-        round_id=round_id,
-        lane=lane,
-        status="decided",
-        reviewed_head=head,
-        command=DECISION_FINDINGS,
-    )
-    next_state.setdefault("review_heads", {})["last_reviewed_head"] = head
-    next_state["active_findings"] = _compact(
-        {
-            "round_id": _required_text(round_id, field="round_id"),
-            "lane": _required_text(lane, field="lane"),
-            "reviewed_head": head,
-            "status": STAGE_FIX_PENDING,
-            "profile_round_id": round_id if profile_step else None,
-        }
-    )
-    _set_review_green(next_state, "unknown")
-    _set_stage(next_state, STAGE_FIX_PENDING)
-    _record_accepted_findings_head_inplace(
-        next_state, reviewed_head=head, reviewed_tree=reviewed_tree
-    )
-    return next_state
-
-
-def _active_findings(state: dict[str, Any]) -> dict[str, Any]:
-    active = state.get("active_findings")
-    if not isinstance(active, dict):
-        raise ValueError("no active findings are waiting for a transition")
-    return active
-
-
-def record_fixes_validated(
-    state: dict[str, Any], *, head: str, note: str
-) -> dict[str, Any]:
-    """Close accepted findings by caller validation without inventing a reviewer verdict."""
-    convergence = dict(state.get("convergence") or {})
-    exhausted = (
-        state.get("stage") == "decision-required"
-        and convergence.get("status") == "DECISION_REQUIRED"
-        and convergence.get("reason") == "budget_exhausted"
-        and not convergence.get("conflict")
-    )
-    if state.get("stage") not in {STAGE_FIX_PENDING, STAGE_FOLLOWUP_PENDING} and not exhausted:
-        raise ValueError("--fixes-validated requires accepted findings awaiting fixes")
-    next_state = _copy_state(state)
-    _archive_review_patch(next_state)
-    active = _active_findings(next_state)
-    note = _required_text(note, field="fix eligibility and validation note")
-    resolution = {
-        "source_round_id": active["round_id"],
-        "findings_head": active["reviewed_head"],
-        "head": head,
-        "note": note,
-    }
-    if exhausted:
-        resolution["convergence"] = convergence_summary(state)
-        # Resolve this finding without granting another findings head or CONTINUE.
-        _convergence(next_state).update(status="ACTIVE", reason=None, decision=None)
-    next_state.setdefault("validated_fixes", []).append(resolution)
-    next_state["active_findings"] = None
-    next_state["validation"] = {
-        "focused": "passed",
-        "full_suite": "unknown",
-        "ci": "unknown",
-        "review_green": "unknown",
-    }
-    next_state.setdefault("review_heads", {}).update(
-        last_fix_head=head,
-        last_reviewed_head=head,
-    )
-    _convergence(next_state).pop("continue_pending", None)
-    profile_round_id = _profile_round_id_for_findings(next_state, active)
-    if profile_round_id:
-        profile = _profile_step_for_round(next_state, profile_round_id)
-        if profile:
-            _complete_profile_step_from_metadata(
-                next_state,
-                profile_step=profile,
-                round_id=profile_round_id,
-                lane=profile["lane"],
-                reviewed_head=active["reviewed_head"],
-            )
-    if active.get("lane") == "review-github":
-        next_state["github_review"] = {
-            "status": GITHUB_RESULT_WAIVED,
-            "reviewed_head": head,
-            "note": f"{FIXES_VALIDATED_NOTE} {note}",
-        }
-    if review_profile_has_next_step(next_state):
-        _set_stage(next_state, STAGE_CREATED, _next_profile_step_action(next_state))
-    else:
-        _set_review_green(next_state, "passed")
-        _set_stage(next_state, STAGE_REVIEW_GREEN)
-    return next_state
-
-
-def mark_fix_detected(
-    state: dict[str, Any],
-    *,
-    head: str,
-) -> dict[str, Any]:
-    next_state = _copy_state(state)
-    if _convergence(next_state).get("status") == "DECISION_REQUIRED":
-        return next_state
-    active = _active_findings(next_state)
-    fix_head = _required_text(head, field="head")
-    active["fix_head"] = fix_head
-    next_state.setdefault("review_heads", {})["last_fix_head"] = fix_head
-    if _findings_use_followup(next_state):
-        active["status"] = STAGE_FOLLOWUP_PENDING
-        _set_stage(
-            next_state,
-            STAGE_FOLLOWUP_PENDING,
-            {
-                "kind": "run-followup",
-                "source_round_id": active.get("round_id"),
-                "since_head": active.get("reviewed_head"),
-                "head": fix_head,
-            },
-        )
-        return next_state
-    if _mark_profile_fix_review_needed_inplace(next_state, active):
-        return next_state
-    active["status"] = STAGE_FOLLOWUP_PENDING
-    _set_stage(
-        next_state,
-        STAGE_FOLLOWUP_PENDING,
-        {
-            "kind": "run-followup",
-            "source_round_id": active.get("round_id"),
-            "since_head": active.get("reviewed_head"),
-            "head": fix_head,
-        },
-    )
-    return next_state
-
-
-def mark_followup_review_pending(
-    state: dict[str, Any],
-    *,
-    round_id: str,
-    reviewed_head: str,
-    source_round_id: str,
-) -> dict[str, Any]:
-    next_state = mark_decision_pending(
-        state,
-        round_id=round_id,
-        lane="review-followup",
-        reviewed_head=reviewed_head,
-        pending_action={
-            "kind": "decision",
-            "round_id": round_id,
-            "lane": "review-followup",
-            "source_round_id": source_round_id,
-        },
-    )
-    active = _active_findings(next_state)
-    active["followup_round_id"] = _required_text(round_id, field="round_id")
-    active["followup_head"] = _required_text(reviewed_head, field="reviewed_head")
-    active["status"] = STAGE_DECISION_PENDING
-    for item in list(next_state.get("rounds") or []):
-        if isinstance(item, dict) and item.get("round_id") == round_id:
-            item["source_round_id"] = _required_text(
-                source_round_id, field="source_round_id"
-            )
-            break
-    next_state.setdefault("review_heads", {})["last_followup_head"] = reviewed_head
-    return next_state
-
-
 def _archive_review_patch(state: dict[str, Any]) -> None:
     state.pop("accepted_review", None)
     state.pop("accepted_review_scope", None)
@@ -1519,273 +930,11 @@ def _archive_review_patch(state: dict[str, Any]) -> None:
         state.setdefault("review_patch_history", []).append(receipt)
 
 
-def record_followup_clean(
-    state: dict[str, Any],
-    *,
-    round_id: str,
-    reviewed_head: str | None = None,
-) -> dict[str, Any]:
-    next_state = _copy_state(state)
-    _archive_review_patch(next_state)
-    active = _active_findings(next_state)
-    head = reviewed_head or active.get("fix_head") or _state_head(next_state)
-    _upsert_decision(
-        next_state,
-        round_id=round_id,
-        lane="review-followup",
-        command=DECISION_CLEAN,
-        reviewed_head=head,
-    )
-    _upsert_round(
-        next_state,
-        round_id=round_id,
-        lane="review-followup",
-        status="decided",
-        reviewed_head=head,
-        command=DECISION_CLEAN,
-        source_round_id=str(active.get("round_id") or ""),
-    )
-    active["followup_round_id"] = _required_text(round_id, field="round_id")
-    active["followup_head"] = head
-    next_state.setdefault("review_heads", {}).update(last_followup_head=head, last_reviewed_head=head)
-    _convergence(next_state).pop("continue_pending", None)
-    next_state["active_findings"] = None
-    profile_round_id = _profile_round_id_for_findings(next_state, active)
-    profile_step = (
-        _profile_step_for_round(next_state, profile_round_id)
-        if profile_round_id
-        else None
-    )
-    if profile_step and (
-        bool(active.get("rerun_profile_round"))
-        or _profile_step_reruns_after_findings(next_state, profile_step)
-    ):
-        _set_review_green(next_state, "unknown")
-        _set_stage(
-            next_state,
-            STAGE_CREATED,
-            _rewind_profile_step_action(next_state, profile_step),
-        )
-        return next_state
-    completed_profile_step = False
-    if profile_round_id:
-        profile_step = (
-            profile_step or _profile_step_for_round(next_state, profile_round_id) or {}
-        )
-        completed_profile_step = _complete_profile_step(
-            next_state,
-            round_id=profile_round_id,
-            lane=_required_text(profile_step.get("lane"), field="profile_step.lane"),
-            reviewed_head=head,
-        )
-    if completed_profile_step and review_profile_has_next_step(next_state):
-        _set_review_green(next_state, "unknown")
-        _set_stage(next_state, STAGE_CREATED, _next_profile_step_action(next_state))
-        return next_state
-    _set_review_green(next_state, "passed")
-    _set_stage(next_state, STAGE_REVIEW_GREEN)
-    return next_state
-
-
-def record_followup_findings(
-    state: dict[str, Any],
-    *,
-    round_id: str,
-    reviewed_head: str | None = None,
-    reviewed_tree: str | None = None,
-) -> dict[str, Any]:
-    next_state = _copy_state(state)
-    active = _active_findings(next_state)
-    head = reviewed_head or active.get("fix_head") or _state_head(next_state)
-    _upsert_decision(
-        next_state,
-        round_id=round_id,
-        lane="review-followup",
-        command=DECISION_FINDINGS,
-        reviewed_head=head,
-    )
-    _upsert_round(
-        next_state,
-        round_id=round_id,
-        lane="review-followup",
-        status="decided",
-        reviewed_head=head,
-        command=DECISION_FINDINGS,
-        source_round_id=str(active.get("round_id") or ""),
-    )
-    next_state.setdefault("review_heads", {}).update(last_followup_head=head, last_reviewed_head=head)
-    profile_round_id = active.get("profile_round_id") or _profile_round_id_for_findings(
-        next_state, active
-    )
-    next_state["active_findings"] = _compact(
-        {
-            "round_id": _required_text(round_id, field="round_id"),
-            "lane": "review-followup",
-            "reviewed_head": head,
-            "status": STAGE_FIX_PENDING,
-            "previous_round_id": active.get("round_id"),
-            "profile_round_id": profile_round_id,
-        }
-    )
-    _set_review_green(next_state, "unknown")
-    _set_stage(next_state, STAGE_FIX_PENDING)
-    _record_accepted_findings_head_inplace(
-        next_state, reviewed_head=head, reviewed_tree=reviewed_tree
-    )
-    return next_state
-
-
-def correct_inferred_followup_decision(
-    state: dict[str, Any], *, head: str, reason: str, verdict_digest: str
-) -> dict[str, Any]:
-    """Correct the latest inferred verdict while retaining its original audit records."""
-    active = _active_findings(state)
-    round_id = active["round_id"]
-    reviewed_head = active["reviewed_head"]
-    rounds = state.get("rounds") or []
-    decisions = state.get("decisions") or []
-    convergence = dict(state.get("convergence") or {})
-    heads = convergence.get("accepted_findings_heads") or []
-    if not (
-        convergence.get("reason") == "budget_exhausted"
-        and (
-            (state.get("stage"), convergence.get("status"))
-            == ("decision-required", "DECISION_REQUIRED")
-            or (
-                state.get("stage"),
-                convergence.get("status"),
-                convergence.get("decision"),
-            )
-            == ("convergence-decided", "DECIDED", "REPLAN")
-        )
-        and rounds
-        and decisions
-        and heads
-        and rounds[-1].get("round_id") == decisions[-1].get("round_id") == round_id
-        and rounds[-1].get("lane") == active.get("lane") == "review-followup"
-        and decisions[-1].get("command") == DECISION_FINDINGS
-        and decisions[-1].get("reviewed_head") == heads[-1].get("head") == reviewed_head
-        and rounds[-1].get("source_round_id") == active.get("previous_round_id")
-        and not any(
-            item.get("command") == DECISION_FINDINGS
-            and item.get("reviewed_head") == reviewed_head
-            for item in decisions[:-1]
-        )
-        and head != reviewed_head
-    ):
-        raise ValueError(
-            "correction requires the latest inferred clean follow-up at a budget checkpoint"
-        )
-    next_state = _copy_state(state)
-    correction = {
-        "round_id": round_id,
-        "reviewed_head": reviewed_head,
-        "head": head,
-        "reason": _required_text(reason, field="correction reason"),
-        "verdict_digest": _required_text(verdict_digest, field="stored verdict digest"),
-        "accepted_findings_index": len(heads) - 1,
-        "original_decision": deepcopy(decisions[-1]),
-        "original_convergence": convergence_summary(state),
-        "command": DECISION_CLEAN,
-    }
-    next_state.setdefault("decision_corrections", []).append(correction)
-    next_state["convergence"].update(
-        status="ACTIVE", decision=None, reason=None, conflict=None
-    )
-    # Reuse the clean transition, then restore the immutable original records.
-    next_state["decisions"].pop()
-    next_state["active_findings"]["round_id"] = rounds[-1]["source_round_id"]
-    next_state = record_followup_clean(
-        next_state, round_id=round_id, reviewed_head=reviewed_head
-    )
-    next_state["rounds"] = deepcopy(rounds)
-    next_state["decisions"] = deepcopy(decisions)
-    next_state["review_heads"]["last_reviewed_head"] = head
-    next_state["validation"].update(
-        dict.fromkeys(("focused", "full_suite", "ci"), "unknown")
-    )
-    return next_state
-
-
-def reject_automatic_findings(
-    state: dict[str, Any], *, reason: str, verdict_digest: str
-) -> dict[str, Any]:
-    """Record caller disagreement without rewriting the automatic decision."""
-    active = _active_findings(state)
-    rounds = state.get("rounds") or []
-    decisions = state.get("decisions") or []
-    convergence = dict(state.get("convergence") or {})
-    heads = convergence.get("accepted_findings_heads") or []
-    round_id, head = active["round_id"], active["reviewed_head"]
-    if not (
-        (
-            (state.get("stage"), convergence.get("status"))
-            == (STAGE_FIX_PENDING, "ACTIVE")
-            or (
-                state.get("stage"),
-                convergence.get("status"),
-                convergence.get("reason"),
-            )
-            == ("decision-required", "DECISION_REQUIRED", "budget_exhausted")
-        )
-        and not convergence.get("conflict")
-        and not convergence.get("continue_pending")
-        and rounds
-        and decisions
-        and heads
-        and rounds[-1].get("round_id") == decisions[-1].get("round_id") == round_id
-        and rounds[-1].get("lane") == decisions[-1].get("lane") == active.get("lane")
-        and decisions[-1].get("command") == DECISION_FINDINGS
-        and decisions[-1].get("source") in {None, "automatic"}
-        and decisions[-1].get("reviewed_head") == heads[-1].get("head") == head
-        and head == _state_head(state)
-        and not any(
-            item.get("head") == head or item.get("tree") == heads[-1].get("tree")
-            for item in heads[:-1]
-        )
-        and not any(
-            item.get("reviewed_head") == head
-            and item.get("command") == DECISION_FINDINGS
-            for item in decisions[:-1]
-        )
-    ):
-        raise ValueError(
-            "caller disagreement requires the latest unconsumed automatic findings decision"
-        )
-    next_state = _copy_state(state)
-    next_state.setdefault("finding_dispositions", []).append(
-        {
-            "round_id": round_id,
-            "reviewed_head": head,
-            "command": DECISION_CLEAN,
-            "source": "caller",
-            "reason": _required_text(reason, field="caller disagreement reason"),
-            "verdict_digest": _required_text(
-                verdict_digest, field="stored verdict digest"
-            ),
-            "accepted_findings_index": len(heads) - 1,
-            "original_decision": deepcopy(decisions[-1]),
-            "original_convergence": convergence_summary(state),
-        }
-    )
-    next_state["convergence"].update(
-        status="ACTIVE", decision=None, reason=None, conflict=None
-    )
-    # Reuse clean progression, then retain the original review and decision audit.
-    next_state["decisions"].pop()
-    if active["lane"] == "review-followup":
-        next_state["active_findings"]["round_id"] = active["previous_round_id"]
-        next_state = record_followup_clean(
-            next_state, round_id=round_id, reviewed_head=head
-        )
-    else:
-        next_state["active_findings"] = None
-        next_state = record_clean_decision(
-            next_state, round_id=round_id, lane=active["lane"], reviewed_head=head
-        )
-    next_state["rounds"] = deepcopy(rounds)
-    next_state["decisions"] = deepcopy(decisions)
-    return next_state
+def queue_fresh_round(state: dict[str, Any], record: dict[str, Any]) -> None:
+    profile = _profile_step_for_round(state, record["round_id"])
+    if not profile:
+        raise ValueError("No correctness step to restart")
+    _set_stage(state, STAGE_CREATED, _rewind_profile_step_action(state, profile))
 
 
 def record_clean_decision(
@@ -1795,21 +944,12 @@ def record_clean_decision(
     lane: str,
     reviewed_head: str | None = None,
 ) -> dict[str, Any]:
+    if has_open_p1(state["comments"]):
+        raise ValueError("Blocking findings require a disposition before signoff")
     next_state = _copy_state(state)
     _archive_review_patch(next_state)
     resolved_lane = _required_text(lane, field="lane")
     head = reviewed_head or _state_head(next_state)
-    active = next_state.get("active_findings")
-    if isinstance(active, dict):
-        raise ValueError("findings require a clean follow-up before advancing")
-
-    _upsert_decision(
-        next_state,
-        round_id=round_id,
-        lane=resolved_lane,
-        command=DECISION_CLEAN,
-        reviewed_head=head,
-    )
     _upsert_round(
         next_state,
         round_id=round_id,
@@ -1842,7 +982,7 @@ def record_clean_decision(
 
 def can_advance_or_anchor(state: dict[str, Any]) -> bool:
     return (
-        state.get("active_findings") is None
+        state.get("stage") in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}
         and dict(state.get("validation") or {}).get("review_green") == "passed"
     )
 
@@ -1853,7 +993,6 @@ def record_github_result(
     result: str,
     note: str | None = None,
     reviewed_head: str | None = None,
-    reviewed_tree: str | None = None,
 ) -> dict[str, Any]:
     resolved_result = _required_text(result, field="github_result")
     if resolved_result not in GITHUB_RESULT_COMMANDS:
@@ -1877,43 +1016,10 @@ def record_github_result(
     if resolved_result != GITHUB_RESULT_FINDINGS:
         return next_state
 
-    profile_round_id = _last_completed_profile_round_id(next_state)
-    if not profile_round_id:
-        raise ValueError(
-            "--github-result findings requires a completed local signoff step"
-        )
-    round_id = _next_github_round_id(next_state)
-    _upsert_round(
-        next_state,
-        round_id=round_id,
-        lane="review-github",
-        status="decided",
-        reviewed_head=head,
-        command=DECISION_FINDINGS,
-    )
-    _upsert_decision(
-        next_state,
-        round_id=round_id,
-        lane="review-github",
-        command=DECISION_FINDINGS,
-        reviewed_head=head,
-    )
-    next_state["active_findings"] = _compact(
-        {
-            "round_id": round_id,
-            "lane": "review-github",
-            "reviewed_head": head,
-            "status": STAGE_FIX_PENDING,
-            "profile_round_id": profile_round_id,
-            "rerun_profile_round": True,
-            "note": note,
-        }
-    )
+    if not _last_completed_profile_round_id(next_state):
+        raise ValueError("--github-result findings requires a completed local signoff step")
     _set_review_green(next_state, "unknown")
-    _set_stage(next_state, STAGE_FIX_PENDING)
-    _record_accepted_findings_head_inplace(
-        next_state, reviewed_head=head, reviewed_tree=reviewed_tree
-    )
+    _set_stage(next_state, STAGE_GITHUB_FIX_PENDING)
     return next_state
 
 
@@ -1944,8 +1050,6 @@ def mark_arena_recovery_requested(
     step_index: int,
     step_name: str,
     round_state_dir: str | None = None,
-    post_findings_rerun: bool = False,
-    fix_verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     index = _nonnegative_int(step_index, field="step_index")
     name = _required_text(step_name, field="step_name")
@@ -1966,10 +1070,6 @@ def mark_arena_recovery_requested(
         "step": name,
         "round_state_dir": _optional_text(round_state_dir),
     }
-    if post_findings_rerun:
-        action["post_findings_rerun"] = True
-    if isinstance(fix_verification, dict) and fix_verification:
-        action["fix_verification"] = _compact(deepcopy(fix_verification))
     _set_stage(next_state, STAGE_RETRY_REQUESTED, action)
     return next_state
 
@@ -1989,18 +1089,12 @@ def mark_review_step_retry(
     *,
     step_index: int,
     step_name: str,
-    post_findings_rerun: bool = False,
-    fix_verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     index = _nonnegative_int(step_index, field="step_index")
     name = _required_text(step_name, field="step_name")
     next_state = mark_recovery_resolved(state)
     _set_review_progress(next_state, next_step_index=index, current_step=None)
     action = {"kind": "run-review-step", "step_index": index, "step": name}
-    if post_findings_rerun:
-        action["post_findings_rerun"] = True
-    if isinstance(fix_verification, dict) and fix_verification:
-        action["fix_verification"] = _compact(deepcopy(fix_verification))
     _set_stage(next_state, STAGE_CREATED, action)
     return next_state
 

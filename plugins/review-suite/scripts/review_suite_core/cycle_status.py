@@ -8,6 +8,7 @@ from pathlib import Path
 
 from typing import Any
 
+from .comments import status_counts
 from .round_store import load_round, unique_round_state_dirs
 from .cycle_store import UnknownReviewIdError, load_cycle_by_public_id
 from .state_locations import read_state_dir
@@ -148,7 +149,7 @@ def review_ladder_summary(
 
         accepted = acceptance(state, comparison_head) if comparison_head else None
     validation_head = comparison_head if recorded else None
-    if accepted and convergence_summary(state).get("status") == "ACTIVE" and not state.get("active_findings"):
+    if accepted and convergence_summary(state).get("status") == "ACTIVE":
         original = accepted["reviewed_head"]
         # Patch acceptance binds local signoff independently of unfinished external gates.
         # Keep every historical receipt on the commit that was actually inspected.
@@ -382,11 +383,7 @@ def convergence_restart_decision(state: dict[str, Any]) -> str | None:
     if state.get("stage") != "convergence-decided" or convergence.get("status") != "DECIDED":
         return None
     decision = convergence.get("decision")
-    if decision == "RESLICE" or (
-        decision == "REPLAN"
-        and convergence.get("reason") == "budget_exhausted"
-        and state.get("active_findings")
-    ):
+    if decision in {"RESLICE", "REPLAN"}:
         return decision
     return None
 
@@ -554,7 +551,7 @@ def route_convergence(
 ) -> None:
     """Report a non-active convergence checkpoint as the cycle's status."""
     if convergence.get("status") == "DECISION_REQUIRED":
-        payload["status"] = "decision_required"
+        payload["status"] = "convergence_pause" if state.get("stage") == "convergence_pause" else "decision_required"
         payload["next_action"] = "caller_decision"
     else:
         payload["status"] = str(convergence.get("decision") or "decided").lower()
@@ -852,6 +849,10 @@ def public_cycle_status(payload: dict[str, Any], state: dict[str, Any]) -> dict[
     ):
         if key in payload:
             public[key] = payload[key]
+    if "comments" in state:
+        counts = status_counts(state["comments"])
+        counts.pop("superseded", None)
+        public["comments"] = counts
     convergence = convergence_summary(state)
     if convergence["status"] != "ACTIVE":
         route_convergence(public, convergence, state=state)
@@ -859,6 +860,12 @@ def public_cycle_status(payload: dict[str, Any], state: dict[str, Any]) -> dict[
 
 
 def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str:
+    if state.get("stage") == "deadlock":
+        return "caller_decision"
+    if state.get("stage") == "awaiting_reply" and any(
+        item["status"] in {"open", "not_addressed"} for item in state["comments"]["items"]
+    ):
+        return "findings_reply"
     if summary["done"]:
         return "none"
     if summary["review_ladder"] == "invalidated":

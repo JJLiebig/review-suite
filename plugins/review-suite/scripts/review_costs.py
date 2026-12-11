@@ -1075,7 +1075,7 @@ def render_review_cost_markdown(rows: list[ReviewCostRow]) -> str:
     lines = [
         "# Review Cost Ledger",
         "",
-        "Generated from local review-suite state. Base/Deep/FU columns are reviewer session counts.",
+        "Generated from local review-suite state. Base and Deep count reviewer sessions.",
         "",
     ]
     if not rows:
@@ -1087,8 +1087,8 @@ def render_review_cost_markdown(rows: list[ReviewCostRow]) -> str:
             [
                 f"# {repo}",
                 "",
-                "| Date | Folder | Branch | PR | Worker Model | Impl Tokens | Impl Cost | Base | Deep | FU | Review Time | Review Tokens | Review Cost | Total Cost |",
-                "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                "| Date | Folder | Branch | PR | Worker Model | Impl Tokens | Impl Cost | Base | Deep | Review Time | Review Tokens | Review Cost | Total Cost |",
+                "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         repo_rows = sorted(
@@ -1114,7 +1114,6 @@ def render_review_cost_markdown(rows: list[ReviewCostRow]) -> str:
                         f"${row.implementation_cost_usd:.2f}",
                         str(row.lane_sessions.get("review_base", 0)),
                         str(row.lane_sessions.get("review_deep", 0)),
-                        str(row.lane_sessions.get("review_followup", 0)),
                         _md_cell(format_duration(row.review_seconds)),
                         format_compact_number(row.tokens),
                         f"${row.cost_usd:.2f}",

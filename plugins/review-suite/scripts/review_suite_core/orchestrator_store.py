@@ -10,7 +10,6 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from .cycle_status import convergence_summary
 from .cycle_store import (
     CALLER_PUBLIC_ID_RE as CALLER_PUBLIC_ID_RE,
     UnknownReviewIdError as UnknownReviewIdError,
@@ -171,7 +170,7 @@ def create_cycle_with_public_id(
 
 
 def save_cycle(
-    state_dir: Path, state: dict[str, Any], *, claim_followup: bool = False,
+    state_dir: Path, state: dict[str, Any], *,
     preserve_validation: bool = False, validation_only: bool = False,
     pending_base_round: str | None = None,
 ) -> dict[str, Any]:
@@ -196,33 +195,6 @@ def save_cycle(
                 # The decision owns signoff. Validation commands own the other fields.
                 validation["review_green"] = review_green
             payload["validation"] = validation
-        if current and (prior_rounds := current.get("prior_followup_round_ids")):
-            payload["prior_followup_round_ids"] = list(prior_rounds)
-        if claim_followup and current is not None:
-            from review_suite_local import _process_is_running
-
-            if (
-                current.get("stage") not in {"fix-pending", "followup-pending"}
-                or convergence_summary(current)["status"] != "ACTIVE"
-                or dict(current.get("active_findings") or {}).get("round_id")
-                != dict(payload.get("active_findings") or {}).get("round_id")
-            ):
-                raise ValueError(
-                    "source review changed before follow-up launch; inspect its status and follow the current action"
-                )
-            pending = current.get("pending_action") or {}
-            if _process_is_running(pending.get("wrapper_pid")):
-                raise ValueError(
-                    "follow-up wrapper is already running; wait for its owning review command"
-                )
-            previous_id = pending.get("round_id")
-            new_id = (payload.get("pending_action") or {}).get("round_id")
-            if previous_id and previous_id != new_id:
-                # Keep ownership of an interrupted round after its retry takes over.
-                prior_rounds = payload.setdefault("prior_followup_round_ids", [])
-                if previous_id not in prior_rounds:
-                    prior_rounds.append(previous_id)
-            payload["convergence"] = deepcopy(current["convergence"])
         if current and dict(current.get("superseded_by") or {}).get("review"):
             return current
         if current:
@@ -234,39 +206,6 @@ def save_cycle(
             ) or (stored_cleanup == "closed" and incoming_cleanup == "done"):
                 # A late resume cannot erase a completed cleanup or its acknowledgement.
                 return current
-        if current and current.get("stage") == "followup-pending":
-            from review_suite_local import _process_is_running
-
-            if _process_is_running(
-                dict(current.get("pending_action") or {}).get("wrapper_pid")
-            ):
-                if payload.get("stage") in {"fix-pending", "followup-pending"}:
-                    for key in ("stage", "pending_action"):
-                        payload[key] = deepcopy(current[key])
-                elif not (
-                    payload.get("stage") == "decision-pending"
-                    and dict(payload.get("pending_action") or {}).get("lane")
-                    == "review-followup"
-                    and dict(payload.get("pending_action") or {}).get("round_id")
-                    == dict(current.get("pending_action") or {}).get("round_id")
-                ):
-                    raise ValueError(
-                        "follow-up wrapper is running; finish or stop its owning review command before changing convergence"
-                    )
-        incoming_convergence = dict(payload.get("convergence") or {})
-        if (
-            current
-            and incoming_convergence.get("status") == "DECISION_REQUIRED"
-            and incoming_convergence.get("reason") == "contract_conflict"
-            and incoming_convergence != current.get("convergence")
-            and (
-                current.get("stage") != "fix-pending"
-                or current.get("active_findings") != payload.get("active_findings")
-            )
-        ):
-            raise ValueError(
-                "source findings changed before contract conflict was recorded; inspect its status and follow the current action"
-            )
         return _save_cycle_unlocked(state_dir, payload)
 
 
@@ -303,25 +242,7 @@ def reserve_cycle_successor(
     source: dict[str, Any],
     successor: dict[str, Any],
 ) -> tuple[dict[str, Any], bool]:
-    return _reserve_cycle_successor(state_dir, source=source, successor=successor, existing=False)
-
-
-def existing_contract_link(
-    state: dict[str, Any], *, successor_id: str, conflict: str,
-) -> bool:
-    """Recognize retries and refuse redirects from a different decision."""
-    redirect = state.get("superseded_by") or {}
-    if not (existing_id := redirect.get("review")):
-        return False
-    if existing_id != successor_id:
-        raise ValueError(f"source review cycle already has a different successor: {existing_id}")
-    convergence = convergence_summary(state)
-    if redirect.get("kind") != "contract-replan" or (
-        convergence["status"], convergence.get("decision"),
-        convergence.get("reason"), convergence.get("conflict"),
-    ) != ("DECIDED", "REPLAN", "contract_conflict", conflict):
-        raise ValueError(f"source review already points to {existing_id} without the requested contract replan for {conflict}")
-    return True
+    return _reserve_cycle_successor(state_dir, source=source, successor=successor)
 
 
 def superseding_cycle(
@@ -355,16 +276,6 @@ def _lock_unlinked_successor(
                     f"successor review {successor['public_id']} is already linked from {predecessor}"
                 )
         yield
-
-
-def link_cycle_successor(
-    state_dir: Path,
-    *,
-    source: dict[str, Any],
-    successor: dict[str, Any],
-) -> None:
-    with _lock_unlinked_successor(state_dir, source=source, successor=successor):
-        _reserve_cycle_successor(state_dir, source=source, successor=successor, existing=True)
 
 
 def link_github_fallback(
@@ -402,7 +313,6 @@ def _reserve_cycle_successor(
     *,
     source: dict[str, Any],
     successor: dict[str, Any],
-    existing: bool,
 ) -> tuple[dict[str, Any], bool]:
     source_key = str(source.get("cycle_key") or "").strip()
     if not source_key:
@@ -414,10 +324,6 @@ def _reserve_cycle_successor(
         superseded = dict(current.get("superseded_by") or {})
         existing_id = str(superseded.get("review") or "").strip()
         if existing_id:
-            if existing:
-                existing_contract_link(
-                    current, successor_id=successor["public_id"], conflict=source["convergence"]["conflict"],
-                )
             existing_key = str(superseded.get("cycle_key") or "").strip()
             requested_key = str(successor.get("cycle_key") or "").strip()
             if existing_key != requested_key:
@@ -425,41 +331,9 @@ def _reserve_cycle_successor(
                     f"source review cycle already has a different successor: {existing_id}"
                 )
             return load_cycle_by_public_id(state_dir, existing_id), False
-        replanned = None
-        if dict(source.get("superseded_by") or {}).get("kind") == "contract-replan":
-            if any(
-                source.get(key) != current.get(key)
-                for key in ("identity", "active_findings")
-            ):
-                raise ValueError(
-                    "source review changed during contract replan; inspect its status and retry"
-                )
-            from .orchestrator_state import record_contract_replan
-
-            # A new round or decision can change eligibility without changing active findings.
-            replanned = record_contract_replan(
-                current, conflict=source["convergence"]["conflict"]
-            )
-        if existing:
-            saved_successor = load_cycle_by_key(state_dir, successor["cycle_key"])
-            if saved_successor is None or any(
-                saved_successor.get(key) != successor.get(key)
-                for key in ("public_id", "identity", "mode", "review_brief")
-            ):
-                raise ValueError("successor review changed while linking; inspect its status and retry")
-            if saved_successor.get("superseded_by"):
-                raise ValueError("successor review is already superseded")
-            if saved_successor.get("stage") == "aborted":
-                raise ValueError("successor review is aborted")
-            # A restart-created successor carries its backlink in its own state.
-            if predecessor := (saved_successor.get("restart") or {}).get("supersedes"):
-                raise ValueError(f"successor review is already linked from {predecessor}")
-        else:
-            saved_successor = _save_cycle_unlocked(state_dir, successor)
+        saved_successor = _save_cycle_unlocked(state_dir, successor)
         saved_source = deepcopy(current)
         for key in ("stage", "pending_action", "recovery", "superseded_by"):
             saved_source[key] = deepcopy(source.get(key))
-        if replanned is not None:
-            saved_source["convergence"] = deepcopy(replanned["convergence"])
         _save_successor_link(state_dir, source=saved_source, successor=saved_successor)
         return saved_successor, True
