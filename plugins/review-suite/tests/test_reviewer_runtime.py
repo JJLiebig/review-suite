@@ -215,16 +215,21 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             assert command[-3:] == ["resume", session, "-"]
         else:
             assert "resume" not in command
-        assert "-s" not in command
-        assert 'default_permissions="reviewer"' in command
-        filesystem = tomllib.loads(next(
-            arg for arg in command if arg.startswith("permissions=")
-        ))["permissions"]["reviewer"]
-        assert filesystem["filesystem"][":minimal"] == "read"
-        assert filesystem["filesystem"][":workspace_roots"] == "read"
-        assert filesystem["filesystem"][str((source / ".git").resolve())] == "read"
-        assert set(filesystem["filesystem"].values()) == {"read"}
-        assert filesystem["network"] == {"enabled": False}
+        if sys.platform == "win32":
+            # Windows' unelevated sandbox can't enforce per-path reads; plain read-only.
+            assert command[command.index("-s") + 1] == "read-only"
+            assert not any(arg.startswith("permissions=") for arg in command)
+        else:
+            assert "-s" not in command
+            assert 'default_permissions="reviewer"' in command
+            filesystem = tomllib.loads(next(
+                arg for arg in command if arg.startswith("permissions=")
+            ))["permissions"]["reviewer"]
+            assert filesystem["filesystem"][":minimal"] == "read"
+            assert filesystem["filesystem"][":workspace_roots"] == "read"
+            assert filesystem["filesystem"][str((source / ".git").resolve())] == "read"
+            assert set(filesystem["filesystem"].values()) == {"read"}
+            assert filesystem["network"] == {"enabled": False}
         assert command[command.index("-C") + 1] == str(root)
         assert {
             command[index + 1] for index, arg in enumerate(command) if arg == "--disable"

@@ -130,7 +130,9 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
             tool_name="review-suite", review_root=root, subcommand="exec",
             model=model, reasoning_effort=effort, service_tier=service_tier,
             allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
-            sandbox_mode=None,
+            # Windows' unelevated sandbox can't enforce per-path read limits and refuses
+            # to start commands under them, so reviewers there use plain read-only.
+            sandbox_mode="read-only" if sys.platform == "win32" else None,
         )
         config = {"findings": {
             "command": server[0], "args": server[1:], "required": True,
@@ -152,8 +154,13 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
             "-c", "skills.include_instructions=false",
             "-c", "tools.update_plan.enabled=false",
             "-c", 'web_search="disabled"',
-            "-c", 'default_permissions="reviewer"',
-            "-c", f"permissions={_toml_literal(permissions)}",
+        ]
+        if sys.platform != "win32":
+            command += [
+                "-c", 'default_permissions="reviewer"',
+                "-c", f"permissions={_toml_literal(permissions)}",
+            ]
+        command += [
             "-c", f"projects={_toml_literal({str(root): {'trust_level': 'untrusted'}})}",
             "-c", f"mcp_servers={_toml_literal(config)}",
             "-c", f"instructions={_toml_literal(CODEX_REVIEW_BASE_INSTRUCTIONS)}",
