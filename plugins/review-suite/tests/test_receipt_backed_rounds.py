@@ -14,7 +14,7 @@ import review_suite_arena as arena
 import review_suite_local as local
 from review_suite_core import reviewer_runtime
 from review_suite_core.findings_tool import respond
-from test_review_orchestrator_cli import _commit_file, _init_repo
+from test_review_orchestrator_cli import _commit_file, _git, _init_repo
 
 
 @pytest.mark.parametrize(("graded", "omit_receipt", "delta"), [
@@ -24,6 +24,9 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
     repository = tmp_path / "repo"
     _init_repo(repository)
     base = _commit_file(repository, "src.py", "before\n", "base")
+    if delta:
+        previous_head = _commit_file(repository, "removed.py", "one\ntwo\nthree\n", "previous patch")
+        _git(repository, "rm", "removed.py")
     head = _commit_file(repository, "src.py", "one\ntwo\nthree\n", "reviewed")
     state_dir = tmp_path / "state"
     variants = [{"id": key, "model": "gpt-6.2-sol", "reasoning_effort": "low",
@@ -31,9 +34,12 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
     roster = {"settings": {}, "variants": variants}
     scope = {"base": "branch-base", "merge_base": base, "reviewed_head": head}
     if delta:
-        scope["patch_delta"] = {"reviewed_base": "prior-base", "reviewed_head": "prior-head"}
+        scope["patch_delta"] = {"reviewed_base": base, "reviewed_head": previous_head}
     expected_launches = 1 if delta else 2
-    finding = {"severity": "P1", "path": "src.py", "line": 3, "text": "Wrong input is accepted."}
+    finding = {
+        "severity": "P1", "path": "removed.py" if delta else "src.py",
+        "line": 3, "text": "Wrong input is accepted.",
+    }
     started = []
     launches = []
     monkeypatch.setattr(local, "_base_review_scope", lambda **_: (scope, "base"))
@@ -62,7 +68,7 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
         assert "Review result:" not in input
         if delta:
             assert "Review only changes to the PR patch" in input
-            assert "git diff --binary prior-base prior-head" in input
+            assert f"git diff --binary {base} {previous_head}" in input
         turn = Path(command[1])
         slot = turn.parent.name
         if not (omit_receipt and slot == "bravo"):

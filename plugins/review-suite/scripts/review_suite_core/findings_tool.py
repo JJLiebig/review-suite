@@ -65,6 +65,8 @@ def _validate_locations(turn: Path, records: list, items: list) -> list:
             blob = _blob_at(root, target["head"], relative)
             if blob is None and target["base"]:
                 blob = _blob_at(root, target["base"], relative)
+            if blob is None and (previous_head := target.get("previous_head")):
+                blob = _blob_at(root, previous_head, relative)
             # A flagged base change may itself have deleted the file before the PR diff starts.
             interaction = target.get("base_interaction")
             if blob is None and interaction and relative in interaction["paths"]:

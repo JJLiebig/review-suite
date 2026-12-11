@@ -209,6 +209,8 @@ def run_reviewer_turn(
         snapshot_base = None
     turn.mkdir(mode=0o700, parents=True)
     snapshot = {"root": str(root), "head": head, "base": snapshot_base}
+    if patch_delta is not None:
+        snapshot["previous_head"] = patch_delta["reviewed_head"]
     if interaction_diffs:
         flagged_diff = interaction_diffs["Flagged base diff"]
         separator = flagged_diff.index("--")
