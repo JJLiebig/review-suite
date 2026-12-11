@@ -236,7 +236,7 @@ def test_bare_id_runs_clean_base_deslop_and_signoff_in_one_call(flow, monkeypatc
     flow["responses"].extend([[[], []], [[]], [[]]])
     output = flow["cli"](raw=True)
     prerequisite, command = output.splitlines()
-    assert "Push the reviewed commit and create or update the PR." in prerequisite
+    assert "For PR work, push the reviewed commit, create or update the PR, and run GitHub review." in prerequisite
     assert "--github-result" in prerequisite
     assert command.endswith(f"--id {REVIEW_ID} --github-review")
     assert [step["step_name"] for step in flow["rounds"]] == ["base-signoff", "deslop", "final-signoff"]
@@ -274,7 +274,11 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
         output = run_command(reply_command.replace("JSON_ARRAY", shlex.quote(payload)))
 
     prerequisite, command = output.splitlines()
-    assert "Push the reviewed commit and create or update the PR." in prerequisite
+    assert "For PR work, push the reviewed commit, create or update the PR, and run GitHub review." in prerequisite
+    assert (
+        "For assigned local-only work with no remote or PR, skip GitHub review "
+        "and ask the caller to approve any GitHub and hosted CI waivers."
+    ) in prerequisite
     assert "--github-result" in prerequisite
     handoff_id = re.search(r"--id (rvw_[a-z0-9]+) --github-review$", command)[1]
     if has_findings:

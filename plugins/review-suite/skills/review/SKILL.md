@@ -8,6 +8,8 @@ description: "Run local code review and reply to findings; choose fast, base, or
 Start from a clean, committed worktree using the installed launcher.
 Run relevant validation before starting and keep required checks current.
 
+## 1. Start once
+
 ```sh
 python "<review-suite-plugin-root>/scripts/review.py" --id <id> --cd <worktree>
 ```
@@ -25,7 +27,9 @@ explicitly requested dogfooding.
   Deslop checks the frozen brief and can propose removing a whole mechanism.
   An explicit `--skip-deslop` at creation omits the pass.
 
-Start already prints numbered findings sorted by path and line. Trace each
+## 2. Reply to the printed findings
+
+Start prints numbered findings sorted by path and line. Trace each
 finding to a reachable trigger. Commit and validate accepted fixes, then reply
 to all outstanding IDs in one batch. Use an integer ID or a list of IDs for
 findings that share one response.
@@ -34,7 +38,8 @@ findings that share one response.
 python "<review-suite-plugin-root>/scripts/review.py" reply --id <id> '[[[1,3],"fixed","abc1234","Corrected the calculation"],[2,"rejected","This entry point cannot reach that branch"]]'
 ```
 
-The reply advances the review and prints the next findings or action. Accepted
+The reply advances the review and prints the next findings or action. Follow
+the emitted command. Accepted
 P0/P1 correctness fixes start a fresh round. Other replies return to the original
 reviewer, including all deslop replies. Send deadlocks to the caller for `--decide`.
 
@@ -45,9 +50,15 @@ on a clean review or when a later validation gate is due.
 python "<review-suite-plugin-root>/scripts/review.py" reply --id <id> '[]' --focused-validation passed --full-suite passed --ci passed
 ```
 
-Record authorized waivers as `waived` with `--validation-note "<why>"`. Wait for
-required checks before calling the PR merge-ready. Follow the emitted
+Omit `--validation-note` unless the same reply sets `--full-suite waived`
+or `--ci waived`. Get caller approval for a waiver and give its reason in
+`--validation-note`. Wait for required checks before calling the PR
+merge-ready. Follow the emitted
 [GitHub action](../review-github/SKILL.md) when that lane applies.
+
+Hand off when the launcher prints `done: accepted <7-char sha>`. Skip
+`--status`, `--show-status`, `--show-findings`, `--help`, list and continue
+as routine progress or handoff checks.
 
 For interrupted reviews, a caller decision, a base check or Arena grading, see
 [review recovery](references/recovery.md). A moving `main` alone does not
