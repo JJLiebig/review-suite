@@ -112,6 +112,12 @@ def _review_command(public_id: str, *, extra: tuple[str, ...] = ()) -> str:
     )
 
 
+def _reply_command(public_id: str, payload: str, *options: str) -> str:
+    return format_command([
+        sys.executable, _script_path("review.py"), "reply", "--id", public_id, payload, *options,
+    ])
+
+
 def _orchestrator_validation_status_command(public_id: str, blockers: list[str]) -> str:
     args: list[str] = []
     for blocker in blockers:
@@ -129,7 +135,7 @@ def _orchestrator_validation_status_command(public_id: str, blockers: list[str])
             )
     if any(blocker.endswith(":waived_without_note") for blocker in blockers):
         args.extend(["--validation-note", "WAIVER_REASON"])
-    return _review_command(public_id, extra=tuple(args))
+    return _reply_command(public_id, "[]", *args)
 
 
 def _orchestrator_validation_blocker_action(
@@ -377,8 +383,11 @@ def _orchestrator_action(
             action = {"cmd": _review_command(public_id)}
     elif stage == "confirming":
         action = {"note": "Wait for the reviewer confirmations. Continue this id if interrupted."}
-    elif stage in {"awaiting_reply", "deadlock"}:
-        action = {"cmd": format_command([sys.executable, _script_path("review.py"), "findings", "list", "--id", public_id])}
+    elif stage == "awaiting_reply":
+        action = {"cmd": _reply_command(public_id, "JSON_ARRAY")}
+    elif stage == "deadlock":
+        item = next(item for item in state["comments"]["items"] if item["status"] == "deadlock")
+        action = {"cmd": _review_command(public_id, extra=("--decide", str(item["id"]), "accept|reject", "--reason", "REASON"))}
     elif stage in {"review-green", "local-green-handoff"}:
         summary = review_ladder_summary(state, current_head=current_head)
         if summary.get("review_ladder") == "invalidated":

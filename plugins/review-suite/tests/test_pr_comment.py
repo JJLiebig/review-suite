@@ -71,18 +71,16 @@ def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, gi
     cli = conversation_flow["cli"]
     calls = len(github.calls)
     cli("--show-status", "--json")
-    cli("findings", "list")
+    cli("--show-findings")
     assert len(github.calls) == calls
-    cli("findings", "reply", '[[1,"rejected","Excluded from deployment."]]')
-    assert "Excluded from deployment." in github.comment["body"]
     conversation_flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "maintain", "Actually reachable."]]}
-    cli()
+    cli("reply", '[[1,"rejected","Excluded from deployment."]]')
+    assert "Excluded from deployment." in github.comment["body"]
     assert "**(deadlock)**" in github.comment["body"]
     assert "Actually reachable." in github.comment["body"]
-    cli("--decide", "1", "reject", "--reason", "Caller checked scope")
+    assert cli("--decide", "1", "reject", "--reason", "Caller checked scope")["done"]
     assert "**(decided_reject)**" in github.comment["body"]
     assert "Caller checked scope" in github.comment["body"]
-    assert cli()["done"]
     assert "review-green" in github.comment["body"]
     calls = len(github.calls)
     cli()

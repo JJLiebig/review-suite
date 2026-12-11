@@ -77,6 +77,8 @@ from review_suite_local import (
     normalize_review_cwd_value,
     iter_round_payloads,
     print_deep_review_wait_note,
+    print_review_progress,
+    review_progress_enabled,
     promote,
     public_round_payload,
     public_round_result,
@@ -799,7 +801,7 @@ def _output_isatty() -> bool:
 
 
 def _print_round_banner(*, task_name: str, round_id: str) -> None:
-    print(f"[review-suite] round {task_name} {round_id}", file=sys.stderr, flush=True)
+    print_review_progress(f"[review-suite] round {task_name} {round_id}")
 
 
 def _orchestrator_banner_task_name(
@@ -1011,7 +1013,8 @@ def _completed_orchestrator_review_result(
         completed["orchestrator_step_total"] = step_total
     write_round(round_state_dir, completed)
     result = public_round_result(completed)
-    _print_findings(completed)
+    if review_progress_enabled():
+        _print_findings(completed)
     apply_review_cost_delta_best_effort(
         state_dir=state_dir, review_cwd=review_cwd, record=completed
     )

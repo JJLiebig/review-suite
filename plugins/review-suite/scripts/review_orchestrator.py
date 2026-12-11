@@ -128,6 +128,7 @@ from review_suite_local import (
     round_has_live_reviewer_process,
     round_needs_caller_grade,
     unique_round_state_dirs,
+    quiet_review_progress,
 )
 
 
@@ -151,7 +152,10 @@ REPO_NO_ARENA_CONFIG = "review-suite.no-arena"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = AxiArgumentParser(description="Run the review-suite orchestrator shell.")
+    parser = AxiArgumentParser(
+        description="Start or resume a review with --id.",
+        epilog="Reply to findings with review.py reply --id ID JSON_ARRAY.",
+    )
     add_status_arguments(parser)
     interaction_action = parser.add_mutually_exclusive_group()
     interaction_action.add_argument("--check-base-interaction", action="store_true")
@@ -214,10 +218,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--github-result", choices=tuple(sorted(GITHUB_RESULT_COMMANDS))
     )
     parser.add_argument("--github-note")
-    parser.add_argument("--focused-validation", choices=CLI_VALIDATION_STATUSES)
-    parser.add_argument("--full-suite", choices=CLI_VALIDATION_STATUSES)
-    parser.add_argument("--ci", choices=CLI_VALIDATION_STATUSES)
-    parser.add_argument("--validation-note")
     parser.add_argument(
         "--status",
         action="store_true",
@@ -799,7 +799,6 @@ def _has_id_action(args: argparse.Namespace) -> bool:
         or args.github_force
         or args.github_result
         or args.github_note
-        or _has_validation_status(args)
         or args.show_findings
         or args.show_status
     )
@@ -1054,7 +1053,7 @@ def _output_round_candidates(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _show_findings(state: dict[str, Any], *, state_dir: Path) -> int:
     if state["stage"] in conversation.STAGES:
-        return _list_findings(state, state_dir=state_dir)
+        return _render_worker(state, state_dir=state_dir)
     public_id = str(state.get("public_id") or "").strip()
     candidates = _output_round_candidates(state)
     if not candidates:
@@ -1136,8 +1135,6 @@ def _next_action_label(summary: dict[str, Any], action: dict[str, Any] | None) -
     command = str(action.get("cmd") or "")
     if "--restart-mode" in command:
         return "restart_mode"
-    if " findings list " in command:
-        return "findings_reply"
     if "--github-review" in command:
         return "github_review"
     if "--full-suite" in command or "--ci" in command:
@@ -2347,83 +2344,74 @@ def _fast_cap_action(public_id, *, state_dir):
     }
 
 
+def _reply_command(public_id, payload, *options):
+    return format_command([
+        sys.executable, str(_launcher_script_path()), "reply", "--id", public_id,
+        payload, *options,
+    ])
+
+
 def _findings_action(state, *, state_dir):
-    record = conversation.current_round(state)
-    items = conversation.round_items(state, record)
     public_id = state["public_id"]
-    if state["stage"] == "deadlock":
-        return {"cmd": _findings_command(public_id, "list"), "note": "Send the deadlocked findings to the caller."}
-    if any(item["status"] in comments.PENDING for item in items):
-        return {"cmd": _findings_command(public_id, "list")}
-    if state["stage"] == "fast_cap":
+    stage = state["stage"]
+    if stage == "deadlock":
+        item = next(item for item in conversation.round_items(state, conversation.current_round(state))
+                    if item["status"] == "deadlock")
+        return {"cmd": _review_command(public_id, "--decide", str(item["id"]),
+                                       "accept|reject", "--reason", "REASON", state_dir=state_dir)}
+    if stage == "awaiting_reply":
+        return {"cmd": _reply_command(public_id, "JSON_ARRAY")}
+    if stage == "fast_cap":
         return _fast_cap_action(public_id, state_dir=state_dir)
-    if state["stage"] == "confirming":
-        return {"note": "Wait for the reviewer confirmations. Continue this id if interrupted."}
     return {"cmd": _review_command(public_id, state_dir=state_dir)}
 
 
-def _findings_command(public_id, action, *payload):
-    return format_command([sys.executable, str(_launcher_script_path()), "findings", action, "--id", public_id, *payload])
-
-
-def _findings_cli(argv):
-    parser = AxiArgumentParser(prog="review.py findings")
-    parser.add_argument("action", choices=("list", "reply"))
+def _reply_cli(argv):
+    parser = AxiArgumentParser(prog="review.py reply")
     parser.add_argument("--id", required=True)
-    parser.add_argument("replies", nargs="?")
-    args = parser.parse_intermixed_args(argv)
+    parser.add_argument("replies")
+    parser.add_argument("--focused-validation", choices=CLI_VALIDATION_STATUSES)
+    parser.add_argument("--full-suite", choices=CLI_VALIDATION_STATUSES)
+    parser.add_argument("--ci", choices=CLI_VALIDATION_STATUSES)
+    parser.add_argument("--validation-note")
+    args = parser.parse_args(argv)
+    replies = json.loads(args.replies)
+    if not isinstance(replies, list):
+        raise ValueError("Reply requires a JSON array")
+    has_validation = any(value is not None for value in (args.focused_validation, args.full_suite, args.ci))
+    if replies == [] and not has_validation:
+        raise ValueError("An empty reply requires validation statuses")
     state_dir, state = _load_cycle_and_state_dir(Path(default_state_dir()).resolve(), args.id)
-    _require_current_cycle(state)
-    if args.action == "list":
-        if args.replies is not None:
-            raise ValueError("findings list takes no payload")
-        return _list_findings(state, state_dir=state_dir)
-    if args.replies is None:
-        raise ValueError("findings reply requires a JSON array")
-    with _lock_cycle(state_dir, state) as state:
+    with _lock_cycle(state_dir, state) as state, quiet_review_progress():
         _require_current_cycle(state)
-        if state["stage"] != "awaiting_reply":
+        if replies and state["stage"] != "awaiting_reply":
             raise ValueError("Review is not awaiting replies")
+        if not replies and any(item["status"] in comments.PENDING for item in state["comments"]["items"]):
+            raise ValueError("Reply to every pending finding")
         live = _current_cycle_identity_if_compatible(state, search_fix_ancestors=True)
         if not live:
             raise ValueError("Commit fixes on the clean review branch and resolve base changes first")
-        replies = json.loads(args.replies)
-        root = cwd_path_from_normalized(state["identity"]["cwd"])
-        equivalent = (live.get("base_drift") or {}).get("equivalent_reviewed_head")
-        previous = equivalent or state["identity"]["head"]
-        if live["head"] != previous and not is_ancestor(root, previous, live["head"]):
-            raise ValueError("The current head must descend from the reviewed head")
-        conversation.reply(state, replies, root=root, head=live["head"], equivalent_head=equivalent)
-        state = _bind_live_head(state, live)
-        if equivalent:
-            conversation.current_round(state)["equivalent_reviewed_head"] = equivalent
-        saved = _save_and_mirror(state_dir, state)
-        _render(saved, state_dir=state_dir)
-        return 0
-
-
-def _list_findings(state, *, state_dir):
-    if state["stage"] not in conversation.STAGES:
-        write_text("No findings await a reply or caller decision.")
-        return 0
-    record = conversation.current_round(state)
-    write_text(comments.render_findings_list(
-        state["comments"], round_id=record["round_id"],
-        include_replied=state["stage"] == "fast_cap",
-        review_root=str(cwd_path_from_normalized(state["identity"]["cwd"])),
-    ))
-    public_id = state["public_id"]
-    if state["stage"] == "deadlock":
-        for item in conversation.round_items(state, record):
-            if item["status"] == "deadlock":
-                for decision in ("accept", "reject"):
-                    write_text(_review_command(public_id, "--decide", str(item["id"]), decision, "--reason", "REASON", state_dir=state_dir))
-    elif any(item["status"] in comments.PENDING for item in conversation.round_items(state, record)):
-        write_text(_findings_command(public_id, "reply", "JSON_ARRAY"))
-    else:
-        action = _findings_action(state, state_dir=state_dir)
-        write_text(action.get("cmd") or action["note"])
-    return 0
+        advance = bool(replies)
+        if replies:
+            root = cwd_path_from_normalized(state["identity"]["cwd"])
+            equivalent = (live.get("base_drift") or {}).get("equivalent_reviewed_head")
+            previous = equivalent or state["identity"]["head"]
+            if live["head"] != previous and not is_ancestor(root, previous, live["head"]):
+                raise ValueError("The current head must descend from the reviewed head")
+            conversation.reply(state, replies, root=root, head=live["head"], equivalent_head=equivalent)
+            state = _bind_live_head(state, live)
+            if equivalent:
+                conversation.current_round(state)["equivalent_reviewed_head"] = equivalent
+        else:
+            resumed = _resume_progress(state, state_dir=state_dir)
+            advance = resumed != state and resumed["stage"] == STAGE_CREATED
+            state = resumed
+        if has_validation or args.validation_note is not None:
+            state = _record_validation_status(state, args, head=live["head"])
+        state = _save_and_mirror(state_dir, state)
+        if advance:
+            state = _drive_review(state, state_dir=state_dir)
+        return _render_worker(state, state_dir=state_dir)
 
 
 def _advance_without_decision(
@@ -2458,27 +2446,39 @@ def _advance_without_decision(
     return result.state
 
 
-def _has_validation_status(args: argparse.Namespace) -> bool:
-    return any(
-        getattr(args, name) is not None
-        for name in ("focused_validation", "full_suite", "ci")
-    )
+def _drive_review(state, *, state_dir):
+    while True:
+        previous = deepcopy(state)
+        state = _advance_without_decision(state, state_dir=state_dir)
+        if state == previous:
+            return state
+        if load_cycle_by_key(state_dir, state["cycle_key"]) != state:
+            state = _save_and_mirror(state_dir, state)
+        if state["stage"] == "ready":
+            if conversation.current_round(state).get("confirmation_failed"):
+                return state
+        elif state["stage"] != STAGE_CREATED or fast_retry_capped(state):
+            return state
+        elif state.get("rounds") and state["rounds"][-1]["status"] == STAGE_DECISION_PENDING:
+            # A failed provider receipt queued a retry. The next invocation
+            # can run it, but this invocation already consumed a paid turn.
+            return state
 
 
 def _record_validation_status(
-    state: dict[str, Any], args: argparse.Namespace
+    state: dict[str, Any], args: argparse.Namespace, *, head: str,
 ) -> dict[str, Any]:
     from review_suite_core.patch_identity import reviewed_receipt
-    current = _identity_head(state) or dict(state.get("identity") or {}).get("head")
     previous = dict(state.get("validation") or {}).get("head")
     if not previous:
         try:
             previous = dict(reviewed_receipt(state) or {}).get("reviewed_head")
         except (OSError, ValueError):
             previous = None
-    if previous and current != previous:
+    if previous and head != previous:
         state = deepcopy(state)
-        state["validation"] = {**dict(state.get("validation") or {}), "full_suite": "unknown", "ci": "unknown"}
+        state["validation"].update(dict.fromkeys(("focused", "full_suite", "ci"), "unknown"))
+        state["validation"].pop("note", None)
     updated = record_validation_statuses(
         state,
         focused=args.focused_validation,
@@ -2487,7 +2487,7 @@ def _record_validation_status(
         validation_note=args.validation_note,
     )
 
-    updated.setdefault("validation", {})["head"] = current
+    updated["validation"]["head"] = head
     return updated
 
 
@@ -2561,7 +2561,7 @@ def _validation_status_command(
             )
     if any(blocker.endswith(":waived_without_note") for blocker in blockers):
         args.extend(["--validation-note", "WAIVER_REASON"])
-    return _review_command(public_id, *args, state_dir=state_dir)
+    return _reply_command(public_id, "[]", *args)
 
 
 def _validation_blocker_action(
@@ -2709,6 +2709,8 @@ def _action_payload(
     if fast_retry_capped(state):
         return _fast_cap_action(public_id, state_dir=state_dir)
     if stage == STAGE_DECISION_PENDING:
+        if state.get("base_interaction_pending"):
+            return {"cmd": _review_command(public_id, "--check-base-interaction", state_dir=state_dir)}
         blocked_action = _blocked_decision_action(
             state, state_dir=state_dir, public_id=public_id
         )
@@ -2732,6 +2734,8 @@ def _action_payload(
         }
     if stage == STAGE_CREATED:
         action = {"cmd": _review_command(public_id, state_dir=state_dir)}
+        if state.get("rounds") and state["rounds"][-1].get("review_blocked"):
+            action["note"] = "Review round blocked. Retry this review to recover."
         return action
     if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         if recorded:
@@ -2762,11 +2766,56 @@ def _action_payload(
         elif _github_review_is_terminal(state):
             action = _github_terminal_action(state, public_id, state_dir=state_dir)
         elif _mode_label(state) == "fast" and _github_review_status(state) == "unknown":
-            action = None
+            if summary.get("required_checks") == "current_head_required":
+                blockers = validation_blockers(state, current_head=summary.get("current_head"))
+                if blockers:
+                    action = {
+                        "cmd": _validation_status_command(public_id, blockers, state_dir=state_dir),
+                    }
         else:
             action = _github_handoff_action(state, state_dir=state_dir)
         return action
     return {"cmd": _review_command(public_id, state_dir=state_dir)}
+
+
+def _render_worker(state, *, state_dir):
+    refresh_git_reads()
+    stage = state["stage"]
+    head = _identity_head(state)
+    summary = review_ladder_summary(state, current_head=head)
+    check_base = state.get("base_interaction_pending") or summary.get("base_interaction", {}).get("check")
+    base_check_stage = stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF, STAGE_DECISION_PENDING}
+    if check_base and base_check_stage and not fast_retry_capped(state):
+        write_text(_review_command(state["public_id"], "--check-base-interaction", state_dir=state_dir))
+        return 0
+    if summary["done"] and head and _current_cycle_identity_if_compatible(state):
+        write_text(f"done: accepted {summary['accepted_head'][:7]}")
+        return 0
+    if stage in {"awaiting_reply", "deadlock", "fast_cap"}:
+        lines = comments.render_findings_list(
+            state["comments"], round_id=conversation.current_round(state)["round_id"],
+            include_replied=stage == "fast_cap",
+            review_root=state["identity"]["cwd"],
+        )
+        if lines:
+            write_text(lines)
+    action = _action_payload(state, state_dir=state_dir, summary=summary) or {
+        "cmd": _review_command(state["public_id"], "--show-status", state_dir=state_dir),
+    }
+    if stage == "ready" and conversation.current_round(state).get("confirmation_failed"):
+        write_text("Reviewer confirmation failed. Retry this review to recover.")
+    if choices := action.get("choices"):
+        write_text("Caller decision required.")
+        write_text(_review_command(state["public_id"], "--convergence-decision", "|".join(choice.lower() for choice in choices), state_dir=state_dir))
+    else:
+        if action.get("after") == "PR create/update":
+            write_text("Push the reviewed commit and create or update the PR. Record the outcome with --github-result after review.")
+        if action.get("next"):
+            write_text("Inspect the stored reviewer output with --show-findings before grading.")
+        if note := action.get("note"):
+            write_text(note)
+        write_text(action.get("cmd") or _review_command(state["public_id"], "--show-status", state_dir=state_dir))
+    return 0
 
 
 def _render(state: dict[str, Any], *, state_dir: Path) -> None:
@@ -2975,7 +3024,7 @@ def _check_base_interaction(
                 if not state.get("base_interaction_pending"):
                     state["conversation_rounds"] = 0
                 if conversation.cap_reached(state):
-                    return _show_status(state, state_dir=state_dir)
+                    return _render_worker(state, state_dir=state_dir)
                 state["base_interaction_pending"] = pending
                 state = save_cycle(state_dir, state, preserve_validation=True)
 
@@ -3029,7 +3078,7 @@ def _check_base_interaction(
             saved = _save_and_mirror(state_dir, state, preserve_validation=True, pending_base_round=decision_round)
             if not result.get("blocked") and result.get("status") == "completed":
                 conversation.close_sessions(saved, cwd, _round_by_id(saved, str(result["round_id"])))
-            return _show_status(saved, state_dir=state_dir)
+            return _render_worker(saved, state_dir=state_dir)
     except TimeoutError:
         return _show_status(
             load_cycle_by_key(state_dir, state["cycle_key"]) or state,
@@ -3043,8 +3092,8 @@ def main() -> int:
     args: argparse.Namespace | None = None
     locks = ExitStack()
     try:
-        if sys.argv[1:2] == ["findings"]:
-            return _findings_cli(sys.argv[2:])
+        if sys.argv[1:2] == ["reply"]:
+            return _reply_cli(sys.argv[2:])
         args = parser.parse_args()
         if args.link_github_fallback is not None:
             return _link_github_fallback(args)
@@ -3071,14 +3120,12 @@ def main() -> int:
             _reject_id_creation_args(args, state)
             state = locks.enter_context(_lock_cycle(state_dir, state))
             _require_current_cycle(state)
-            return _check_base_interaction(
-                state, state_dir=state_dir, reason=args.reason
-            )
+            with quiet_review_progress():
+                return _check_base_interaction(state, state_dir=state_dir, reason=args.reason)
         arena_configuration = _configure_repo_arena(args)
         if arena_configuration is not None:
             return arena_configuration
         state_dir = Path(default_state_dir()).resolve(strict=False) if not args.show_status else None
-        has_validation_status = _has_validation_status(args)
         has_restart_brief = args.restart_brief is not None
         if args.json and not (args.status or args.show_status):
             raise ValueError("--json requires --status or --show-status")
@@ -3086,10 +3133,6 @@ def main() -> int:
             raise ValueError("--json cannot be combined with --verbose")
         if args.verbose and not args.status:
             raise ValueError("--verbose requires --status")
-        if args.validation_note and not has_validation_status:
-            raise ValueError(
-                "--validation-note requires --full-suite waived or --ci waived"
-            )
         if args.status:
             if args.id:
                 raise ValueError(
@@ -3105,10 +3148,6 @@ def main() -> int:
                 or args.github_force
                 or args.github_result
                 or args.github_note
-                or args.focused_validation
-                or args.full_suite
-                or args.ci
-                or args.validation_note
                 or args.skip_deslop
                 or args.review_brief
                 or args.model
@@ -3152,7 +3191,6 @@ def main() -> int:
             or args.github_review
             or args.github_force
             or args.github_result
-            or has_validation_status
         ):
             raise ValueError(
                 "--restart-mode cannot be combined with restart-brief, decisions, GitHub review, GitHub results, or validation status flags"
@@ -3161,7 +3199,6 @@ def main() -> int:
             args.github_review
             or args.github_force
             or args.github_result
-            or has_validation_status
         ):
             raise ValueError(
                 "--restart-brief cannot be combined with decisions, GitHub review, GitHub results, or validation status flags"
@@ -3173,21 +3210,14 @@ def main() -> int:
         if args.github_review and (
             args.github_result
             or args.github_note
-            or has_validation_status
         ):
             raise ValueError(
                 "--github-review cannot be combined with decisions, GitHub results, GitHub notes, or validation status flags"
             )
         if args.github_result and not args.id:
             raise ValueError("--github-result requires --id")
-        if args.github_result and has_validation_status:
-            raise ValueError(
-                "--github-result cannot be combined with decisions or validation status flags"
-            )
         if args.github_note and not args.github_result:
             raise ValueError("--github-note requires --github-result")
-        if has_validation_status and not args.id:
-            raise ValueError("validation status flags require --id")
         if args.show_findings and not args.id:
             raise ValueError("--show-findings requires --id")
         if args.show_status and not args.id:
@@ -3201,7 +3231,6 @@ def main() -> int:
             or args.github_force
             or args.github_result
             or args.github_note
-            or has_validation_status
         ):
             raise ValueError(
                 "--show-findings cannot be combined with decisions, GitHub review, GitHub results, validation status flags, or restart"
@@ -3213,7 +3242,6 @@ def main() -> int:
             or args.github_force
             or args.github_result
             or args.github_note
-            or has_validation_status
         ):
             raise ValueError(
                 "--show-status cannot be combined with decisions, GitHub review, GitHub results, validation status flags, or restart"
@@ -3228,7 +3256,7 @@ def main() -> int:
                 else:
                     state_dir, state = _load_cycle_and_state_dir(state_dir, str(args.id))
             except UnknownReviewIdError:
-                if _has_id_action(args) or not _starts_review(args):
+                if _has_id_action(args):
                     raise
                 if not CALLER_PUBLIC_ID_RE.fullmatch(str(args.id)):
                     raise ValueError(
@@ -3247,8 +3275,8 @@ def main() -> int:
             state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
             if not (args.restart_mode or has_restart_brief):
                 _require_current_cycle(state)
-            if state.get("base_interaction_pending") and state.get("stage") not in conversation.STAGES and not _has_id_action(args):
-                return _check_base_interaction(state, state_dir=state_dir, reason=None)
+            if state.get("base_interaction_pending") and state["stage"] not in conversation.STAGES and not _has_id_action(args):
+                return _render_worker(state, state_dir=state_dir)
             if args.decide:
                 record = conversation.current_round(state) if state["stage"] == "deadlock" else None
                 if record is None:
@@ -3261,17 +3289,18 @@ def main() -> int:
                 conversation.update_stage(state, record)
                 saved = _save_and_mirror(state_dir, state)
                 conversation.close_sessions(saved, cwd_path_from_normalized(state["identity"]["cwd"]), record)
-                _render(saved, state_dir=state_dir)
-                return 0
+                with quiet_review_progress():
+                    return _render_worker(_drive_review(saved, state_dir=state_dir), state_dir=state_dir)
             if args.convergence_decision:
                 state = record_convergence_decision(
                     state, decision=str(args.convergence_decision)
                 )
                 if str(args.convergence_decision).upper() == "CONTINUE":
-                    state = _resume_progress(state, state_dir=state_dir)
+                    with quiet_review_progress():
+                        saved = _save_and_mirror(state_dir, state)
+                        return _render_worker(_drive_review(saved, state_dir=state_dir), state_dir=state_dir)
                 saved = _save_and_mirror(state_dir, state)
-                _render(saved, state_dir=state_dir)
-                return 0
+                return _render_worker(saved, state_dir=state_dir)
             if args.restart_mode:
                 state = _restart_cycle(
                     state,
@@ -3316,24 +3345,12 @@ def main() -> int:
                 saved = _save_and_mirror(state_dir, state)
                 _render(saved, state_dir=state_dir)
                 return 0
-            if has_validation_status:
-                resumed = (
-                    _resume_progress(state, state_dir=state_dir)
-                    if _github_review_status(state) in {"clean", "waived"}
-                    else state
-                )
-                if resumed != state:
-                    saved = _save_and_mirror(state_dir, resumed)
-                    _render(saved, state_dir=state_dir)
-                    return 0
-                state = _record_validation_status(state, args)
-            else:
-                state = _advance_without_decision(state, state_dir=state_dir)
-        else:
-            state = _create_or_resume_cycle(args=args, state_dir=state_dir)
-            state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
-            state = _advance_without_decision(state, state_dir=state_dir)
-        saved = _save_and_mirror(state_dir, state, validation_only=has_validation_status)
+            with quiet_review_progress():
+                return _render_worker(_drive_review(state, state_dir=state_dir), state_dir=state_dir)
+        state = _create_or_resume_cycle(args=args, state_dir=state_dir)
+        state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
+        state = _advance_without_decision(state, state_dir=state_dir)
+        saved = _save_and_mirror(state_dir, state)
         _render(saved, state_dir=state_dir)
         return 0
     except (ValueError, OSError) as exc:
