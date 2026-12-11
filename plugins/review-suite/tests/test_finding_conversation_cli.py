@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -179,8 +181,16 @@ def flow(monkeypatch, tmp_path, capsys):
             assert review.main() == 0
             return capsys.readouterr().out
 
+    def run_command(command):
+        _, _, *args = shlex.split(command)
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", ["review.py", *args])
+            assert launcher.main() == 0
+        return capsys.readouterr().out
+
     return {
         "repo": repo,
+        "run_command": run_command,
         "responses": responses,
         "rounds": rounds,
         "cli": cli,
@@ -229,6 +239,46 @@ def test_bare_id_runs_clean_base_deslop_and_signoff_in_one_call(flow, monkeypatc
     assert "Push the reviewed commit and create or update the PR." in prerequisite
     assert "--github-result" in prerequisite
     assert command.endswith(f"--id {REVIEW_ID} --github-review")
+    assert [step["step_name"] for step in flow["rounds"]] == ["base-signoff", "deslop", "final-signoff"]
+
+
+@pytest.mark.orchestrator_cli
+@pytest.mark.parametrize("has_findings", [False, True])
+def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_findings, monkeypatch):
+    mirrored = []
+    pr_open = False
+
+    def sync_pr_comment(state, **kwargs):
+        if pr_open:
+            mirrored.append(state["public_id"])
+
+    monkeypatch.setattr(review.pr_comment, "sync_pr_comment", sync_pr_comment)
+    flow["responses"].extend([[[FINDING] if has_findings else [], []], [[]], [[]]])
+    start_command = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
+    assert "--id" not in start_command
+    run_command = flow["run_command"]
+    output = run_command(start_command)
+
+    if has_findings:
+        finding, reply_command = output.splitlines()
+        assert finding == "#1 P1 app.txt:1 — The result is incorrect."
+        public_id = re.search(r"reply --id (rvw_[a-z0-9]+)", reply_command)[1]
+        assert len(flow["rounds"]) == 1
+        assert mirrored == []
+        pr_open = True
+        assert run_command(start_command) == output
+        assert len(flow["rounds"]) == 1
+        assert mirrored == [public_id]
+        flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "withdraw"]]}
+        payload = '[[1,"rejected","Outside deployment"]]'
+        output = run_command(reply_command.replace("JSON_ARRAY", shlex.quote(payload)))
+
+    prerequisite, command = output.splitlines()
+    assert "Push the reviewed commit and create or update the PR." in prerequisite
+    assert "--github-result" in prerequisite
+    handoff_id = re.search(r"--id (rvw_[a-z0-9]+) --github-review$", command)[1]
+    if has_findings:
+        assert handoff_id == public_id
     assert [step["step_name"] for step in flow["rounds"]] == ["base-signoff", "deslop", "final-signoff"]
 
 
@@ -317,7 +367,7 @@ def test_grouped_cross_slot_fix_is_atomic_and_findings_keep_independent_ids(flow
     }
     assert json.loads(cli("--show-status", "--json"))["accepted_head"] == fix
     recorded_text = cli("--show-status", raw=True)
-    assert f"accepted_head: {fix[:7]}" in recorded_text
+    assert re.search(rf'^accepted_head: ("?){fix[:7]}\1$', recorded_text, re.M)
     assert fix not in recorded_text
     branch = json.loads(flow["branch_status"]())
     assert branch["head"] == branch["accepted_head"] == fix[:7]
@@ -640,21 +690,25 @@ def test_check_only_reply_binds_validation_after_amending_an_accepted_commit(flo
     assert len(flow["rounds"]) == 2
 
 
+@pytest.mark.orchestrator_cli
 def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
-    cli = flow["cli"]
     flow["arena"]["enabled"] = True
     flow["responses"].append([[FINDING], []])
-    output = flow["start"](raw=True)
-    assert flow["state"]()["comments"]["items"] == []
+    start_command = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
+    inspect, note, grade, resume = flow["run_command"](start_command).splitlines()
+    public_id = re.search(r"--id (rvw_[a-z0-9]+) --show-findings$", inspect)[1]
+    assert "Grade the arena round" in note
+    assert "review_suite_arena.py grade" in grade
+    assert resume.endswith(f"--id {public_id}")
+    state_dir = flow["state_dir"]
+    state = load_cycle_by_public_id(state_dir, public_id)
+    assert state["comments"]["items"] == []
     assert flow["closed"] == []
-    assert "--show-findings" in output
-    assert "review_suite_arena.py grade" in output
-    assert not cli()["done"]
-    round_dir = flow["state_dir"] / "orchestrator" / "review-rounds"
+    round_dir = state_dir / "orchestrator" / "review-rounds"
     payload = review_suite_local.load_round(round_dir, "round-1")
     payload["graded_at"] = "2026-12-11T00:00:00Z"
     write_round(round_dir, payload)
-    assert cli()["status"] == "awaiting_reply"
+    assert f"reply --id {public_id}" in flow["run_command"](resume)
     assert flow["closed"] == ["round-1-bravo"]
 
 

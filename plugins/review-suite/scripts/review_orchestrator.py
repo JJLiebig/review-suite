@@ -2468,6 +2468,13 @@ def _drive_review(state, *, state_dir):
             # A failed provider receipt queued a retry. The next invocation
             # can run it, but this invocation already consumed a paid turn.
             return state
+        else:
+            live = _current_cycle_identity_if_compatible(state)
+            if not live or (live["head"], live["merge_base"]) != (
+                state["identity"]["head"], state["identity"]["merge_base"],
+            ):
+                # A later invocation can re-evaluate the changed checkout.
+                return state
 
 
 def _record_validation_status(
@@ -2815,11 +2822,14 @@ def _render_worker(state, *, state_dir):
     else:
         if action.get("after") == "PR create/update":
             write_text("Push the reviewed commit and create or update the PR. Record the outcome with --github-result after review.")
-        if action.get("next"):
-            write_text("Inspect the stored reviewer output with --show-findings before grading.")
+        next_command = action.get("next")
+        if next_command:
+            write_text(_review_command(state["public_id"], "--show-findings", state_dir=state_dir))
         if note := action.get("note"):
             write_text(note)
         write_text(action.get("cmd") or _review_command(state["public_id"], "--show-status", state_dir=state_dir))
+        if next_command:
+            write_text(next_command)
     return 0
 
 
@@ -3280,8 +3290,6 @@ def main() -> int:
             state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
             if not (args.restart_mode or has_restart_brief):
                 _require_current_cycle(state)
-            if state.get("base_interaction_pending") and state["stage"] not in conversation.STAGES and not _has_id_action(args):
-                return _render_worker(state, state_dir=state_dir)
             if args.decide:
                 record = conversation.current_round(state) if state["stage"] == "deadlock" else None
                 if record is None:
@@ -3350,14 +3358,16 @@ def main() -> int:
                 saved = _save_and_mirror(state_dir, state)
                 _render(saved, state_dir=state_dir)
                 return 0
-            with quiet_review_progress():
-                return _render_worker(_drive_review(state, state_dir=state_dir), state_dir=state_dir)
-        state = _create_or_resume_cycle(args=args, state_dir=state_dir)
-        state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
-        state = _advance_without_decision(state, state_dir=state_dir)
-        saved = _save_and_mirror(state_dir, state)
-        _render(saved, state_dir=state_dir)
-        return 0
+        else:
+            state = _create_or_resume_cycle(args=args, state_dir=state_dir)
+            state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
+        if state.get("base_interaction_pending") and state["stage"] not in conversation.STAGES:
+            return _render_worker(state, state_dir=state_dir)
+        with quiet_review_progress():
+            driven = _drive_review(state, state_dir=state_dir)
+            if not args.id and driven == state:
+                driven = _save_and_mirror(state_dir, driven)
+            return _render_worker(driven, state_dir=state_dir)
     except (ValueError, OSError) as exc:
         status = "usage_error" if isinstance(exc, ValueError) else "error"
         if args is not None and args.json and args.show_status:
