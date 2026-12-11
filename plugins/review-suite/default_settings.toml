@@ -25,3 +25,7 @@ reasoning = "high"
 [jobs.final_signoff]
 model = "gpt-6.2-astra"
 reasoning = "xhigh"
+
+[pr_comment]
+enabled = true
+token_command = ""

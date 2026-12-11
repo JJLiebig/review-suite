@@ -38,7 +38,7 @@ from review_suite_core import (
     SUPPORTED_REASONING_EFFORTS,
     write_text,
 )
-from review_suite_core import comments, conversation
+from review_suite_core import comments, conversation, pr_comment
 from review_suite_core.config import (
     LensModelConfig,
     default_state_dir,
@@ -2053,6 +2053,7 @@ def _reserve_successor_cycle(
         successor=replacement,
     )
     if state.get("schema_version") == ORCHESTRATOR_STATE_SCHEMA_VERSION:
+        _mirror_saved(state_dir, load_cycle_by_key(state_dir, state["cycle_key"]))
         root = cwd_path_from_normalized(state["identity"]["cwd"])
         for record in state["rounds"]:
             if record.get("round_state_dir"):
@@ -2068,7 +2069,7 @@ def _resume_reserved_successor(
     with _lock_cycle(state_dir, state) as current:
         if current.get("stage") not in {STAGE_CREATED, STAGE_RUNNING}:
             return current
-        return save_cycle(state_dir, _advance_without_decision(current, state_dir=state_dir))
+        return _save_and_mirror(state_dir, _advance_without_decision(current, state_dir=state_dir))
 
 
 
@@ -2297,6 +2298,22 @@ def _finish_findings(state, record):
     return clean
 
 
+def _save_and_mirror(state_dir, state, **kwargs):
+    saved = save_cycle(state_dir, state, **kwargs)
+    return _mirror_saved(state_dir, saved)
+
+
+def _mirror_saved(state_dir, saved):
+    if metadata := pr_comment.sync_pr_comment(saved, state_dir=state_dir):
+        if (saved.get("superseded_by") or {}).get("review"):
+            return saved
+        try:
+            return save_cycle(state_dir, {**saved, "pr_comment": metadata}, preserve_validation=True)
+        except (OSError, ValueError, TimeoutError):
+            print("Warning: could not save Review Suite PR comment metadata.", file=sys.stderr)
+    return saved
+
+
 def _collect_findings(state, *, state_dir, persist=True):
     record = conversation.current_round(state)
     if record["lane"] != "base-interaction":
@@ -2324,7 +2341,7 @@ def _collect_findings(state, *, state_dir, persist=True):
     else:
         state = _finish_findings(state, record)
     if persist:
-        state = save_cycle(state_dir, state)
+        state = _save_and_mirror(state_dir, state)
         conversation.close_sessions(state, cwd_path_from_normalized(state["identity"]["cwd"]), record)
     return state
 
@@ -2381,7 +2398,7 @@ def _advance_conversation(state, *, state_dir):
             record["conversation_head"] = live["head"]
     if not fresh and not comments.active_sessions(state["comments"], round_id=record["round_id"]):
         state = _finish_findings(state, record)
-    state = save_cycle(state_dir, state)
+    state = _save_and_mirror(state_dir, state)
     conversation.close_sessions(state, root, record)
     return state
 
@@ -2447,7 +2464,7 @@ def _findings_cli(argv):
         state = _bind_live_head(state, live)
         if equivalent:
             conversation.current_round(state)["equivalent_reviewed_head"] = equivalent
-        saved = save_cycle(state_dir, state)
+        saved = _save_and_mirror(state_dir, state)
         _render(saved, state_dir=state_dir)
         return 0
 
@@ -3157,7 +3174,7 @@ def _check_base_interaction(
             state["review_heads"] = deepcopy(state["base_interaction_pending"]["review_heads"])
             state = _attach_review_result(state, result)
             state = _collect_findings(state, state_dir=state_dir, persist=False)
-            saved = save_cycle(state_dir, state, preserve_validation=True, pending_base_round=decision_round)
+            saved = _save_and_mirror(state_dir, state, preserve_validation=True, pending_base_round=decision_round)
             if not result.get("blocked") and result.get("status") == "completed":
                 conversation.close_sessions(saved, cwd, _round_by_id(saved, str(result["round_id"])))
             return _show_status(saved, state_dir=state_dir)
@@ -3409,7 +3426,7 @@ def main() -> int:
                     by=args.by or "caller",
                 )
                 conversation.update_stage(state, record)
-                saved = save_cycle(state_dir, state)
+                saved = _save_and_mirror(state_dir, state)
                 conversation.close_sessions(saved, cwd_path_from_normalized(state["identity"]["cwd"]), record)
                 _render(saved, state_dir=state_dir)
                 return 0
@@ -3419,13 +3436,13 @@ def main() -> int:
                 )
                 if str(args.convergence_decision).upper() == "CONTINUE":
                     state = _resume_progress(state, state_dir=state_dir)
-                saved = save_cycle(state_dir, state)
+                saved = _save_and_mirror(state_dir, state)
                 _render(saved, state_dir=state_dir)
                 return 0
             if args.deslop_done:
                 resumed = _resume_progress(state, state_dir=state_dir)
                 if resumed != state:
-                    saved = save_cycle(state_dir, resumed)
+                    saved = _save_and_mirror(state_dir, resumed)
                     _render(saved, state_dir=state_dir)
                     return 0
                 if _current_cycle_identity_if_compatible(state) is None:
@@ -3433,7 +3450,7 @@ def main() -> int:
                         "--deslop-done requires the exact clean branch, HEAD, and merge-base"
                     )
                 state = mark_deslop_closed(state, reason=args.reason)
-                saved = save_cycle(state_dir, state)
+                saved = _save_and_mirror(state_dir, state)
                 _render(saved, state_dir=state_dir)
                 return 0
             if args.restart_mode:
@@ -3457,10 +3474,10 @@ def main() -> int:
             if args.github_review:
                 resumed = _resume_progress(state, state_dir=state_dir)
                 if resumed != state:
-                    saved = save_cycle(state_dir, resumed)
+                    saved = _save_and_mirror(state_dir, resumed)
                     _render(saved, state_dir=state_dir)
                     return 0
-                saved = save_cycle(state_dir, state)
+                saved = _save_and_mirror(state_dir, state)
                 return _run_github_review(
                     saved, state_dir=state_dir, force=bool(args.github_force)
                 )
@@ -3473,11 +3490,11 @@ def main() -> int:
                     STAGE_REVIEW_GREEN,
                     STAGE_LOCAL_GREEN_HANDOFF,
                 }:
-                    saved = save_cycle(state_dir, resumed)
+                    saved = _save_and_mirror(state_dir, resumed)
                     _render(saved, state_dir=state_dir)
                     return 0
                 state = _record_github_result(resumed, args)
-                saved = save_cycle(state_dir, state)
+                saved = _save_and_mirror(state_dir, state)
                 _render(saved, state_dir=state_dir)
                 return 0
             if has_validation_status:
@@ -3487,7 +3504,7 @@ def main() -> int:
                     else state
                 )
                 if resumed != state:
-                    saved = save_cycle(state_dir, resumed)
+                    saved = _save_and_mirror(state_dir, resumed)
                     _render(saved, state_dir=state_dir)
                     return 0
                 state = _record_validation_status(state, args)
@@ -3497,7 +3514,7 @@ def main() -> int:
             state = _create_or_resume_cycle(args=args, state_dir=state_dir)
             state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
             state = _advance_without_decision(state, state_dir=state_dir)
-        saved = save_cycle(state_dir, state, validation_only=has_validation_status)
+        saved = _save_and_mirror(state_dir, state, validation_only=has_validation_status)
         _render(saved, state_dir=state_dir)
         return 0
     except (ValueError, OSError) as exc:
