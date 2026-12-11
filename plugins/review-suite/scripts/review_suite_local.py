@@ -23,6 +23,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
 from review_suite_runtime_bootstrap import launcher_script_path
+from review_suite_core.comments import short_commit_ref
 from review_suite_core.costing import MODEL_PRICING_PER_MILLION
 from review_suite_core.git_reads import refresh_git_reads, with_git_reads
 from review_suite_core.lens_runtime import findings_file_instruction
@@ -311,9 +312,9 @@ def _base_review_scope(*, review_cwd: Path, base: str) -> tuple[dict[str, Any], 
     reviewed_head = current_head(review_cwd)
     merge_base_head = merge_base(review_cwd, effective_base, reviewed_head)
     if requested_base != effective_base:
-        target_label = f"base `{effective_base}` (requested `{requested_base}`)"
+        target_label = f"base `{short_commit_ref(effective_base)}` (requested `{short_commit_ref(requested_base)}`)"
     else:
-        target_label = f"base `{effective_base}`"
+        target_label = f"base `{short_commit_ref(effective_base)}`"
     review_scope = {
         "base": effective_base,
         "merge_base": merge_base_head,
@@ -378,7 +379,7 @@ def build_local_review_request(
                 label="native commit-range review",
             )
             ensure_clean_git_worktree(review_cwd)
-            target_label = f"commit range `{commit}..{commit_end}`"
+            target_label = f"commit range `{short_commit_ref(commit)}..{short_commit_ref(commit_end)}`"
             return LocalReviewRequest(
                 review_scope={
                     "base": commit,
@@ -393,7 +394,7 @@ def build_local_review_request(
                 ),
                 target_label=target_label,
             )
-        target_label = f"commit `{commit}`"
+        target_label = f"commit `{short_commit_ref(commit)}`"
         return LocalReviewRequest(
             review_scope={"commit": commit, "target_label": target_label},
             prompt=_combined_review_instructions(

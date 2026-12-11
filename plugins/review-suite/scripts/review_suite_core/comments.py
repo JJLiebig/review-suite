@@ -250,7 +250,11 @@ _COMMIT_MENTION = re.compile(
 )
 
 
-def display_commit_mentions(text: str, *commits: str) -> str:
+def short_commit_ref(ref: str) -> str:
+    return ref[:7] if re.fullmatch(_OID, ref, re.IGNORECASE) else ref
+
+
+def display_commit_mentions(text: str, *commits: str | None) -> str:
     exact = {commit.lower() for commit in commits if commit}
 
     def abbreviate(match: re.Match[str]) -> str:
@@ -310,14 +314,14 @@ def render_findings_list(
 
 def render_ledger_for_prompt(ledger: Ledger) -> str:
     return "\n".join(
-        "\n".join([
+        _display_finding_text(item, "\n".join([
             f"{_label(item)} [{item['status']}; {item['step']}/{item['reviewer_slot']}]",
             *(
                 f"  {event['actor']} {event['kind']}"
                 f"{' @' + event['sha'][:7] if 'sha' in event else ''}: {event.get('text', '')}"
                 for event in item["thread"]
             ),
-        ])
+        ]))
         for item in ledger["items"]
     )
 

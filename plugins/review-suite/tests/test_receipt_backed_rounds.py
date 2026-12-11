@@ -65,11 +65,19 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
 
     def fake_provider(command, *, input, **kwargs):
         assert input.count("mcp__findings__file") == 1
+        assert "Use seven-character Git commit references in finding text." in input
         assert "Review result:" not in input
+        assert f"commit range `{base[:7]}..{head[:7]}`" in input
+        assert base not in input and head not in input
         if delta:
             assert "Review only changes to the PR patch" in input
-            assert f"git diff --binary {base} {previous_head}" in input
+            assert f"git diff --binary {base[:7]} {previous_head[:7]}" in input
+            assert previous_head not in input
         turn = Path(command[1])
+        target = json.loads((turn / "target.json").read_text())
+        assert (target["base"], target["head"]) == (base, head)
+        if delta:
+            assert target["previous_head"] == previous_head
         slot = turn.parent.name
         if not (omit_receipt and slot == "bravo"):
             reply = respond(turn, {"method": "tools/call", "params": {
