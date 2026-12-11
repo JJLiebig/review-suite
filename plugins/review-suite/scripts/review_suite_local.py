@@ -26,6 +26,7 @@ from review_suite_core.costing import MODEL_PRICING_PER_MILLION
 from review_suite_core.git_reads import refresh_git_reads, with_git_reads
 from review_suite_core.lens_runtime import findings_file_instruction
 from review_suite_core.review_backend import split_review_backend_model
+from review_suite_core.reviewer_runtime import read_reviewer_turn_artifacts
 from review_suite_core.round_store import (
     load_round as load_round,
     round_path,
@@ -3408,6 +3409,7 @@ def _classify_review_result(
     rollout_error: str = "",
     rollout_incomplete: bool = False,
     backend_error: str | None = None,
+    claude_error: bool = False,
 ) -> dict[str, Any]:
     output = (reviewer_output or "").strip()
     authentication_failed = (
@@ -3448,7 +3450,7 @@ def _classify_review_result(
         }
     backend_metadata = parse_review_backend_metadata(stderr_text)
     backend_error = backend_error or str(backend_metadata.get("error_class") or "").strip().lower()
-    claude_error = "[review-suite] claude-metadata: " in stderr_text
+    claude_error = claude_error or "[review-suite] claude-metadata: " in stderr_text
     if (not output or interrupted) and backend_error:
         reason = OPENCODE_ERROR_BLOCK_REASONS.get(backend_error)
         review_status = OPENCODE_ERROR_REVIEW_STATUSES.get(backend_error)
@@ -3538,6 +3540,7 @@ def classify_review_capture(
     timed_out: bool = False,
     transport_stalled: bool = False,
     backend_error: str | None = None,
+    claude_error: bool = False,
 ) -> dict[str, Any]:
     if transport_stalled:
         return {
@@ -3565,6 +3568,7 @@ def classify_review_capture(
         rollout_error=rollout_error,
         rollout_incomplete=rollout_incomplete,
         backend_error=backend_error,
+        claude_error=claude_error,
     )
 
 
@@ -4092,7 +4096,9 @@ def _collect_completed_run_from_artifacts(
     variant_id = str(item["variant_id"])
     variant = dict(indexed[variant_id])
     if item.get("reviewer_slot_dir"):
-        result = _read_reviewer_turn(item)
+        result = _read_reviewer_turn(item) or read_reviewer_turn_artifacts(
+            Path(item["reviewer_turn_dir"]), variant["model"],
+        )
         run = _strip_live_run_transient_fields(item)
         run.update(model=variant["model"], reasoning_effort=variant["reasoning_effort"])
         if variant.get("model_id"):
@@ -4123,11 +4129,13 @@ def _collect_completed_run_from_artifacts(
                 reviewer_output="", stderr_text=_stderr_text_for_run(item),
                 session_id=None, thread_id=None, timed_out=timed_out,
                 transport_stalled=transport_stalled, backend_error=result.get("backend_error"),
+                claude_error=variant["model"].startswith(CLAUDE_MODEL_PREFIX),
             )
             if classification["review_status"] == "process_died":
                 classification.update(
                     review_status="failed", grade_block_reason="reviewer_failed",
-                    status_summary=result.get("error") or "Reviewer did not complete a findings submission.",
+                    status_summary=result["error"] if isinstance(result.get("error"), str)
+                    else "Reviewer did not complete a findings submission.",
                 )
             run.update(classification)
             return run

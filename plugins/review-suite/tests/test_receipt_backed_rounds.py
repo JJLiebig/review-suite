@@ -188,3 +188,23 @@ def test_arena_reroll_cannot_mix_receipts_from_different_patches(tmp_path, monke
     ])
     with pytest.raises(ValueError, match="Reroll requires the original patch"):
         arena.cmd_reroll_slot(args)
+
+
+def test_interrupted_worker_recovers_native_session_and_validated_filing(tmp_path):
+    (tmp_path / "stdout.json").write_text(
+        '{"type":"thread.started","thread_id":"native"}\n{"type":"unfinished'
+    )
+    findings = [{"severity": "P2", "path": "example.py", "line": 1, "text": "Fixture finding."}]
+    assert not respond(tmp_path, {"method": "tools/call", "params": {
+        "name": "file", "arguments": {"records": findings},
+    }}).get("isError")
+    collected = local._collect_completed_run_from_artifacts(
+        item={"slot": "alpha", "variant_id": "codex", "reviewer_slot_dir": str(tmp_path.parent),
+              "reviewer_turn_dir": str(tmp_path), "stdout_path": str(tmp_path / "empty-wrapper")},
+        indexed={"codex": {"model": "gpt-6.2-sol", "reasoning_effort": "low"}},
+        sqlite_path=tmp_path / "unused.sqlite", review_cwd=tmp_path, transport_stalled=True,
+    )
+    assert collected["session_id"] == "native"
+    assert collected["submissions"] == {"file": findings}
+    assert collected["grade_block_reason"] == "review_transport_stalled"
+    assert "terminal_command" not in collected

@@ -34,12 +34,55 @@ class ReviewerTurnError(RuntimeError):
 def _codex_result(stdout: str) -> dict:
     result = {"error": True}
     for line in stdout.splitlines():
-        event = json.loads(line)
-        match event["type"]:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # An interrupted process can leave a partial final event.
+        match event.get("type"):
             case "thread.started":
                 result["session_id"] = event["thread_id"]
             case "turn.completed":
                 result.update(error=False, usage=event["usage"])
+    return result
+
+
+def read_reviewer_turn_artifacts(turn: Path, model: str, returncode: int | None = None) -> dict:
+    backend, model = split_review_backend_model(model)
+    result = {
+        "turn_dir": str(turn), "submissions": {
+            name: json.loads(path.read_text(encoding="utf-8"))
+            for name in ("file", "resolve") if (path := turn / f"{name}.json").is_file()
+        },
+    }
+    stdout_path, stderr_path = turn / "stdout.json", turn / "stderr.txt"
+    stdout = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.is_file() else ""
+    stderr = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
+    backend_error = None
+    try:
+        if backend == "codex":
+            metadata = _codex_result(stdout)
+        elif backend == "claude":
+            metadata = parse_claude_result(stdout, model)
+            if metadata["model_mismatch"]:
+                backend_error = "unavailable"
+            elif metadata["error"] or returncode:
+                backend_error = classify_opencode_error(
+                    returncode=returncode or 1, stderr_text=stderr + " " + metadata["result"],
+                )
+        else:
+            metadata = _parse_event_stream(stdout)
+            backend_error = classify_opencode_error(
+                returncode=returncode or 0, errors=metadata["errors"], stderr_text=stderr,
+            )
+    except (ValueError, KeyError, AttributeError):
+        metadata = {"error": True}
+        if backend == "claude" and returncode:
+            backend_error = classify_opencode_error(returncode=returncode, stderr_text=stderr or stdout)
+    result.update(
+        session_id=metadata.get("session_id"), usage=metadata.get("usage", {}),
+        cost_usd=metadata.get("cost_usd"), backend_error=backend_error,
+        error=bool(returncode is None or returncode or metadata.get("error") or backend_error),
+    )
     return result
 
 
@@ -127,7 +170,8 @@ def run_reviewer_turn(
     Confirmation context is trusted ledger state and attribution for apply_confirm_verdicts.
     The caller owns ledger mutation and persistence of returned session IDs.
     """
-    backend, model = split_review_backend_model(model)
+    model_spec = model
+    backend, model = split_review_backend_model(model_spec)
     root = review_root.resolve()
     slot = _reviewer_slot(slot_dir, root)
     if service_tier and backend != "codex":
@@ -171,43 +215,22 @@ def run_reviewer_turn(
             command, cwd=cwd, env=env, input=prompt, stdout=stdout, stderr=stderr,
             encoding="utf-8", errors="replace", timeout=7200, check=False,
         )
-    stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
-    submissions = {
-        name: json.loads(path.read_text(encoding="utf-8"))
-        for name in ("file", "resolve") if (path := turn / f"{name}.json").is_file()
-    }
-    turn_result = {"turn_dir": turn, "submissions": submissions, "session_id": session_id}
-    try:
-        if backend == "codex":
-            result = _codex_result(stdout_text)
-        elif backend == "claude":
-            result = parse_claude_result(stdout_text, model)
-            result["error"] |= result["model_mismatch"]
-        else:
-            result = _parse_event_stream(stdout_text)
-            result["error"] = bool(result["errors"])
-            turn_result["backend_error"] = classify_opencode_error(
-                returncode=proc.returncode, errors=result["errors"],
-                stderr_text=stderr_path.read_text(encoding="utf-8", errors="replace"),
-            )
-    except (ValueError, KeyError) as exc:
-        raise ReviewerTurnError(f"{backend} returned invalid reviewer metadata", turn_result) from exc
-    reported = result.get("session_id")
-    turn_result.update(
-        session_id=session_id or reported, usage=result.get("usage", {}), cost_usd=result.get("cost_usd"),
-    )
-    required = "resolve" if confirmation is not None else "file"
-    if proc.returncode or result["error"] or not reported or (session_id and reported != session_id):
-        raise ReviewerTurnError(f"{backend} reviewer turn failed or lost its session", turn_result)
-    if backend == "opencode":
+    turn_result = read_reviewer_turn_artifacts(turn, model_spec, proc.returncode)
+    reported = turn_result["session_id"]
+    if backend == "opencode" and reported and (not session_id or reported == session_id):
         exported = _fetch_export_payload(command[0], reported, root)
         usage, cost = _usage_from_export(exported, latest_turn=True)
         if usage:
             turn_result["usage"] = usage
         if cost is not None:
             turn_result["cost_usd"] = cost
-    if required not in submissions:
+    if turn_result.pop("error") or not reported or (session_id and reported != session_id):
+        turn_result["session_id"] = session_id or reported
+        raise ReviewerTurnError(f"{backend} reviewer turn failed or lost its session", turn_result)
+    required = "resolve" if confirmation is not None else "file"
+    if required not in turn_result["submissions"]:
         raise ReviewerTurnError(f"{backend} did not submit required findings {required} records", turn_result)
+    turn_result["turn_dir"] = turn
     return turn_result
 
 
