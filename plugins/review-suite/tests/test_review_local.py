@@ -91,12 +91,14 @@ def test_load_custom_instructions_rejects_empty_content(
 def test_standard_review_contract_limits_findings_to_reachable_failures() -> None:
     prompt = build_base_instructions("commit `abc123`")
 
-    assert "entry point or caller in the stated deployment" in prompt
-    assert "Scope questions / suggestions (non-findings)" in prompt
-    assert "non-blocking and have no severity" in prompt
-    assert "Block on concrete reachable material failures of contracts, money, security, or data integrity" in prompt
-    assert "smallest repair that restores the contract" in prompt
-    assert "name the tradeoff for the owner to decide" in prompt
+    from review_suite_core.lens_runtime import TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS as charter
+
+    assert "entry point or caller in the stated deployment" in charter
+    assert "non-blocking scope questions, without severity" in charter
+    assert "Block on concrete, reachable material failures of the approved contract in the stated deployment" in charter
+    assert "smallest repair that restores the contract" in charter
+    assert "name the tradeoff for the owner to decide" in charter
+    assert "in the stated deployment" not in prompt
     assert "No findings." in prompt
     assert "Review result: clean" in prompt
     assert "Review result: findings" in prompt
@@ -106,12 +108,12 @@ def test_correctness_finding_tool_prompt_keeps_scope_questions_out_of_findings()
     command = "review.py findings file --id rvw_test1234"
     prompt = build_base_instructions("commit `abc123`", findings_command=command)
 
-    assert f"Finish reviewing, then call `{command}` with one complete array of every actionable P0–P3 finding before final output" in prompt
-    assert "Do not leave actionable findings only in prose" in prompt
+    assert f"File through `{command}`." in prompt
+    assert "one complete array of every actionable P0–P3 finding before final output" in prompt
     assert "`severity`, `path`, `line`, and `text`" in prompt
-    assert "Pass an empty array when there are no findings" in prompt
-    assert "Keep non-blocking scope questions out of the array" in prompt
-    assert "A successful filing is final; if rejected as invalid, correct and resubmit the full array" in prompt
+    assert "Pass [] if clean and omit non-blocking scope questions" in prompt
+    assert "If rejected as invalid, correct and resubmit the full array" in prompt
+    assert "End with at most one line of prose" in prompt
     assert "Review result:" not in prompt
 
 

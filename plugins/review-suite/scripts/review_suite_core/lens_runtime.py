@@ -48,27 +48,17 @@ TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS = (
     "For a correctness review, follow the rules below. "
     "Review only for concrete technical merge-readiness risks caused or exposed by the target diff. "
     "Trace each realistic trigger from the entry point or caller in the stated deployment. "
-    "Use the repository's data entry map when available. Cite evidence and the violated requirement, contract, or invariant. "
+    "Use the repository's data entry map when available. Explain expected and actual behavior, "
+    "cite code or test evidence, and identify the violated requirement or invariant. Cite the instruction "
+    "and line range for repository rules. "
     "Keep concerns that depend on unstated scope or unsupported behavior under non-blocking scope questions, without severity. "
-    "Do not invent compatibility, fallback, or validation requirements. "
+    "Respect explicit product intent. Do not invent compatibility, fallback, or validation requirements. "
     "Do not demand extra safeguards merely because AI is involved. "
-    "Reachable material contract, money, security, and data-integrity failures still block. "
+    "Block on concrete, reachable material failures of the approved contract in the stated deployment. "
     "Suggest the smallest repair that restores the contract. If it needs broader design work, name the tradeoff for the owner to decide. "
     "Flag checks that reject valid realistic input or duplicate an upstream guarantee. "
-    "Missing tests alone are not a finding. Show the reachable regression."
+    "Skip style-only comments. Report missing coverage only for a concrete reachable regression."
 )
-
-
-def findings_file_instruction(command: str) -> str:
-    return (
-        f"Finish reviewing, then call `{command}` with one complete array of every actionable P0–P3 finding before final output. "
-        "Do not leave actionable findings only in prose. "
-        "Each item is an object with `severity`, `path`, `line`, and `text`. "
-        "Use P0, P1, P2, or P3 for severity, a file path, and a positive integer line number. "
-        "Pass an empty array when there are no findings. "
-        "Keep non-blocking scope questions out of the array. "
-        "A successful filing is final; if rejected as invalid, correct and resubmit the full array."
-    )
 
 
 @dataclass(frozen=True)

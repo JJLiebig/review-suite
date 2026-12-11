@@ -156,9 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Reply to findings with review.py reply --id ID JSON_ARRAY.",
     )
     add_status_arguments(parser)
-    interaction_action = parser.add_mutually_exclusive_group()
-    interaction_action.add_argument("--check-base-interaction", action="store_true")
-    interaction_action.add_argument("--accept-base-interaction", action="store_true")
+    parser.add_argument("--accept-base-interaction", action="store_true")
     parser.add_argument("--mode", choices=SUPPORTED_MODES)
     parser.add_argument(
         "--model",
@@ -774,8 +772,7 @@ def _load_cycle_and_state_dir(
 
 def _has_id_action(args: argparse.Namespace) -> bool:
     return bool(
-        args.check_base_interaction
-        or args.accept_base_interaction
+        args.accept_base_interaction
         or args.decide
         or args.restart_mode
         or args.restart_brief is not None
@@ -2357,8 +2354,7 @@ def _reply_cli(argv):
         if has_validation or args.validation_note is not None:
             state = _record_validation_status(state, args, head=live["head"])
         state = _save_and_mirror(state_dir, state)
-        if advance:
-            state = _drive_review(state, state_dir=state_dir)
+        state = _continue_worker_review(state, state_dir=state_dir, advance=advance)
         return _render_worker(state, state_dir=state_dir)
 
 
@@ -2418,6 +2414,23 @@ def _drive_review(state, *, state_dir):
             ):
                 # A later invocation can re-evaluate the changed checkout.
                 return state
+
+
+def _continue_worker_review(state, *, state_dir, advance=True):
+    # Resume an interrupted interaction before the ordinary ladder can collect
+    # its round. Active findings and caller decisions use the ordinary flow.
+    if state.get("base_interaction_pending") and state["stage"] in {
+        STAGE_DECISION_PENDING, STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF,
+    }:
+        if fast_retry_capped(state):
+            return state
+        return _check_base_interaction(state, state_dir=state_dir)
+    if advance:
+        state = _drive_review(state, state_dir=state_dir)
+    summary = review_ladder_summary(state, current_head=_identity_head(state))
+    if (summary.get("base_interaction") or {}).get("check"):
+        return _check_base_interaction(state, state_dir=state_dir)
+    return state
 
 
 def _record_validation_status(
@@ -2590,7 +2603,7 @@ def _action_payload(
         return _fast_cap_action(public_id, state_dir=state_dir)
     if stage == STAGE_DECISION_PENDING:
         if state.get("base_interaction_pending"):
-            return {"cmd": _review_command(public_id, "--check-base-interaction", state_dir=state_dir)}
+            return {"cmd": _review_command(public_id, state_dir=state_dir)}
         blocked_action = _blocked_decision_action(
             state, state_dir=state_dir, public_id=public_id
         )
@@ -2623,7 +2636,7 @@ def _action_payload(
         if summary["done"]:
             return None
         if (summary.get("base_interaction") or {}).get("check"):
-            return {"cmd": _review_command(public_id, "--check-base-interaction", state_dir=state_dir)}
+            return {"cmd": _review_command(public_id, state_dir=state_dir)}
         if (
             summary["review_ladder"] == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER
             or (not recorded and _changed_patch_identity(state))
@@ -2642,11 +2655,6 @@ def _render_worker(state, *, state_dir):
     stage = state["stage"]
     head = _identity_head(state)
     summary = review_ladder_summary(state, current_head=head)
-    check_base = state.get("base_interaction_pending") or summary.get("base_interaction", {}).get("check")
-    base_check_stage = stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF, STAGE_DECISION_PENDING}
-    if check_base and base_check_stage and not fast_retry_capped(state):
-        write_text(_review_command(state["public_id"], "--check-base-interaction", state_dir=state_dir))
-        return 0
     if summary["done"] and head and _current_cycle_identity_if_compatible(state):
         write_text(f"done: accepted {summary['accepted_head'][:7]}")
         return 0
@@ -2740,8 +2748,8 @@ def _run_github_review(state: dict[str, Any], *, state_dir: Path, force: bool) -
 
 
 def _check_base_interaction(
-    state: dict[str, Any], *, state_dir: Path, reason: str | None
-) -> int:
+    state: dict[str, Any], *, state_dir: Path, reason: str | None = None
+) -> dict[str, Any]:
     from review_suite_core.patch_identity import (
         acceptance,
         bound_interaction,
@@ -2780,9 +2788,9 @@ def _check_base_interaction(
                 state = save_cycle(state_dir, state, preserve_validation=True)
                 pending = {}
             if not accepted and not pending:
-                raise ValueError(
-                    "PR patch changed; continue the existing review before checking base interaction"
-                )
+                if reason:
+                    raise ValueError("cannot override a base interaction after the PR patch changed")
+                return _drive_review(state, state_dir=state_dir)
             current_binding = {
                 "head": head,
                 "base": accepted["accepted_base"],
@@ -2806,23 +2814,22 @@ def _check_base_interaction(
                 if prior.get("status") == "overridden" and all(
                     prior.get(key) == value for key, value in override.items()
                 ):
-                    return _show_status(state, state_dir=state_dir)
+                    return state
                 state = record_acceptance(state, accepted)
                 state.setdefault("base_interaction_overrides", []).append(deepcopy(override))
                 state["base_interaction_receipt"] = {**override, "status": "overridden"}
-                saved = save_cycle(
+                return save_cycle(
                     state_dir, state, preserve_validation=True, pending_base_round=override.get("round_id")
                 )
-                return _show_status(saved, state_dir=state_dir)
             if not pending:
                 observed = record_acceptance(state, accepted)
                 if not bound_interaction(observed, accepted, recorded=True)["check"]:
                     if observed is not state:
                         state = save_cycle(state_dir, observed, preserve_validation=True)
-                    return _show_status(state, state_dir=state_dir)
+                    return state
                 state = observed
             if state["stage"] in conversation.STAGES:
-                return _show_status(state, state_dir=state_dir)
+                return state
             if not pending and state["stage"] not in {
                 STAGE_REVIEW_GREEN,
                 STAGE_LOCAL_GREEN_HANDOFF,
@@ -2850,7 +2857,7 @@ def _check_base_interaction(
                         state = save_cycle(state_dir, state, preserve_validation=True)
                         pending = {}
                         if not accepted:
-                            raise ValueError("PR patch changed; continue the existing review before checking base interaction")
+                            return _drive_review(state, state_dir=state_dir)
                         head = current_head(cwd)
                         binding = {"head": head, "base": accepted["accepted_base"], "patch": accepted["patch"]}
                     else:
@@ -2884,7 +2891,7 @@ def _check_base_interaction(
                 if not state.get("base_interaction_pending"):
                     state["conversation_rounds"] = 0
                 if conversation.cap_reached(state):
-                    return _render_worker(state, state_dir=state_dir)
+                    return state
                 state["base_interaction_pending"] = pending
                 state = save_cycle(state_dir, state, preserve_validation=True)
 
@@ -2938,12 +2945,9 @@ def _check_base_interaction(
             saved = _save_and_mirror(state_dir, state, preserve_validation=True, pending_base_round=decision_round)
             if not result.get("blocked") and result.get("status") == "completed":
                 conversation.close_sessions(saved, cwd, _round_by_id(saved, str(result["round_id"])))
-            return _render_worker(saved, state_dir=state_dir)
+            return saved
     except TimeoutError:
-        return _show_status(
-            load_cycle_by_key(state_dir, state["cycle_key"]) or state,
-            state_dir=state_dir,
-        )
+        return load_cycle_by_key(state_dir, state["cycle_key"]) or state
 
 
 @with_git_reads
@@ -2957,15 +2961,14 @@ def main() -> int:
         args = parser.parse_args()
         if args.link_github_fallback is not None:
             return _link_github_fallback(args)
-        if args.check_base_interaction or args.accept_base_interaction:
+        if args.accept_base_interaction:
             if not args.id:
                 raise ValueError("base interaction actions require --id")
-            if args.accept_base_interaction and not str(args.reason or "").strip():
+            if not str(args.reason or "").strip():
                 raise ValueError("--accept-base-interaction requires --reason")
             allowed = {
                 "id",
                 "cd",
-                "check_base_interaction",
                 "accept_base_interaction",
                 "reason",
             }
@@ -2973,15 +2976,14 @@ def main() -> int:
                 raise ValueError(
                     "base interaction actions cannot be combined with other actions"
                 )
-            if args.check_base_interaction and args.reason:
-                raise ValueError("--reason requires --accept-base-interaction")
             state_dir = Path(default_state_dir()).resolve(strict=False)
             state_dir, state = _load_cycle_and_state_dir(state_dir, str(args.id))
             _reject_id_creation_args(args, state)
             state = locks.enter_context(_lock_cycle(state_dir, state))
             _require_current_cycle(state)
             with quiet_review_progress():
-                return _check_base_interaction(state, state_dir=state_dir, reason=args.reason)
+                state = _check_base_interaction(state, state_dir=state_dir, reason=args.reason)
+                return _show_status(state, state_dir=state_dir)
         arena_configuration = _configure_repo_arena(args)
         if arena_configuration is not None:
             return arena_configuration
@@ -3206,10 +3208,8 @@ def main() -> int:
         else:
             state = _create_or_resume_cycle(args=args, state_dir=state_dir)
             state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
-        if state.get("base_interaction_pending") and state["stage"] not in conversation.STAGES:
-            return _render_worker(state, state_dir=state_dir)
         with quiet_review_progress():
-            driven = _drive_review(state, state_dir=state_dir)
+            driven = _continue_worker_review(state, state_dir=state_dir)
             if not args.id and driven == state:
                 driven = _save_and_mirror(state_dir, driven)
             return _render_worker(driven, state_dir=state_dir)

@@ -25,7 +25,6 @@ explicitly requested dogfooding.
   high-impact changes. Wait for both reviewers and grade any Arena action before replying.
 - Base and deep run one deslop pass before single-reviewer final sign-off.
   Deslop checks the frozen brief and can propose removing a whole mechanism.
-  An explicit `--skip-deslop` at creation omits the pass.
 
 ## 2. Reply to the printed findings
 
@@ -39,9 +38,9 @@ python "<review-suite-plugin-root>/scripts/review.py" reply --id <id> '[[[1,3],"
 ```
 
 The reply advances the review and prints the next findings or action. Follow
-the emitted command. Accepted
-P0/P1 correctness fixes start a fresh round. Other replies return to the original
-reviewer, including all deslop replies. Send deadlocks to the caller for `--decide`.
+the emitted command. If the batch includes an accepted P0/P1 correctness fix,
+a fresh round reviews the whole change. Otherwise each reply goes back to the
+reviewer who filed the finding. Send deadlocks to the caller for `--decide`.
 
 Record completed validation on the final reply. Use `[]` with the same flags
 on a clean review or when a later validation gate is due.

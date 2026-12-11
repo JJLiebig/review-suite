@@ -32,7 +32,6 @@ Use the existing review id. Here, `review.py` means
 - On `head_changed_after_review`, continue on the same id to review the
   changed PR patch and concrete interactions with base. If a conflict forces
   a rebase, review only changes to the PR patch. Keep checks current.
-- When the output flags a base interaction, run the emitted
-  `--check-base-interaction` action. Reply to any findings as usual. A clean
-  receipt covers the current head, base and patch. With caller approval,
-  `--accept-base-interaction --reason "<why>"` records an override.
+- Start or reply to run a flagged base interaction. Reply to its numbered
+  findings as usual. A clean receipt covers the current head, base and patch.
+  The caller can record an override with `--accept-base-interaction --reason "<why>"`.

@@ -14,10 +14,10 @@ from .claude_driver import has_claude_subscription, parse_claude_result
 from .claude_runtime import CLAUDE_AUTH_ENV, CLAUDE_REVIEW_SYSTEM_PROMPT
 from .codex_runtime import effective_execution_cwd, windows_wsl_codex_child_env
 from .comments import display_commit_mentions
-from .findings_tool import RESOLVE_RECORDS_DESCRIPTION
+from .findings_tool import FINAL_PROSE_INSTRUCTION, RESOLVE_RECORDS_DESCRIPTION
 from .lens_runtime import (
     TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS, _codex_command_prefix,
-    _codex_user_config_path, _toml_literal, codex_review_stdin_text, findings_file_instruction,
+    _codex_user_config_path, _toml_literal, codex_review_stdin_text,
 )
 from .opencode_driver import (
     _fetch_export_payload, _opencode_run_command, _parse_event_stream, _usage_from_export, _write_target_patch,
@@ -315,13 +315,13 @@ def run_reviewer_turn(
             prompt = _global_reviewer_instructions() + prompt
     prefix = {"codex": "mcp__findings__", "claude": "mcp__findings__", "opencode": "findings_"}[backend]
     if confirmation is None:
-        prompt += "\n\n" + findings_file_instruction(prefix + "file") + " Pass the array as `records`."
+        prompt += f"\n\nFile through `{prefix}file`."
     else:
         prompt += (
             f"\n\nCall `{prefix}resolve` once with all verdicts. {RESOLVE_RECORDS_DESCRIPTION} "
-            f"Use `{prefix}file` only for new regressions."
+            f"Use `{prefix}file` if you find new regressions."
         )
-    prompt += "\nUse seven-character Git commit references in finding text."
+    prompt += f"\nUse seven-character Git commit references in finding text. {FINAL_PROSE_INSTRUCTION}"
     if backend == "codex" and not interaction_diffs and (base or commit or commit_end):
         prompt = codex_review_stdin_text(prompt=prompt, base=base, commit=commit, commit_end=commit_end)
     if patch is not None:

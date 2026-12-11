@@ -8,8 +8,7 @@ from pathlib import Path
 
 from .lens_runtime import (
     CodexReviewLaunch,
-    codex_review_prompt_instructions,
-    should_apply_technical_review_charter,
+    TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS,
 )
 from .workflow_state import validated_linear_review_range
 
@@ -23,13 +22,7 @@ OPENCODE_MODEL_REASONING_EFFORTS = {
 }
 OPENCODE_REVIEW_SYSTEM_PROMPT = (
     "Review the target change and verify each finding against code and applicable repository instructions. "
-    "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n\n"
-    "For a simplification review, propose concrete cuts within the brief, including removing entire mechanisms. "
-    "Explain what can go, what replaces it if needed, and how required behavior is preserved.\n\n"
-    "For a correctness review, trace a realistic trigger from its entry point or caller in the stated deployment. "
-    "Keep unsupported scenarios and ambiguous scope as non-blocking scope questions without severity. "
-    "Reachable material contract, money, security, and data-integrity failures still block. "
-    "Suggest the smallest repair, or name the broader design tradeoff for the owner to decide.\n\n"
+    f"{TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS}\n\n"
     "Point to the smallest useful changed line range. Do not modify files. "
     "Write in the caller's language and follow the caller's review-output instructions, including any machine-readable lines."
 )
@@ -177,7 +170,6 @@ def isolate_opencode_reviewer_env(env: dict[str, str], slot: Path) -> dict[str, 
 
 def _opencode_review_prompt(
     *,
-    tool_name: str,
     prompt: str,
     base: str | None,
     commit: str | None,
@@ -199,12 +191,7 @@ def _opencode_review_prompt(
     else:
         target = f"review the changes introduced by commit `{commit_ref}`"
 
-    prompt_text = prompt.strip()
-    review_prompt = (
-        codex_review_prompt_instructions(prompt_text)
-        if should_apply_technical_review_charter(tool_name)
-        else prompt_text
-    )
+    review_prompt = prompt.strip()
     message = (
         "You are running a focused code review. Do not modify files.\n"
         f"Review target: {target}.\n"
@@ -235,6 +222,7 @@ def prepare_opencode_review_launch(
     output_prefix: str | None = None,
     allow_unsafe_windows_wsl_fallback: bool,
 ) -> CodexReviewLaunch:
+    del tool_name
     del output_prefix, allow_unsafe_windows_wsl_fallback
     if service_tier:
         raise ValueError("service_tier is only supported by the Codex review backend")
@@ -256,7 +244,6 @@ def prepare_opencode_review_launch(
         )
 
     stdin_text = _opencode_review_prompt(
-        tool_name=tool_name,
         prompt=prompt,
         base=base,
         commit=commit,
