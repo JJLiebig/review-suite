@@ -2283,8 +2283,9 @@ def _advance_conversation(state, *, state_dir):
         raise ValueError("Restore the clean recorded review head and base before continuing")
     root = cwd_path_from_normalized(state["identity"]["cwd"])
     fresh = False
-    if open_items and not conversation.cap_reached(state):
-        fresh = comments.has_accepted_p1_fix(state["comments"], round_id=record["round_id"])
+    recovering = state["stage"] == "confirming"
+    if recovering or (open_items and not conversation.cap_reached(state)):
+        fresh = not recovering and comments.has_accepted_p1_fix(state["comments"], round_id=record["round_id"])
         if fresh:
             convergence = state["convergence"]
             heads = convergence["accepted_findings_heads"]
@@ -2302,10 +2303,12 @@ def _advance_conversation(state, *, state_dir):
             else:
                 queue_fresh_round(state, record)
         else:
-            state["conversation_rounds"] = state.get("conversation_rounds", 0) + 1
-            state["stage"] = "confirming"
-            state = save_cycle(state_dir, state)
-            record = conversation.current_round(state)
+            if not recovering:
+                state["conversation_rounds"] = state.get("conversation_rounds", 0) + 1
+                conversation.allocate_confirmations(state, record)
+                state["stage"] = "confirming"
+                state = save_cycle(state_dir, state)
+                record = conversation.current_round(state)
             conversation.resume_sessions(
                 state, root, record, state_dir=state_dir, head=live["head"], equivalent_head=record.get("equivalent_reviewed_head"),
             )
@@ -2316,12 +2319,6 @@ def _advance_conversation(state, *, state_dir):
                 raise ValueError("Review branch changed while reviewers were running")
     elif conversation.cap_reached(state):
         conversation.update_stage(state, record)
-        if any(
-            item["status"] == "superseded" and item["thread"][-1]["kind"] == "round_cap"
-            and item["thread"][-2]["kind"] == "fixed"
-            for item in items
-        ):
-            record["conversation_head"] = live["head"]
     if not fresh and not comments.active_sessions(state["comments"], round_id=record["round_id"]):
         state = _finish_findings(state, record)
     state = _save_and_mirror(state_dir, state)
@@ -2423,9 +2420,10 @@ def _advance_without_decision(
     if resumed.get("stage") == STAGE_DECISION_PENDING:
         return _collect_findings(resumed, state_dir=state_dir)
     if resumed.get("stage") in {"ready", "confirming"}:
+        recovering = resumed["stage"] == "confirming"
         rounds_used = resumed.get("conversation_rounds", 0)
         resumed = _advance_conversation(resumed, state_dir=state_dir)
-        if resumed["stage"] != STAGE_CREATED or resumed.get("conversation_rounds", 0) != rounds_used:
+        if recovering or resumed["stage"] != STAGE_CREATED or resumed.get("conversation_rounds", 0) != rounds_used:
             return resumed
 
     def persist_running(next_state: dict[str, Any]) -> dict[str, Any]:

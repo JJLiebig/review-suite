@@ -3,14 +3,23 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
-from subprocess import TimeoutExpired
-from time import monotonic
+import json
+import sys
+from time import sleep
+from uuid import uuid4
 from warnings import warn
 
 from review_costs import apply_review_cost_delta_best_effort
-from review_suite_local import compute_cost_usd, write_round
+from review_suite_local import (
+    _process_is_running,
+    _read_reviewer_turn,
+    compute_cost_usd,
+    launch_captured_child_process,
+    write_round,
+)
 
 from . import comments, reviewer_runtime
+from .codex_runtime import effective_execution_cwd
 from .cycle_status import _effective_mode
 from .paths import utc_now_iso
 from .round_store import load_round
@@ -122,34 +131,37 @@ def reply(state, replies, *, root, head, equivalent_head=None):
                 )
             item["thread"][-1]["sha"] = sha
     state["comments"] = ledger
-    update_stage(state, record, head=head, equivalent_head=equivalent_head)
+    if cap_reached(state):
+        dispose_capped_replies(record, ledger, replies, head, equivalent_head)
+    update_stage(state, record)
 
 
 def cap_reached(state):
     return _effective_mode(state) == "fast" and state.get("conversation_rounds", 0) >= 2
 
 
-def update_stage(state, record, *, head=None, equivalent_head=None):
+def dispose_capped_replies(record, ledger, replies, head, equivalent_head):
+    previously_reviewed = (
+        equivalent_head
+        or record.get("conversation_head")
+        or record.get("equivalent_reviewed_head")
+        or record["reviewed_head"]
+    )
+    ids = {row[0] for row in replies}
+    replied = [item for item in ledger["items"] if item["id"] in ids and item["status"] == "replied"]
+    if head != previously_reviewed and not any(item["thread"][-1].get("sha") == head for item in replied):
+        return
+    for item in replied:
+        if item["severity"] in comments.BLOCKING:
+            continue
+        if item["thread"][-1]["kind"] == "fixed":
+            record["conversation_head"] = head
+        item["status"] = "superseded"
+        item["thread"].append({"actor": "review-suite", "kind": "round_cap"})
+
+
+def update_stage(state, record):
     items = round_items(state, record)
-    if cap_reached(state):
-        head = head or state["identity"]["head"]
-        previously_reviewed = (
-            equivalent_head
-            or record.get("conversation_head")
-            or record.get("equivalent_reviewed_head")
-            or record["reviewed_head"]
-        )
-        replied = [item for item in items if item["status"] == "replied"]
-        at_validated_head = head == previously_reviewed or any(
-            item["thread"][-1].get("sha") == head for item in replied
-        )
-        if at_validated_head:
-            for item in replied:
-                if item["severity"] in comments.BLOCKING:
-                    continue
-                # Record the worker's disposition without claiming a reviewer verdict.
-                item["status"] = "superseded"
-                item["thread"].append({"actor": "review-suite", "kind": "round_cap"})
     if any(item["status"] == "deadlock" for item in items):
         state["stage"] = "deadlock"
     elif any(item["status"] in comments.PENDING for item in items):
@@ -160,24 +172,44 @@ def update_stage(state, record, *, head=None, equivalent_head=None):
         state["stage"] = "ready"
 
 
-def resume_sessions(state, root, record, *, state_dir, head, equivalent_head=None):
-    ledger = state["comments"]
-    round_id = record["round_id"]
-    payload = read_round(record)
+def allocate_confirmations(state, record):
     pending = {
         (item["reviewer_slot"], item["reviewer_session_id"])
         for item in round_items(state, record)
         if item["status"] == "replied"
     }
+    selected = [
+        run for run in read_round(record)["runs"] if (run["slot"], run["session_id"]) in pending
+    ]
+    if len(selected) != len(pending):
+        raise ValueError("Reviewer session is missing; restart this review")
+    record["pending_confirmations"] = [
+        {"slot": run["slot"], "session_id": run["session_id"], "confirmation_id": uuid4().hex}
+        for run in selected
+    ]
 
-    def resume(run):
-        context = {
-            "ledger": ledger,
+
+def resume_sessions(state, root, record, *, state_dir, head, equivalent_head=None):
+    ledger = state["comments"]
+    round_id = record["round_id"]
+    payload = read_round(record)
+    runs = {(run["slot"], run["session_id"]): run for run in payload["runs"]}
+
+    def resume(attempt):
+        run = runs[attempt["slot"], attempt["session_id"]]
+        turn_id = attempt["confirmation_id"]
+        turn = Path(run["reviewer_slot_dir"]) / turn_id
+        claim = turn.with_suffix(".pid")
+        attribution = {
             "round_id": round_id,
             "reviewed_head": head,
             "reviewer_slot": run["slot"],
             "reviewer_session_id": run["session_id"],
         }
+        own_items = comments.comments_for_session(
+            ledger, round_id=round_id, reviewer_slot=run["slot"], reviewer_session_id=run["session_id"],
+        )
+        ids = [item["id"] for item in own_items if item["status"] == "replied"]
         start = (
             equivalent_head
             or record.get("conversation_heads", {}).get(run["slot"])
@@ -186,94 +218,84 @@ def resume_sessions(state, root, record, *, state_dir, head, equivalent_head=Non
         scope = {"base": start, "commit_end": head} if start != head else {}
         prompt = (
             "Evaluate the replies to your findings against the committed fixes. "
-            "File new findings only for regressions introduced by those fixes.\n\n"
+            "File new findings only for regressions introduced by those fixes. "
+            f"Resolve exactly these finding IDs: {ids}. Submit one verdict per ID; no other IDs.\n\n"
             f"<review_brief>\n{state.get('review_brief') or ''}\n</review_brief>\n"
-            f"<review_ledger>\n{comments.render_ledger_for_prompt(ledger)}\n</review_ledger>"
+            f"<review_ledger>\n{comments.render_ledger_for_prompt({'items': own_items})}\n</review_ledger>"
         )
-        started = monotonic()
+        allow_fallback = bool((state.get("runtime") or {}).get("allow_unsafe_windows_wsl_fallback"))
         try:
-            result = reviewer_runtime.run_reviewer_turn(
-                **session_args(root, run),
-                **scope,
-                reasoning_effort=run["reasoning_effort"],
-                service_tier=run.get("service_tier"),
-                prompt=prompt,
-                confirmation=context,
-                allow_unsafe_windows_wsl_fallback=bool(
-                    (state.get("runtime") or {}).get(
-                        "allow_unsafe_windows_wsl_fallback"
-                    )
-                ),
-            )
-            submissions = result["submissions"]
-        except reviewer_runtime.ReviewerTurnError as exc:
-            result = exc.result
+            if not claim.exists():
+                child = launch_captured_child_process(
+                    command=[sys.executable, "-B", str(Path(__file__).parents[1] / "review_reviewer_turn.py")],
+                    cwd=effective_execution_cwd(root, allow_fallback),
+                    stdout_prefix=f"review-suite-{run['slot']}-confirmation-",
+                    stdin_text=json.dumps({
+                        **session_args(root, run),
+                        **scope,
+                        "turn_id": turn_id,
+                        "reasoning_effort": run["reasoning_effort"],
+                        "service_tier": run.get("service_tier"),
+                        "prompt": prompt,
+                        "confirmation": {"ledger": ledger, **attribution},
+                        "allow_unsafe_windows_wsl_fallback": allow_fallback,
+                    }, default=str),
+                )
+                child.process.wait()
+        except OSError as exc:
+            warn(f"Reviewer slot {run['slot']} could not start confirmation: {exc}", stacklevel=2)
+        if claim.is_file():
+            pid = int(claim.read_text())
+            while _process_is_running(pid):
+                sleep(1)
+        result = _read_reviewer_turn({
+            "stdout_path": str(turn / "result.json"), "reviewer_turn_dir": str(turn),
+        }, run["model"])
+        submissions = result.get("submissions", {})
+        if result.get("error") or result.get("session_id") != run["session_id"] or "resolve" not in submissions:
+            warn(f"Reviewer slot {run['slot']} could not confirm its findings: {result.get('error') or 'missing receipt or session'}", stacklevel=2)
             submissions = None
-            warn(
-                f"Reviewer slot {run['slot']} could not confirm its findings: {exc}",
-                stacklevel=2,
-            )
         usage = result.get("usage") or {}
         cost_usd = result.get("cost_usd")
-        if submissions is None and (
-            not result.get("turn_dir") or not (usage or cost_usd is not None)
-        ):
-            return context, None, None
-        turn = {
-            "confirmation_id": Path(result["turn_dir"]).name,
+        receipt = {
+            **attempt,
             "review_status": "completed" if submissions is not None else "failed",
             "confirmation_round": state["conversation_rounds"],
-            "session_id": run["session_id"],
-            "slot": run["slot"],
             "model": run["model"],
             "reasoning_effort": run["reasoning_effort"],
             "service_tier": run.get("service_tier"),
             "reviewed_head": head,
             "finished_at": utc_now_iso(),
-            "elapsed_seconds": monotonic() - started,
+            "elapsed_seconds": result.get("elapsed_seconds"),
             "usage": usage,
             "cost_usd": compute_cost_usd(run, usage) if cost_usd is None else cost_usd,
         }
-        return context, submissions, turn
+        return attribution, submissions, receipt
 
-    selected = [
-        run for run in payload["runs"] if (run["slot"], run["session_id"]) in pending
-    ]
-    if len(selected) != len(pending):
-        raise ValueError("Reviewer session is missing; restart this review")
-    outcomes = []
     with ThreadPoolExecutor() as pool:
-        pending_turns = [(run, pool.submit(resume, run)) for run in selected]
-        for run, turn in pending_turns:
+        outcomes = list(pool.map(resume, record["pending_confirmations"]))
+    recorded_turns = {turn["confirmation_id"]: turn for turn in payload.get("confirmation_turns", [])}
+    for attribution, submissions, turn in outcomes:
+        if submissions is not None:
+            updated = deepcopy(state["comments"])
             try:
-                outcomes.append(turn.result())
-            except (OSError, TimeoutExpired) as exc:
-                warn(
-                    f"Reviewer slot {run['slot']} could not confirm its findings: {exc}",
-                    stacklevel=2,
+                comments.apply_confirm_verdicts(updated, submissions["resolve"], **attribution)
+                comments.add_round_comments(
+                    updated,
+                    submissions.get("file", []),
+                    step=record.get("profile_step", {}).get("name", record["lane"]),
+                    **attribution,
                 )
-    recorded_turns = [turn for _, _, turn in outcomes if turn is not None]
-    if recorded_turns:
-        payload.setdefault("confirmation_turns", []).extend(recorded_turns)
-        write_round(Path(record["round_state_dir"]), payload)
-        apply_review_cost_delta_best_effort(
-            state_dir=state_dir, review_cwd=root, record=payload
-        )
-    receipts = [
-        (context, submissions)
-        for context, submissions, _ in outcomes
-        if submissions is not None
-    ]
-    for context, submissions in receipts:
-        attribution = {key: value for key, value in context.items() if key != "ledger"}
-        comments.apply_confirm_verdicts(ledger, submissions["resolve"], **attribution)
-        comments.add_round_comments(
-            ledger,
-            submissions.get("file", []),
-            step=record.get("profile_step", {}).get("name", record["lane"]),
-            **attribution,
-        )
-        record.setdefault("conversation_heads", {})[context["reviewer_slot"]] = head
-    update_stage(state, record, head=head, equivalent_head=equivalent_head)
-    if receipts:
-        record["conversation_head"] = head
+            except ValueError as exc:
+                warn(f"Reviewer slot {turn['slot']} submitted invalid verdicts: {exc}", stacklevel=2)
+                turn["review_status"] = "failed"
+            else:
+                state["comments"] = updated
+                record.setdefault("conversation_heads", {})[attribution["reviewer_slot"]] = head
+                record["conversation_head"] = head
+        recorded_turns.setdefault(turn["confirmation_id"], turn)
+    payload["confirmation_turns"] = list(recorded_turns.values())
+    write_round(Path(record["round_state_dir"]), payload)
+    apply_review_cost_delta_best_effort(state_dir=state_dir, review_cwd=root, record=payload)
+    record.pop("pending_confirmations")
+    update_stage(state, record)
