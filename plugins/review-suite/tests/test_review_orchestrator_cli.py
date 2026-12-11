@@ -654,6 +654,7 @@ def test_model_override_accepts_codex_model_and_reasoning_only(tmp_path: Path) -
     defaults = resolved["orchestrator"]["stable_defaults"]
     assert defaults["signoff_base_model"] == "gpt-6-sol-high"
     assert defaults["signoff_deep_model"] == "gpt-6-astra-high"
+    assert defaults["final_signoff_model"] == "gpt-6.2-astra-high"
 
 
 def test_requested_model_override_rejects_malformed_opencode() -> None:
@@ -717,7 +718,6 @@ def test_model_override_survives_restart_mode(
     (state_dir / "settings.toml").write_text(
         '[deep]\nreasoning = "xhigh"\n', encoding="utf-8"
     )
-    _use_compact_base_profile(monkeypatch, state_dir, include_deep=True)
     _init_repo(repo)
     _commit_file(repo, "app.txt", "base\n", "base")
     _git(repo, "checkout", "-b", "feature/model-restart")
@@ -762,6 +762,8 @@ def test_model_override_survives_restart_mode(
     steps = {step["name"]: step for step in new_state["review_plan"]["steps"]}
     assert steps["deep-signoff"]["model"] == "opencode::opencode-go/deepseek-v4.1-flash"
     assert steps["deep-signoff"]["reasoning_effort"] == "high"
+    assert steps["final-signoff"]["model"] == "opencode::opencode-go/deepseek-v4.1-flash"
+    assert steps["final-signoff"]["reasoning_effort"] == "high"
 
 
 def _assert_github_handoff(

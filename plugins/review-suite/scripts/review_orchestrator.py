@@ -2451,6 +2451,7 @@ def _config_with_model_override(
     for ref, group in (
         ("signoff_base_model", "base"),
         ("signoff_deep_model", "deep"),
+        ("final_signoff_model", None),
     ):
         existing_model, existing_effort, existing_tier = parse_model_label(
             defaults.get(ref), field=ref
@@ -2460,7 +2461,7 @@ def _config_with_model_override(
         )
         chosen_model, effort, tier = chosen.model, chosen.reasoning_effort, chosen.service_tier
         defaults[ref] = "-".join([chosen_model, effort] + ([tier] if tier else []))
-        section = merged.get(group)
+        section = merged.get(group) if group else None
         if isinstance(section, dict):
             section["model"] = chosen_model
             if reasoning:
