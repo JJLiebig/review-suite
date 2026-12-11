@@ -991,6 +991,55 @@ def test_fast_cap_accepts_only_the_head_with_recorded_low_severity_fixes(flow):
     assert not flow["turns"]
 
 
+def _merge_main_with_fix(repo, *, conflict):
+    _git(repo, "switch", "main")
+    _commit_file(repo, "base.txt", "unrelated update", "base change")
+    if conflict:
+        _commit_file(repo, "app.txt", "new default", "add default")
+    _git(repo, "switch", "change")
+    if conflict:
+        with pytest.raises(AssertionError):
+            _git(repo, "merge", "main")
+        assert _git(repo, "diff", "--name-only", "--diff-filter=U") == "app.txt"
+        return _commit_file(repo, "app.txt", "corrected", "resolve and fix")
+    fix = _commit_file(repo, "app.txt", "corrected", "fix")
+    _git(repo, "merge", "--no-edit", "main")
+    return fix
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_reply_after_merging_main_confirms_fix_at_merge_head(flow, conflict):
+    repo = flow["repo"]
+    flow["responses"].extend([[[{**FINDING, "severity": "P2"}], []], [[]]])
+    flow["start"]()
+    reviewed = _git(repo, "rev-parse", "HEAD")
+    old_base = _git(repo, "rev-parse", "main")
+    fix = _merge_main_with_fix(repo, conflict=conflict)
+    base = _git(repo, "rev-parse", "main")
+    head = _git(repo, "rev-parse", "HEAD")
+    flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "addressed"]]}
+
+    def check_before_base_verdict():
+        status = review.review_ladder_summary(flow["state"](), current_head=head)
+        assert not status["done"] and "accepted_head" not in status
+
+    flow["before_collection"].append(check_before_base_verdict)
+    result = flow["cli"]("reply", json.dumps([[1, "fixed", fix, "Corrected"]]))
+    assert result["done"] and result["accepted_head"] == head[:7]
+    turn, = flow["turns"]
+    assert turn["session_id"] == "round-1-alpha"
+    assert (turn["base"], turn["commit_end"]) == (base, head)
+    assert turn["patch_delta"] == {"reviewed_base": old_base, "reviewed_head": reviewed}
+    assert f"git diff {old_base[:7]} {base[:7]}" in turn["prompt"]
+    assert _git(repo, "diff", "--name-only", turn["base"], turn["commit_end"]) == "app.txt"
+    state = flow["state"]()
+    receipt = state["base_interaction_receipt"]
+    assert receipt["status"] == "checked"
+    assert receipt["binding"] == {"base": base, "head": head, "patch": state["review_patch"]["patch"]}
+    flagged = flow["rounds"][-1]["review_scope"]["interaction_diffs"]["Flagged base diff"]
+    assert flagged[flagged.index("--") - 2:flagged.index("--")] == [old_base, base]
+
+
 def test_combined_reply_locates_reviewed_patch_before_multiple_fixes_after_rebase(flow):
     cli = flow["cli"]
     repo = flow["repo"]

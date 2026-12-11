@@ -21,10 +21,11 @@ from review_suite_local import (
 from . import comments, reviewer_runtime
 from .codex_runtime import effective_execution_cwd
 from .cycle_status import cap_reached
+from .patch_identity import delta_prompt
 from .paths import utc_now_iso
 from .review_backend import split_review_backend_model
 from .round_store import load_round
-from .workflow_state import has_committed_diff, is_ancestor, resolve_ref
+from .workflow_state import has_committed_diff, is_ancestor, merge_base, resolve_ref
 
 
 STAGES = {
@@ -263,6 +264,12 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
             f"<review_brief>\n{comments.render_review_brief(state)}\n</review_brief>\n"
             f"<review_ledger>\n{comments.render_ledger_for_prompt(selected)}\n</review_ledger>"
         )
+        if start != head and record.get("merged_base") and not equivalent_head:
+            base = state["identity"]["merge_base"]
+            old_base = merge_base(root, base, start)
+            if old_base != base:
+                scope.update(base=base, patch_delta={"reviewed_base": old_base, "reviewed_head": start})
+                prompt = delta_prompt(old_base, start, base, head, receipt_backed=True) + "\n" + prompt
         allow_fallback = bool((state.get("runtime") or {}).get("allow_unsafe_windows_wsl_fallback"))
         try:
             if not claim.exists():

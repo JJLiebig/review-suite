@@ -1322,7 +1322,16 @@ def _current_cycle_identity_if_compatible(
                 state.get("stage") in {STAGE_DECISION_PENDING, *conversation.STAGES}
                 and not str(base_drift.get("equivalent_reviewed_head") or "").strip()
             ):
-                return None
+                # A merge keeps the reviewed history even when the resolution
+                # itself fixes the finding and no equivalent patch exists.
+                if not (
+                    search_fix_ancestors and state["stage"] == "awaiting_reply"
+                    and is_ancestor(review_root, expected_merge_base, current_merge_base)
+                    and is_ancestor(review_root, identity["head"], head)
+                    and not is_ancestor(review_root, identity["head"], current_merge_base)
+                ):
+                    return None
+                base_drift["status"] = "merged"
         return {
             "head": head,
             "merge_base": current_merge_base,
@@ -2154,6 +2163,15 @@ def _bind_live_head(state, identity):
     return state
 
 
+def _pending_base_check(state, binding):
+    return {
+        "binding": binding,
+        "stage": state["stage"],
+        "pending_action": deepcopy(state.get("pending_action")),
+        "review_heads": deepcopy(state.get("review_heads")),
+    }
+
+
 def _finish_findings(state, record):
     head = record.get("conversation_head") or record["reviewed_head"]
     if record["lane"] == "base-interaction":
@@ -2176,6 +2194,18 @@ def _finish_findings(state, record):
         clean["review_patch"] = reviewed_receipt({
             **clean, "identity": {**clean["identity"], "merge_base": reviewed_base},
         })
+    elif record.get("merged_base") and clean["stage"] == STAGE_REVIEW_GREEN:
+        # The confirmed patch belongs to the new base. Keep the pre-merge
+        # comparison for the interaction check before publishing green.
+        from review_suite_core.patch_identity import interaction, reviewed_receipt
+        base = clean["identity"]["merge_base"]
+        scope = interaction(Path(clean["identity"]["cwd"]), reviewed_base, base, record["reviewed_head"])
+        if scope["check"]:
+            binding = {"head": head, "base": base, "patch": reviewed_receipt(clean)["patch"]}
+            clean["base_interaction_pending"] = {
+                **_pending_base_check(clean, binding), "old_base": reviewed_base, "scope": scope,
+            }
+            clean["conversation_rounds"] = 0
     return clean
 
 
@@ -2358,6 +2388,10 @@ def _reply_cli(argv):
             state = _bind_live_head(state, live)
             if equivalent:
                 conversation.current_round(state)["equivalent_reviewed_head"] = equivalent
+            elif (live.get("base_drift") or {}).get("status") == "merged":
+                record = conversation.current_round(state)
+                record.pop("equivalent_reviewed_head", None)
+                record["merged_base"] = live["merge_base"]
         elif not state.get("base_interaction_pending"):
             resumed = _resume_progress(state, state_dir=state_dir)
             advance = resumed != state and resumed["stage"] == STAGE_CREATED
@@ -2914,7 +2948,7 @@ def _check_base_interaction(
                 )
             else:
                 observed = record_acceptance(state, accepted)
-                scope = bound_interaction(observed, accepted, recorded=True)
+                scope = pending.get("scope") or bound_interaction(observed, accepted, recorded=True)
                 if not scope["check"]:
                     if observed is not state:
                         return save_cycle(state_dir, observed, preserve_validation=True)
@@ -2928,12 +2962,7 @@ def _check_base_interaction(
                     config, mode="base", selection=_configured_selection(config)
                 )
                 step = next(step for step in resolution.steps if step.kind == "review")
-                pending = pending or {
-                    "binding": binding,
-                    "stage": state["stage"],
-                    "pending_action": deepcopy(state.get("pending_action")),
-                    "review_heads": deepcopy(state.get("review_heads")),
-                }
+                pending = pending or _pending_base_check(state, binding)
                 if not state.get("base_interaction_pending"):
                     state["conversation_rounds"] = 0
                 if conversation.cap_reached(state):
@@ -2948,6 +2977,8 @@ def _check_base_interaction(
                     latest["conversation_rounds"] = latest.get("conversation_rounds", 0) + 1
                     save_cycle(state_dir, latest, preserve_validation=True)
 
+                if "old_base" in pending:
+                    accepted = {**accepted, "reviewed_base": pending["old_base"]}
                 diffs = interaction_diffs(accepted, scope)
                 prompt = interaction_prompt(binding, scope, diffs)
                 result = run_receipt_review_step(
