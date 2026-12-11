@@ -757,23 +757,6 @@ def _arena_recovery_review_result(
 
 
 def run_review_step(**kwargs: Any) -> dict[str, object]:
-    scope = dict(kwargs.get("review_scope") or {})
-    delta = dict(scope.get("patch_delta") or {})
-    if delta:
-        from .patch_identity import delta_prompt
-        ensure_clean_git_worktree(kwargs["review_cwd"], review_scope=scope)
-        kwargs["review_scope"] = {key: value for key, value in scope.items()
-                                  if key not in {"base", "commit", "commit_end"}}
-        kwargs["review_scope"]["branch_base"] = scope.get("branch_base") or scope.get("base")
-        keys = ("task_class", "model", "reasoning_effort", "service_tier", "review_cwd",
-                "state_dir", "sqlite_path", "review_scope", "task_id", "progress_interval_seconds",
-                "allow_unsafe_windows_wsl_fallback", "on_round_started")
-        return run_orchestrator_followup_review_step(
-            **{key: kwargs[key] for key in keys if key in kwargs},
-            prompt=delta_prompt(delta["reviewed_base"], delta["reviewed_head"],
-                                scope["merge_base"], scope["reviewed_head"])
-                   + "\n" + str(kwargs.get("custom_instructions") or ""),
-        )
     return run_orchestrator_review_step(**kwargs)
 
 

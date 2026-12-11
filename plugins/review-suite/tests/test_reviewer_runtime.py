@@ -69,7 +69,8 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             {"type": "item.completed", "item": {"type": "agent_message", "text": "clean"}},
             {"type": "turn.completed", "usage": {"output_tokens": 4}},
         ]))
-        return subprocess.CompletedProcess(command, 0, output, "")
+        kwargs["stdout"].write(output.encode())
+        return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(reviewer_runtime, "_codex_command_prefix",
                         lambda **kwargs: ["codex", "exec", "-s", "read-only"])
@@ -108,3 +109,75 @@ def test_open_code_close_cleans_local_slot_after_provider_failure(tmp_path, monk
             session_id="native",
         )
     assert not slot.exists()
+
+
+def test_opencode_failure_preserves_structured_capacity_and_existing_filing(tmp_path, monkeypatch):
+    root, slot = tmp_path / "repo", tmp_path / "slot"
+    root.mkdir()
+    monkeypatch.setattr(reviewer_runtime, "_launch", lambda *args: (["opencode"], None, None))
+
+    def run(command, **kwargs):
+        turn = next(slot.iterdir())
+        assert not _call(turn, "file", []).get("isError")
+        event = {"type": "error", "sessionID": "native",
+                 "error": {"name": "APIError", "data": {"message": "429 Too Many Requests"}}}
+        kwargs["stdout"].write((json.dumps(event) + "\n").encode())
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
+    monkeypatch.setattr(reviewer_runtime, "_fetch_export_payload", lambda *args: "export")
+    monkeypatch.setattr(reviewer_runtime, "_usage_from_export", lambda *args, **kwargs: ({"output_tokens": 9}, 0.1))
+    with pytest.raises(reviewer_runtime.ReviewerTurnError) as exc:
+        reviewer_runtime.run_reviewer_turn(
+            slot_dir=slot, review_root=root, model="opencode::opencode-go/glm-5.4",
+            reasoning_effort="low", prompt="Review.",
+        )
+    assert exc.value.result["backend_error"] == "capacity"
+    assert exc.value.result["submissions"] == {"file": []}
+    assert exc.value.result["usage"] == {"output_tokens": 9}
+    assert exc.value.result["cost_usd"] == 0.1
+
+
+@pytest.mark.parametrize(("actual_model", "expected"), [
+    ("claude-sonnet-5-5", "capacity"), ("claude-opus-5-5", "unavailable"),
+])
+def test_claude_failure_classification_comes_from_provider_metadata(tmp_path, actual_model, expected):
+    (tmp_path / "stdout.json").write_text(json.dumps({
+        "subtype": "error_during_execution", "is_error": True, "session_id": "native",
+        "modelUsage": {actual_model: {}}, "result": "Rate limit reached",
+    }))
+    result = reviewer_runtime.read_reviewer_turn_artifacts(
+        tmp_path, "claude::claude-sonnet-5-5", returncode=1,
+    )
+    assert result["error"]
+    assert result["backend_error"] == expected
+
+
+def test_claude_subscription_preflight_reports_unavailability(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setattr(reviewer_runtime, "_write_target_patch", lambda *args: None)
+    monkeypatch.setattr(reviewer_runtime, "has_claude_subscription", lambda *args: False)
+    with pytest.raises(reviewer_runtime.ReviewerTurnError, match="subscription login is required") as exc:
+        reviewer_runtime.run_reviewer_turn(
+            slot_dir=tmp_path / "slot", review_root=root, model="claude::claude-sonnet-5-5",
+            reasoning_effort="low", prompt="Review.", base="main",
+        )
+    assert exc.value.result["backend_error"] == "unavailable"
+
+
+def test_missing_provider_executable_is_an_adapter_error(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setattr(reviewer_runtime, "_launch", lambda *args: (["opencode"], None, None))
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("opencode")
+
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", missing)
+    with pytest.raises(reviewer_runtime.ReviewerTurnError, match="opencode CLI executable was not found") as exc:
+        reviewer_runtime.run_reviewer_turn(
+            slot_dir=tmp_path / "slot", review_root=root, model="opencode::opencode-go/glm-5.4",
+            reasoning_effort="low", prompt="Review.",
+        )
+    assert exc.value.result["backend_error"] == "adapter"

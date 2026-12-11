@@ -23,8 +23,10 @@ from typing import Any, Callable
 
 from review_suite_runtime_bootstrap import launcher_script_path
 from review_suite_core.costing import MODEL_PRICING_PER_MILLION
-from review_suite_core.git_reads import with_git_reads
+from review_suite_core.git_reads import refresh_git_reads, with_git_reads
 from review_suite_core.lens_runtime import findings_file_instruction
+from review_suite_core.review_backend import split_review_backend_model
+from review_suite_core.reviewer_runtime import read_reviewer_turn_artifacts
 from review_suite_core.round_store import (
     load_round as load_round,
     round_path,
@@ -49,6 +51,7 @@ from review_suite_core import (
     core_usage_tokens,
     EFFECTIVE_BASE_METADATA_KEYS,
     current_head,
+    effective_execution_cwd,
     effective_base_ref,
     format_command,
     has_committed_diff,
@@ -226,22 +229,22 @@ def normalize_commit_spec(
 
 
 def build_base_instructions(
-    target_label: str, *, findings_command: str | None = None
+    target_label: str, *, findings_command: str | None = None, receipt_backed: bool = False
 ) -> str:
     return (
         "Perform a base review of this implementation slice for correctness and regression risk.\n"
         f"The review target is {target_label}.\n"
-        f"{build_correctness_review_contract(findings_command=findings_command)}"
+        f"{build_correctness_review_contract(findings_command=findings_command, receipt_backed=receipt_backed)}"
     )
 
 
 def build_deep_instructions(
-    target_label: str, *, findings_command: str | None = None
+    target_label: str, *, findings_command: str | None = None, receipt_backed: bool = False
 ) -> str:
     return (
         "Perform a deep review of this branch diff for correctness and regression risk.\n"
         f"The review target is {target_label}.\n"
-        f"{build_correctness_review_contract(findings_command=findings_command)}"
+        f"{build_correctness_review_contract(findings_command=findings_command, receipt_backed=receipt_backed)}"
     )
 
 
@@ -252,7 +255,9 @@ def terminal_review_result_instruction() -> str:
     )
 
 
-def build_correctness_review_contract(*, findings_command: str | None = None) -> str:
+def build_correctness_review_contract(
+    *, findings_command: str | None = None, receipt_backed: bool = False
+) -> str:
     output_instruction = (
         findings_file_instruction(findings_command)
         if findings_command
@@ -273,7 +278,7 @@ def build_correctness_review_contract(*, findings_command: str | None = None) ->
         "Respect explicit product intent. Flag over-validation that rejects valid input or duplicates a guarantee. "
         "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n"
         "Skip style-only comments. Report missing coverage only for a concrete reachable regression.\n"
-        f"{output_instruction}"
+        f"{'' if receipt_backed else output_instruction}"
     )
 
 
@@ -1549,6 +1554,11 @@ def _path_stat(path_text: str) -> os.stat_result | None:
 
 def _artifact_activity_epoch(run: dict[str, Any]) -> float | None:
     times: list[float] = []
+    if turn_dir := run.get("reviewer_turn_dir"):
+        for name in ("stdout.json", "stderr.txt"):
+            stat = _path_stat(str(Path(turn_dir) / name))
+            if stat is not None:
+                times.append(float(stat.st_mtime))
     for key in ("stdout_path", "stderr_path", "final_message_path"):
         stat = _path_stat(str(run.get(key) or ""))
         if stat is not None:
@@ -1568,7 +1578,8 @@ def _stdout_has_content(run: dict[str, Any]) -> bool:
 
 
 def _stderr_text_for_run(run: dict[str, Any]) -> str:
-    path_text = str(run.get("stderr_path") or "").strip()
+    turn_dir = run.get("reviewer_turn_dir")
+    path_text = str(Path(turn_dir) / "stderr.txt") if turn_dir else str(run.get("stderr_path") or "").strip()
     if not path_text:
         return ""
     path = Path(path_text)
@@ -1590,7 +1601,12 @@ def _transport_stall_signal(stderr_text: str) -> str | None:
 def _transport_stalled(
     run: dict[str, Any], *, now_epoch: float | None = None
 ) -> str | None:
-    if _stdout_has_content(run):
+    if turn_dir := run.get("reviewer_turn_dir"):
+        stdout = _path_stat(str(Path(turn_dir) / "stdout.json"))
+        stderr = _path_stat(str(Path(turn_dir) / "stderr.txt"))
+        if stderr is None or (stdout and stdout.st_mtime > stderr.st_mtime):
+            return None
+    elif _stdout_has_content(run):
         return None
     stderr_text = _stderr_text_for_run(run)
     signal = _transport_stall_signal(stderr_text)
@@ -1701,6 +1717,12 @@ def _reviewer_deadline_reason(
         and (current - started).total_seconds() >= REVIEW_ABSOLUTE_DEADLINE_SECONDS
     ):
         return "absolute_deadline"
+    if run.get("reviewer_slot_dir"):
+        activity = _artifact_activity_epoch(run)
+        last_activity = activity if activity is not None else (started.timestamp() if started else None)
+        if last_activity is not None and current.timestamp() - last_activity >= REVIEW_INACTIVITY_DEADLINE_SECONDS:
+            return "inactivity_deadline"
+        return None
     thread = _live_review_thread(
         run=run,
         variant=variant,
@@ -3386,6 +3408,8 @@ def _classify_review_result(
     thread_id: str | None,
     rollout_error: str = "",
     rollout_incomplete: bool = False,
+    backend_error: str | None = None,
+    claude_error: bool = False,
 ) -> dict[str, Any]:
     output = (reviewer_output or "").strip()
     authentication_failed = (
@@ -3396,7 +3420,7 @@ def _classify_review_result(
         in (rollout_error or "").lower()
     )
     capacity = _capacity_interruption_detected(
-        stderr_text=stderr_text, reviewer_output=output
+        stderr_text=f"{stderr_text}\n{rollout_error or ''}", reviewer_output=output
     )
     interrupted = _review_interrupted_detected(
         stderr_text=stderr_text, reviewer_output=output
@@ -3425,8 +3449,8 @@ def _classify_review_result(
             "grade_block_reason": "selected_model_at_capacity",
         }
     backend_metadata = parse_review_backend_metadata(stderr_text)
-    backend_error = str(backend_metadata.get("error_class") or "").strip().lower()
-    claude_error = "[review-suite] claude-metadata: " in stderr_text
+    backend_error = backend_error or str(backend_metadata.get("error_class") or "").strip().lower()
+    claude_error = claude_error or "[review-suite] claude-metadata: " in stderr_text
     if (not output or interrupted) and backend_error:
         reason = OPENCODE_ERROR_BLOCK_REASONS.get(backend_error)
         review_status = OPENCODE_ERROR_REVIEW_STATUSES.get(backend_error)
@@ -3515,6 +3539,8 @@ def classify_review_capture(
     rollout_incomplete: bool = False,
     timed_out: bool = False,
     transport_stalled: bool = False,
+    backend_error: str | None = None,
+    claude_error: bool = False,
 ) -> dict[str, Any]:
     if transport_stalled:
         return {
@@ -3541,6 +3567,8 @@ def classify_review_capture(
         thread_id=thread_id,
         rollout_error=rollout_error,
         rollout_incomplete=rollout_incomplete,
+        backend_error=backend_error,
+        claude_error=claude_error,
     )
 
 
@@ -3551,7 +3579,7 @@ def _classification_for_run(run: dict[str, Any]) -> dict[str, Any]:
             "completed",
             "completed_findings",
             "completed_no_findings",
-        } and _tooling_failure_detected(
+        } and not run.get("reviewer_slot_dir") and _tooling_failure_detected(
             stderr_text=str(run.get("stderr") or ""),
             reviewer_output=str(run.get("reviewer_output") or ""),
         ):
@@ -3915,7 +3943,7 @@ def _launch_reviewer_process(
     state_dir: Path | None = None,
 ) -> dict[str, Any]:
     kwargs = dict(
-        round_payload=round_payload, run=run, variant=variant,
+        round_payload=round_payload, run=run, variant=variant, state_dir=state_dir,
         review_cwd=review_cwd, prompt=prompt, review_scope=review_scope,
         allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
     )
@@ -3939,6 +3967,7 @@ def _launch_reviewer_process_unchecked(
     prompt: str,
     review_scope: dict[str, Any],
     allow_unsafe_windows_wsl_fallback: bool,
+    state_dir: Path | None = None,
 ) -> dict[str, Any]:
     retry_attempts = int(run.get("capacity_retry_attempts", 0) or 0)
     title = _review_run_title(
@@ -3950,6 +3979,33 @@ def _launch_reviewer_process_unchecked(
     base_ref = str(review_scope.get("base") or "").strip()
     commit_ref = str(review_scope.get("commit") or "").strip()
     service_tier = variant_service_tier(variant)
+    if round_payload.get("receipt_backed"):
+        if state_dir is None:
+            raise ValueError("Reviewer turn launch requires its round state directory")
+        slot_dir = state_dir.resolve() / "sessions" / str(round_payload["round_id"]) / str(run["slot"])
+        turn_id = uuid.uuid4().hex
+        command = [sys.executable, "-B", str(Path(__file__).with_name("review_reviewer_turn.py"))]
+        child = launch_captured_child_process(
+            command=command,
+            cwd=effective_execution_cwd(review_cwd, allow_unsafe_windows_wsl_fallback),
+            stdout_prefix=f"review-suite-{run['slot']}-",
+            stdin_text=json.dumps({
+                "slot_dir": str(slot_dir), "review_root": str(review_cwd),
+                "turn_id": turn_id,
+                "base": str(review_scope["merge_base"]), "commit_end": str(review_scope["reviewed_head"]),
+                "patch_delta": review_scope.get("patch_delta"),
+                "model": variant["model"], "reasoning_effort": variant["reasoning_effort"],
+                "service_tier": service_tier, "prompt": prompt,
+                "allow_unsafe_windows_wsl_fallback": allow_unsafe_windows_wsl_fallback,
+            }),
+        )
+        run.update(
+            title=title, command=command, service_tier=service_tier,
+            reviewer_slot_dir=str(slot_dir), pid=child.process.pid, started_at=utc_now_iso(),
+            reviewer_turn_dir=str(slot_dir / turn_id),
+            stdout_path=str(child.stdout_path), stderr_path=str(child.stderr_path),
+        )
+        return run
     launch = prepare_codex_review_launch(
         tool_name="review-suite",
         model=variant["model"],
@@ -4020,6 +4076,16 @@ def _strip_live_run_transient_fields(run: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _read_reviewer_turn(item: dict[str, Any], model: str) -> dict[str, Any]:
+    try:
+        result = json.loads(Path(item["stdout_path"]).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        result = None
+    if isinstance(result, dict) and result:
+        return result
+    return read_reviewer_turn_artifacts(Path(item["reviewer_turn_dir"]), model)
+
+
 def _collect_completed_run_from_artifacts(
     *,
     item: dict[str, Any],
@@ -4031,6 +4097,63 @@ def _collect_completed_run_from_artifacts(
 ) -> dict[str, Any]:
     variant_id = str(item["variant_id"])
     variant = dict(indexed[variant_id])
+    if item.get("reviewer_slot_dir"):
+        result = _read_reviewer_turn(item, variant["model"])
+        run = _strip_live_run_transient_fields(item)
+        run.update(model=variant["model"], reasoning_effort=variant["reasoning_effort"])
+        if variant.get("model_id"):
+            run["model_id"] = variant["model_id"]
+        if result.get("session_id"):
+            run["session_id"] = result["session_id"]
+        if result.get("turn_dir"):
+            run["reviewer_turn_dir"] = result["turn_dir"]
+        usage = result.get("usage") or {}
+        cost = result.get("cost_usd")
+        started = _run_started_at_datetime(item)
+        run.update(
+            submissions=result.get("submissions", {}), usage=usage,
+            tokens_used=int(usage.get("total_tokens") or total_usage_tokens(usage)),
+            cost_usd=cost if cost is not None else compute_cost_usd(variant, usage),
+            elapsed_seconds=round((utc_now() - started).total_seconds(), 3) if started else None,
+        )
+        try:
+            findings = result["submissions"]["file"]
+            if result.get("error") or timed_out or transport_stalled or not isinstance(findings, list) or not result["session_id"]:
+                raise ValueError("missing filing")
+            output = "\n".join(
+                f"[{finding['severity']}] {finding['path']}:{finding['line']} — {finding['text']}"
+                for finding in findings
+            )
+        except (ValueError, TypeError, KeyError):
+            stderr = _stderr_text_for_run(item)
+            classification = classify_review_capture(
+                reviewer_output="", stderr_text=stderr,
+                session_id=result.get("session_id") if result.get("missing_receipt") else None,
+                thread_id=None, timed_out=timed_out,
+                transport_stalled=transport_stalled, backend_error=result.get("backend_error"),
+                claude_error=variant["model"].startswith(CLAUDE_MODEL_PREFIX),
+                rollout_error=result.get("rollout_error") or stderr,
+            )
+            if classification["review_status"] == "process_died":
+                classification.update(
+                    review_status="failed", grade_block_reason="reviewer_failed",
+                    status_summary=result["error"] if isinstance(result.get("error"), str)
+                    else "Reviewer did not complete a findings submission.",
+                )
+            elif result.get("preflight") or result.get("missing_receipt"):
+                classification["status_summary"] = result["error"]
+            run["cooldown_eligible"] = bool(
+                result.get("missing_receipt") and variant["model"].startswith((CLAUDE_MODEL_PREFIX, OPENCODE_MODEL_PREFIX))
+            )
+            run.update(classification)
+            return run
+        backend, _ = split_review_backend_model(variant["model"])
+        run.update(
+            review_status="completed", reviewer_output=output or "No findings.",
+            terminal_command="findings" if findings else "clean",
+            reviewer_output_ref=f"session://{backend}/{result['session_id']}",
+        )
+        return run
     if item.get("effective_reasoning_effort"):
         variant["effective_reasoning_effort"] = item["effective_reasoning_effort"]
     return collect_completed_review_capture(
@@ -4060,11 +4183,18 @@ def _maybe_retry_capacity_run(
     state_dir: Path,
     review_cwd: Path,
 ) -> bool:
-    summary = (
-        {}
-        if (cleanup_pending := bool(run.get("capacity_cleanup_pending")))
-        else _summarize_live_run(run)
-    )
+    cleanup_pending = bool(run.get("capacity_cleanup_pending"))
+    if cleanup_pending:
+        summary = {}
+    elif run.get("reviewer_slot_dir"):
+        result = _read_reviewer_turn(run, indexed[str(run["variant_id"])]["model"])
+        summary = _classify_review_result(
+            reviewer_output="", stderr_text=_stderr_text_for_run(run) if result.get("error") else "",
+            session_id=None, thread_id=None, backend_error=result.get("backend_error"),
+            rollout_error=result.get("rollout_error") or "",
+        )
+    else:
+        summary = _summarize_live_run(run)
     if summary and summary.get("grade_block_reason") != "selected_model_at_capacity":
         return False
     if _is_arena_round(round_payload):
@@ -4106,6 +4236,8 @@ def _maybe_retry_capacity_run(
         "returncode",
         "elapsed_seconds",
         "service_tier",
+        "timed_out",
+        "transport_stalled",
     ):
         run.pop(transient_key, None)
     time.sleep(CAPACITY_RETRY_DELAY_SECONDS)
@@ -4197,6 +4329,10 @@ def launch_round(
         )
     if review_scope.get("base"):
         ensure_clean_git_worktree(review_cwd, review_scope=review_scope)
+    if round_payload.get("receipt_backed"):
+        refresh_git_reads()
+        if current_head(review_cwd) != review_scope["reviewed_head"]:
+            raise ValueError("Restore the round's reviewed HEAD before running its reviewers.")
 
     review_started_at = utc_now_iso()
     running_payload = deepcopy(round_payload)
@@ -4405,6 +4541,8 @@ def collect_round_results(
                     continue
                 stall_reason = _transport_stalled(item)
                 if stall_reason is None:
+                    if item.get("reviewer_slot_dir"):
+                        continue
                     hang_reason = _transport_hung_after_output(item)
                     if hang_reason is None:
                         continue

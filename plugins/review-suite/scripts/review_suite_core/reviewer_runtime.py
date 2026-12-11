@@ -8,34 +8,93 @@ import shutil
 import subprocess
 import sys
 import warnings
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .claude_driver import has_claude_subscription, parse_claude_result
 from .claude_runtime import CLAUDE_AUTH_ENV, CLAUDE_REVIEW_SYSTEM_PROMPT
+from .codex_runtime import effective_execution_cwd, windows_wsl_codex_child_env
 from .lens_runtime import (
     TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS, _codex_command_prefix,
     _toml_literal, codex_review_stdin_text, findings_file_instruction,
 )
 from .opencode_driver import (
     _fetch_export_payload, _opencode_run_command, _parse_event_stream, _usage_from_export, _write_target_patch,
+    classify_opencode_error,
 )
 from .opencode_runtime import OPENCODE_REVIEW_SYSTEM_PROMPT, opencode_reasoning_variant, opencode_review_env
 from .review_backend import split_review_backend_model
 
 
+class ReviewerTurnError(RuntimeError):
+    def __init__(self, message: str, result: dict):
+        super().__init__(message)
+        self.result = result
+
+
 def _codex_result(stdout: str) -> dict:
     result = {"error": True}
     for line in stdout.splitlines():
-        event = json.loads(line)
-        match event["type"]:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # An interrupted process can leave a partial final event.
+        match event.get("type"):
             case "thread.started":
                 result["session_id"] = event["thread_id"]
             case "turn.completed":
                 result.update(error=False, usage=event["usage"])
+            case "error":
+                result["rollout_error"] = event.get("message")
+            case "turn.failed":
+                detail = event.get("error") or {}
+                result.update(error=True, rollout_error=detail.get("message") or result.get("rollout_error"))
     return result
 
 
-def _launch(backend, model, effort, root, turn, target, session_id, service_tier):
+def read_reviewer_turn_artifacts(turn: Path, model: str, returncode: int | None = None) -> dict:
+    backend, model = split_review_backend_model(model)
+    result = {
+        "turn_dir": str(turn), "submissions": {
+            name: json.loads(path.read_text(encoding="utf-8"))
+            for name in ("file", "resolve") if (path := turn / f"{name}.json").is_file()
+        },
+    }
+    stdout_path, stderr_path = turn / "stdout.json", turn / "stderr.txt"
+    stdout = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.is_file() else ""
+    stderr = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
+    backend_error = None
+    try:
+        if backend == "codex":
+            metadata = _codex_result(stdout)
+            if metadata["error"] or returncode:
+                result["rollout_error"] = metadata.get("rollout_error")
+        elif backend == "claude":
+            metadata = parse_claude_result(stdout, model)
+            if metadata["model_mismatch"]:
+                backend_error = "unavailable"
+            elif metadata["error"] or returncode:
+                backend_error = classify_opencode_error(
+                    returncode=returncode or 1, stderr_text=stderr + " " + metadata["result"],
+                )
+        else:
+            metadata = _parse_event_stream(stdout)
+            backend_error = classify_opencode_error(
+                returncode=returncode or 0, errors=metadata["errors"], stderr_text=stderr,
+            )
+    except (ValueError, KeyError, AttributeError):
+        metadata = {"error": True}
+        if backend == "claude" and returncode:
+            backend_error = classify_opencode_error(returncode=returncode, stderr_text=stderr or stdout)
+    result.update(
+        session_id=metadata.get("session_id"), usage=metadata.get("usage", {}),
+        cost_usd=metadata.get("cost_usd"), backend_error=backend_error,
+        error=bool(returncode is None or returncode or metadata.get("error") or backend_error),
+    )
+    return result
+
+
+def _launch(backend, model, effort, root, turn, target, session_id, service_tier,
+            allow_unsafe_windows_wsl_fallback):
     server = [sys.executable, str(Path(__file__).with_name("findings_tool.py")), str(turn)]
     env = None
     patch = None
@@ -45,7 +104,7 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         command = _codex_command_prefix(
             tool_name="review-suite", review_root=root, subcommand="exec",
             model=model, reasoning_effort=effort, service_tier=service_tier,
-            allow_unsafe_windows_wsl_fallback=False,
+            allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
         )
         config = {"findings": {
             "command": server[0], "args": server[1:], "required": True,
@@ -60,10 +119,18 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         if session_id:
             command += ["resume", session_id]
         command += ["-"]
+        env = windows_wsl_codex_child_env(root, allow_unsafe_windows_wsl_fallback)
     elif backend == "claude":
         env = {key: value for key, value in os.environ.items() if key not in CLAUDE_AUTH_ENV}
-        if not has_claude_subscription("claude", root, env):
-            raise RuntimeError("Claude Code subscription login is required")
+        try:
+            signed_in = has_claude_subscription("claude", root, env)
+        except FileNotFoundError as exc:
+            raise _missing_executable(backend, turn) from exc
+        if not signed_in:
+            raise ReviewerTurnError(
+                "Claude Code subscription login is required",
+                {"turn_dir": str(turn), "backend_error": "unavailable", "preflight": True},
+            )
         config = {"mcpServers": {"findings": {"command": server[0], "args": server[1:]}}}
         command = [
             "claude", "-p", "--output-format", "json", "--model", model, "--effort", effort,
@@ -108,13 +175,17 @@ def run_reviewer_turn(
     base: str | None = None, commit: str | None = None, commit_end: str | None = None,
     session_id: str | None = None, confirmation: dict | None = None,
     service_tier: str | None = None,
+    allow_unsafe_windows_wsl_fallback: bool = False,
+    turn_id: UUID | None = None,
+    patch_delta: dict[str, str] | None = None,
 ) -> dict:
     """Return provider metadata and independently submitted records for one review turn.
 
     Confirmation context is trusted ledger state and attribution for apply_confirm_verdicts.
     The caller owns ledger mutation and persistence of returned session IDs.
     """
-    backend, model = split_review_backend_model(model)
+    model_spec = model
+    backend, model = split_review_backend_model(model_spec)
     root = review_root.resolve()
     slot = _reviewer_slot(slot_dir, root)
     if service_tier and backend != "codex":
@@ -123,13 +194,14 @@ def run_reviewer_turn(
         not session_id or confirmation["reviewer_session_id"] != session_id
     ):
         raise ValueError("Confirmation requires the matching reviewer session")
-    turn = slot / uuid4().hex
+    turn = slot / (turn_id or uuid4()).hex
     turn.mkdir(mode=0o700, parents=True)
     if confirmation is not None:
         (turn / "confirmation.json").write_text(json.dumps(confirmation), encoding="utf-8")
     command, env, patch = _launch(
         backend, model, reasoning_effort, root, turn,
         Namespace(base=base, commit=commit, commit_end=commit_end), session_id, service_tier,
+        allow_unsafe_windows_wsl_fallback,
     )
     prefix = {"codex": "mcp__findings__", "claude": "mcp__findings__", "opencode": "findings_"}[backend]
     if confirmation is None:
@@ -140,44 +212,51 @@ def run_reviewer_turn(
         prompt = codex_review_stdin_text(prompt=prompt, base=base, commit=commit, commit_end=commit_end)
     if patch is not None:
         prompt += f"\n\nTarget patch: {patch}. Read it first."
-    proc = subprocess.run(
-        command, cwd=root, env=env, input=prompt, capture_output=True,
-        encoding="utf-8", errors="replace", timeout=7200, check=False,
-    )
-    (turn / "stdout.json").write_text(proc.stdout, encoding="utf-8")
-    (turn / "stderr.txt").write_text(proc.stderr, encoding="utf-8")
-    try:
-        if backend == "codex":
-            result = _codex_result(proc.stdout)
-        elif backend == "claude":
-            result = parse_claude_result(proc.stdout, model)
-            result["error"] |= result["model_mismatch"]
-        else:
-            result = _parse_event_stream(proc.stdout)
-            result["error"] = bool(result["errors"])
-    except (ValueError, KeyError) as exc:
-        raise RuntimeError(f"{backend} returned invalid reviewer metadata in {turn}") from exc
-    reported = result.get("session_id")
-    required = "resolve" if confirmation is not None else "file"
-    if proc.returncode or result["error"] or not reported or (session_id and reported != session_id):
-        raise RuntimeError(f"{backend} reviewer turn failed or lost its session in {turn}")
-    if not (turn / f"{required}.json").is_file():
-        raise RuntimeError(f"{backend} did not submit required findings {required} records in {turn}")
-    if backend == "opencode":
+        if patch_delta is not None:
+            old_base = patch_delta["reviewed_base"]
+            for label, start, end in (
+                ("Previously reviewed patch", old_base, patch_delta["reviewed_head"]),
+                ("Base changes", old_base, base),
+            ):
+                attachment = _write_target_patch(Namespace(base=start, commit=None, commit_end=end), root, turn)
+                prompt += f"\n{label}: {attachment}."
+                if backend == "opencode":
+                    command += ["--file", str(attachment)]
+    cwd = effective_execution_cwd(root, allow_unsafe_windows_wsl_fallback) if backend == "codex" else root
+    stdout_path, stderr_path = turn / "stdout.json", turn / "stderr.txt"
+    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+        try:
+            proc = subprocess.run(
+                command, cwd=cwd, env=env, input=prompt, stdout=stdout, stderr=stderr,
+                encoding="utf-8", errors="replace", timeout=7200, check=False,
+            )
+        except FileNotFoundError as exc:
+            raise _missing_executable(backend, turn) from exc
+    turn_result = read_reviewer_turn_artifacts(turn, model_spec, proc.returncode)
+    reported = turn_result["session_id"]
+    if backend == "opencode" and reported and (not session_id or reported == session_id):
         exported = _fetch_export_payload(command[0], reported, root)
         usage, cost = _usage_from_export(exported, latest_turn=True)
         if usage:
-            result["usage"] = usage
+            turn_result["usage"] = usage
         if cost is not None:
-            result["cost_usd"] = cost
-    submissions = {
-        name: json.loads(path.read_text(encoding="utf-8"))
-        for name in ("file", "resolve") if (path := turn / f"{name}.json").is_file()
-    }
-    return {
-        "session_id": reported, "usage": result.get("usage", {}), "cost_usd": result.get("cost_usd"),
-        "submissions": submissions, "turn_dir": turn,
-    }
+            turn_result["cost_usd"] = cost
+    if turn_result.pop("error") or not reported or (session_id and reported != session_id):
+        turn_result["session_id"] = session_id or reported
+        raise ReviewerTurnError(f"{backend} reviewer turn failed or lost its session", turn_result)
+    required = "resolve" if confirmation is not None else "file"
+    if required not in turn_result["submissions"]:
+        turn_result["missing_receipt"] = True
+        raise ReviewerTurnError(f"{backend} did not submit required findings {required} records", turn_result)
+    turn_result["turn_dir"] = turn
+    return turn_result
+
+
+def _missing_executable(backend: str, turn: Path) -> ReviewerTurnError:
+    return ReviewerTurnError(
+        f"The {backend} CLI executable was not found. Install it or correct PATH before retrying.",
+        {"turn_dir": str(turn), "backend_error": "adapter", "preflight": True},
+    )
 
 
 def _reviewer_slot(slot_dir: Path, review_root: Path) -> Path:
