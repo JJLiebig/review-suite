@@ -156,7 +156,7 @@ def flow(monkeypatch, tmp_path, capsys):
         captured = capsys.readouterr()
         sys.stderr.write(captured.err)
         output = captured.out
-        if raw or code or args[:2] == ("--show-status", "--json") or args[:1] == ("--show-findings",):
+        if raw or code not in (0, 3) or args[:2] == ("--show-status", "--json") or args[:1] == ("--show-findings",):
             return output
         if emitted:
             return emitted[-1]
@@ -207,7 +207,7 @@ def flow(monkeypatch, tmp_path, capsys):
         "arena": arena,
         "state_dir": state_dir,
         "state": lambda: load_cycle_by_public_id(state_dir, REVIEW_ID),
-        "start": lambda mode="fast", *, skip_deslop=True, raw=False: cli(
+        "start": lambda mode="fast", *, skip_deslop=True, raw=False, code=0: cli(
             "--cd",
             str(repo),
             "--base",
@@ -215,7 +215,7 @@ def flow(monkeypatch, tmp_path, capsys):
             "--mode",
             mode,
             *(("--skip-deslop",) if skip_deslop else ()),
-            "--no-arena", raw=raw,
+            "--no-arena", raw=raw, code=code,
         ),
     }
 
@@ -346,7 +346,7 @@ def test_failed_confirmation_stops_before_another_paid_turn(flow):
     flow["start"]("base")
     flow["resolves"]["round-1-alpha"] = {}
     with pytest.warns(UserWarning, match="missing receipt"):
-        result = cli("reply", '[[1,"rejected","Outside deployment"]]', raw=True)
+        result = cli("reply", '[[1,"rejected","Outside deployment"]]', raw=True, code=3)
     assert "Reviewer confirmation failed" in result
     assert result.count(f"--id {REVIEW_ID}") == 1
     assert len(flow["turns"]) == len(flow["rounds"]) == 1
@@ -626,7 +626,7 @@ def test_second_fast_round_can_be_collected_before_capping_failed_retry(
 ):
     cli = flow["cli"]
     flow["responses"].extend([[None, []], second_response])
-    first = flow["start"]()
+    first = flow["start"](code=3)
     assert first["next_action"] == "continue"
     assert json.loads(flow["branch_status"]())["next_action"] == "continue"
     assert json.loads(cli("--show-status", "--json"))["next_action"] == "continue"

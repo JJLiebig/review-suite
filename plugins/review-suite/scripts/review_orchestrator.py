@@ -2701,7 +2701,12 @@ def _render_worker(state, *, state_dir):
     action = _action_payload(state, state_dir=state_dir, summary=summary) or {
         "cmd": _review_command(state["public_id"], "--show-status", state_dir=state_dir),
     }
+    blocked = (
+        stage == STAGE_CREATED and bool(state.get("rounds")) and bool(state["rounds"][-1].get("review_blocked"))
+        and not fast_retry_capped(state)
+    )
     if not legacy and stage == "ready" and conversation.current_round(state).get("confirmation_failed"):
+        blocked = True
         write_text("Reviewer confirmation failed. Retry this review to recover.")
     if choices := action.get("choices"):
         write_text("Caller decision required.")
@@ -2715,7 +2720,8 @@ def _render_worker(state, *, state_dir):
         write_text(action.get("cmd") or _review_command(state["public_id"], "--show-status", state_dir=state_dir))
         if next_command:
             write_text(next_command)
-    return 0
+    # A blocked round exits non-zero so callers can tell it from progress.
+    return 3 if blocked else 0
 
 
 def _render(state: dict[str, Any], *, state_dir: Path) -> None:

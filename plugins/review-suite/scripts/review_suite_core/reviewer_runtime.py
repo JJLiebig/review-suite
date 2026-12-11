@@ -369,15 +369,27 @@ def run_reviewer_turn(
             turn_result["usage"] = usage
         if cost is not None:
             turn_result["cost_usd"] = cost
+    cause = _first_stderr_error(stderr_path)
     if turn_result.pop("error") or not reported or (session_id and reported != session_id):
         turn_result["session_id"] = session_id or reported
-        raise ReviewerTurnError(f"{backend} reviewer turn failed or lost its session", turn_result)
+        raise ReviewerTurnError(f"{backend} reviewer turn failed or lost its session{cause}", turn_result)
     required = "resolve" if confirmation is not None else "file"
     if required not in turn_result["submissions"]:
         turn_result["missing_receipt"] = True
-        raise ReviewerTurnError(f"{backend} did not submit required findings {required} records", turn_result)
+        raise ReviewerTurnError(f"{backend} did not submit required findings {required} records{cause}", turn_result)
     turn_result["turn_dir"] = turn
     return turn_result
+
+
+def _first_stderr_error(path: Path) -> str:
+    # The first launcher error usually names the cause (a sandbox refusal, auth, a missing tool).
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    line = next((line for line in lines if " ERROR " in line or line.startswith("Error")), "")
+    message = line.split("error=", 1)[-1].strip()
+    return f" (first error: {message[:300]})" if message else ""
 
 
 def _missing_executable(backend: str, turn: Path) -> ReviewerTurnError:
