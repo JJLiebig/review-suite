@@ -89,39 +89,29 @@ def test_load_custom_instructions_rejects_empty_content(
         )
 
 
-def test_standard_review_contract_includes_current_codex_review_dimensions() -> None:
+def test_standard_review_contract_limits_findings_to_reachable_failures() -> None:
     prompt = build_base_instructions("commit `abc123`")
 
-    assert (
-        "Reviewer output is advisory risk input, not authoritative product direction"
-        in prompt
-    )
-    assert "prioritize impact and validity over finding count" in prompt
-    assert "line number when available" in prompt
-    assert "A finding is only valid" in prompt
-    assert "UX preference" in prompt
-    assert "backwards-compat speculation" in prompt
-    assert "oversized or hard-to-stage diffs" in prompt
-    assert "external integration surface breaks" in prompt
-    assert "missing regression or integration coverage" in prompt
-    assert "unbounded agent-context injection" in prompt
-    assert "Do not assume backwards compatibility" in prompt
+    assert "entry point or caller in the stated deployment" in prompt
     assert "Scope questions / suggestions (non-findings)" in prompt
-    assert (
-        "Do not recommend code changes that reverse explicit product intent" in prompt
-    )
-    assert (
-        "focused review-relevant checks can be enough to launch the next review round"
-        in prompt
-    )
-    assert "full-suite/CI remains a merge-readiness requirement" in prompt
-    assert "pending, passed, failed, or explicitly waived with a reason" in prompt
-    assert (
-        "do not call a PR final or merge-ready while that status is unknown" in prompt
-    )
+    assert "non-blocking and have no severity" in prompt
+    assert "Block on concrete reachable material failures of contracts, money, security, or data integrity" in prompt
+    assert "smallest repair that restores the contract" in prompt
+    assert "name the tradeoff for the owner to decide" in prompt
     assert "No findings." in prompt
     assert "Review result: clean" in prompt
     assert "Review result: findings" in prompt
+
+
+def test_correctness_finding_tool_prompt_keeps_scope_questions_out_of_findings() -> None:
+    command = "review.py findings file --id rvw_test1234"
+    prompt = build_base_instructions("commit `abc123`", findings_command=command)
+
+    assert f"call `{command}` once with a single array" in prompt
+    assert "`severity`, `path`, `line`, and `text`" in prompt
+    assert "Pass an empty array when there are no findings" in prompt
+    assert "Keep non-blocking scope questions out of the array" in prompt
+    assert "Review result:" not in prompt
 
 
 def test_build_local_review_request_keeps_terminal_contract_after_custom_block(

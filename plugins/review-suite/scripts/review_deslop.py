@@ -41,6 +41,7 @@ from review_suite_core import (
 from review_suite_local import ensure_clean_git_worktree
 from review_suite_core.config import override_model_config
 from review_suite_core.cycle_store import CYCLE_KEY_RE
+from review_suite_core.lens_runtime import findings_file_instruction
 from review_suite_core.model_labels import SUPPORTED_REASONING_EFFORTS
 from review_suite_core.orchestrator_store import load_cycle_by_key, orchestrator_store_lock
 from review_suite_core.review_backend import split_review_backend_model
@@ -95,9 +96,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reasoning", choices=sorted(SUPPORTED_REASONING_EFFORTS), help=argparse.SUPPRESS
     )
-    parser.add_argument(
-        "--conformance-only", action="store_true", help=argparse.SUPPRESS
-    )
     parser.add_argument("--wsl", action="store_true")
     parser.add_argument("--output-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--orchestrator-cycle", nargs=2, help=argparse.SUPPRESS)
@@ -129,7 +127,7 @@ def build_prompt(
     commit_end: str | None,
     focus: str | None,
     review_brief: str | None = None,
-    conformance_only: bool = False,
+    findings_command: str | None = None,
 ) -> str:
     focus_block = (
         f"\nPay extra attention to this focus area:\n- {focus.strip()}\n"
@@ -150,37 +148,35 @@ def build_prompt(
         target_block = (
             f"Review the current repository changes against base branch `{base}`.\n\n"
         )
+    brief = (
+        f"Compare the implementation with the frozen review brief:\n<review_brief>\n{review_brief.strip()}\n</review_brief>\n"
+        if review_brief else ""
+    )
     conformance = (
-        "Compare the implementation with this frozen review brief:\n"
-        f"<review_brief>\n{review_brief.strip()}\n</review_brief>\n"
-        "Report CONFORMS unless the implementation materially changes the brief's goal or constraints; otherwise report MATERIALLY_DRIFTED.\n\n"
+        brief
+        + "Report CONFORMS unless the implementation materially changes the brief's goal or constraints; otherwise report MATERIALLY_DRIFTED.\n\n"
         if review_brief
         else "No frozen review brief is available; report NOT_APPLICABLE for conformance.\n\n"
     )
     cleanup = (
-        "Skip cleanup; this is the post-edit conformance rerun.\n"
-        if conformance_only
-        else (
-            "For cleanup, review over-engineering, including over-validation, not general correctness. "
-            "One line per finding: `<file>:L<line>: <tag>: <what to cut>. <replacement>.` "
-            "Tags: `delete` dead or speculative code; `stdlib` reinvented standard library; "
-            "`native` platform replacements; `yagni` unused abstractions or flexibility; "
-            "`shrink` same behavior in fewer lines; `overcheck` unnecessary or harmful checks.\n"
-            "For `overcheck`, name the valid realistic input it rejects or the guarantee it duplicates, starting from where the data enters. "
-            "If repository instructions reference a data entry or architecture map, use it to determine where data enters. "
-            "Flag over-validation when a check, limit or strict parse rejects valid realistic input or re-checks a guarantee the producer, contract or type system already provides; suggest removing or loosening it. "
-            "Never flag authentication, authorization, idempotency, data-integrity constraints, output encoding or other security boundaries for removal. "
-        )
+        "Is this change over-engineered or carrying garbage or slop? Identify concrete cuts, including entire mechanisms "
+        "or simpler ownership, that still meet the brief and preserve required behavior. "
+        "Focus on simplification. For each cut, say what goes and what, if anything, takes its place. Skip style-only comments. "
+        "For over-validation, name the valid input it rejects from its entry point or the guarantee it duplicates. "
+        "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n"
     )
+    if findings_command:
+        return (
+            target_block + brief + cleanup + focus_block + "\n"
+            + findings_file_instruction(findings_command)
+        )
     return (
-        target_block
-        + conformance
-        + cleanup
-        + "Do not redesign ownership, add abstractions, or broaden scope. Preserve behavior except when removing or loosening an overcheck to restore valid behavior.\n"
-        + focus_block
-        + "\nBegin with exactly `Conformance: CONFORMS`, `Conformance: MATERIALLY_DRIFTED`, or `Conformance: NOT_APPLICABLE`.\n"
-        + "Report only concrete cleanup findings. Skip style-only comments.\n"
-        + "Always finish with exactly `Review decision: clean` or `Review decision: findings`."
+        target_block + conformance + cleanup + focus_block
+        + "\nOne line per cleanup finding: `<file>:L<line>: <tag>: <what to cut>. <replacement>.` "
+        + "Tags: `delete` dead code, `stdlib` standard library, `native` platform replacements, "
+        + "`yagni` speculative machinery, `shrink` simpler implementation, `overcheck` excessive checks.\n"
+        + "Begin with exactly `Conformance: CONFORMS`, `Conformance: MATERIALLY_DRIFTED`, or `Conformance: NOT_APPLICABLE`.\n"
+        + "Finish with exactly `Review decision: clean` or `Review decision: findings`."
     )
 
 
@@ -586,15 +582,11 @@ def main() -> int:
         else:
             prompt_base = str(effective_base_ref(review_root, args.base)["base"])
             ensure_clean_git_worktree(review_root)
-        static_scan = (
-            None
-            if args.conformance_only
-            else _start_static_cleanup_scan(
-                review_root=review_root,
-                base=prompt_base,
-                commit=commit,
-                commit_end=commit_end,
-            )
+        static_scan = _start_static_cleanup_scan(
+            review_root=review_root,
+            base=prompt_base,
+            commit=commit,
+            commit_end=commit_end,
         )
         prompt = build_prompt(
             base=prompt_base,
@@ -602,7 +594,6 @@ def main() -> int:
             commit_end=commit_end,
             focus=args.focus,
             review_brief=args.review_brief,
-            conformance_only=bool(args.conformance_only),
         )
         try:
             runner = run_codex

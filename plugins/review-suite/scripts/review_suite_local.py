@@ -24,6 +24,7 @@ from typing import Any, Callable
 from review_suite_runtime_bootstrap import launcher_script_path
 from review_suite_core.costing import MODEL_PRICING_PER_MILLION
 from review_suite_core.git_reads import with_git_reads
+from review_suite_core.lens_runtime import findings_file_instruction
 from review_suite_core.round_store import (
     load_round as load_round,
     round_path,
@@ -224,19 +225,23 @@ def normalize_commit_spec(
     raise ValueError("--commit accepts one sha or two shas")
 
 
-def build_base_instructions(target_label: str) -> str:
+def build_base_instructions(
+    target_label: str, *, findings_command: str | None = None
+) -> str:
     return (
         "Perform a base review of this implementation slice for correctness and regression risk.\n"
         f"The review target is {target_label}.\n"
-        f"{build_correctness_review_contract()}"
+        f"{build_correctness_review_contract(findings_command=findings_command)}"
     )
 
 
-def build_deep_instructions(target_label: str) -> str:
+def build_deep_instructions(
+    target_label: str, *, findings_command: str | None = None
+) -> str:
     return (
         "Perform a deep review of this branch diff for correctness and regression risk.\n"
         f"The review target is {target_label}.\n"
-        f"{build_correctness_review_contract()}"
+        f"{build_correctness_review_contract(findings_command=findings_command)}"
     )
 
 
@@ -247,26 +252,28 @@ def terminal_review_result_instruction() -> str:
     )
 
 
-def build_correctness_review_contract() -> str:
+def build_correctness_review_contract(*, findings_command: str | None = None) -> str:
+    output_instruction = (
+        findings_file_instruction(findings_command)
+        if findings_command
+        else (
+            "If there are no findings, say 'No findings.'\n"
+            f"{terminal_review_result_instruction()}"
+        )
+    )
     return (
-        "Reviewer output is advisory risk input, not authoritative product direction.\n"
-        "Report material findings supported by evidence; prioritize impact and validity over finding count.\n"
-        "For each finding, include severity, file path and line number when available, violated invariant or owner/source of truth when clear, and fix suggestion.\n"
-        "Explain the triggering input or scenario, expected behavior, actual behavior, and affected code path for each finding; support the failure with concrete code or test evidence.\n"
-        "Every finding must state its trigger path: how realistic input or state reaches the affected code in normal operation, starting at the data entry point or caller. Omit concerns without a reachable path, or list them under `Scope questions / suggestions (non-findings)` without severity. If repository instructions reference a data entry or architecture map, use it to determine where data enters. \n"
-        "Flag over-validation when a check, limit or strict parse rejects valid realistic input or re-checks a guarantee the producer, contract or type system already provides; suggest removing or loosening it. Never flag authentication, authorization, idempotency, data-integrity constraints, output encoding or other security boundaries for removal. \n"
-        "When a finding relies on a repository-specific rule, verify the applicable project instruction file and cite its path and smallest supporting line range in the finding; respect scoped precedence and explicit user instructions, and do not invent rules or findings merely because an instruction file exists.\n"
-        "A finding is only valid when it identifies a concrete correctness, regression, integration, security, accessibility, or maintainability risk against stated requirements, docs, code invariants, or explicit contracts.\n"
-        "Do not treat UX preference, product-scope speculation, backwards-compat speculation, or alternative product direction as a blocking finding.\n"
-        "Do not assume backwards compatibility, legacy behavior, broad fallback behavior, or support for unsupported inputs unless the task, docs, or diff explicitly requires it.\n"
-        "If a concern depends on ambiguous product scope or conflicts with explicit user/product direction, report it under `Scope questions / suggestions (non-findings)` with the tradeoff to escalate instead of assigning severity.\n"
-        "Do not recommend code changes that reverse explicit product intent.\n"
-        "When discussing validation, distinguish focused seam validation from full-suite/CI validation: focused review-relevant checks can be enough to launch the next review round before slow full-suite/CI completes; full-suite/CI remains a merge-readiness requirement.\n"
-        "Record full-suite/CI validation status when relevant as pending, passed, failed, or explicitly waived with a reason; do not call a PR final or merge-ready while that status is unknown, and investigate/fix relevant failures first.\n"
-        "When applicable, flag correctness-relevant risks from oversized or hard-to-stage diffs, external integration surface breaks, missing regression or integration coverage only for reachable regressions, and unbounded agent-context injection.\n"
-        "Skip style-only comments. If there are no issues, say 'No findings.'\n"
-        "Do not suggest localized guards when the evidence points to broader ownership, fallback, retry, lifecycle, concurrency, or persistence issues.\n"
-        f"{terminal_review_result_instruction()}"
+        "Prioritize material findings caused or exposed by the diff. Give severity, file and line when available, "
+        "trigger path, expected and actual behavior, and the violated requirement or invariant. "
+        "Trace the trigger from the entry point or caller in the stated deployment and cite code or test evidence. "
+        "Use the repository's data entry map when available. Cite the applicable instruction and line range for repository rules.\n"
+        "Put unsupported scenarios and ambiguous product scope under `Scope questions / suggestions (non-findings)`. "
+        "These questions are non-blocking and have no severity. Do not invent compatibility, fallback, or validation requirements.\n"
+        "Block on concrete reachable material failures of contracts, money, security, or data integrity. "
+        "Suggest the smallest repair that restores the contract. If it needs a broader design, name the tradeoff for the owner to decide. "
+        "Respect explicit product intent. Flag over-validation that rejects valid input or duplicates a guarantee. "
+        "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n"
+        "Skip style-only comments. Report missing coverage only for a concrete reachable regression.\n"
+        f"{output_instruction}"
     )
 
 

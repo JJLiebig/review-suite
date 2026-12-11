@@ -898,7 +898,7 @@ def test_orchestrator_review_helper_records_stage_category_without_predecision_a
     prompt = str(captured["prompt"])
     assert prompt.strip()
     assert intro in prompt
-    assert "Reviewer output is advisory risk input" in prompt
+    assert "smallest repair that restores the contract" in prompt
     assert "=== BEGIN DIFF ===" not in prompt
     assert "manual_prompt_mode" not in dict(captured["review_scope"])
     assert dict(captured["round_payload"])["runs"][0]["service_tier"] == "flex"
@@ -5843,7 +5843,6 @@ def test_github_result_findings_reenters_existing_cycle_for_final_signoff(
     )
     assert len(deslop_calls) == 1
     assert review_calls[-1]["review_scope"]["reviewed_head"] == fixed_head
-    assert "--conformance-only" not in deslop_calls[-1]
     _, final_clean = _run_review_after_cleanup(
         monkeypatch, ["--id", public_id, "--deslop-done"]
     )
