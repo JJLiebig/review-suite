@@ -4076,12 +4076,14 @@ def _strip_live_run_transient_fields(run: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def _read_reviewer_turn(item: dict[str, Any]) -> dict[str, Any]:
+def _read_reviewer_turn(item: dict[str, Any], model: str) -> dict[str, Any]:
     try:
         result = json.loads(Path(item["stdout_path"]).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
-    return result if isinstance(result, dict) else {}
+        result = None
+    if isinstance(result, dict) and result:
+        return result
+    return read_reviewer_turn_artifacts(Path(item["reviewer_turn_dir"]), model)
 
 
 def _collect_completed_run_from_artifacts(
@@ -4096,9 +4098,7 @@ def _collect_completed_run_from_artifacts(
     variant_id = str(item["variant_id"])
     variant = dict(indexed[variant_id])
     if item.get("reviewer_slot_dir"):
-        result = _read_reviewer_turn(item) or read_reviewer_turn_artifacts(
-            Path(item["reviewer_turn_dir"]), variant["model"],
-        )
+        result = _read_reviewer_turn(item, variant["model"])
         run = _strip_live_run_transient_fields(item)
         run.update(model=variant["model"], reasoning_effort=variant["reasoning_effort"])
         if variant.get("model_id"):
@@ -4125,11 +4125,13 @@ def _collect_completed_run_from_artifacts(
                 for finding in findings
             )
         except (ValueError, TypeError, KeyError):
+            stderr = _stderr_text_for_run(item)
             classification = classify_review_capture(
-                reviewer_output="", stderr_text=_stderr_text_for_run(item),
+                reviewer_output="", stderr_text=stderr,
                 session_id=None, thread_id=None, timed_out=timed_out,
                 transport_stalled=transport_stalled, backend_error=result.get("backend_error"),
                 claude_error=variant["model"].startswith(CLAUDE_MODEL_PREFIX),
+                rollout_error=result.get("rollout_error") or stderr,
             )
             if classification["review_status"] == "process_died":
                 classification.update(
@@ -4137,6 +4139,8 @@ def _collect_completed_run_from_artifacts(
                     status_summary=result["error"] if isinstance(result.get("error"), str)
                     else "Reviewer did not complete a findings submission.",
                 )
+            elif result.get("preflight"):
+                classification["status_summary"] = result["error"]
             run.update(classification)
             return run
         backend, _ = split_review_backend_model(variant["model"])
@@ -4179,7 +4183,7 @@ def _maybe_retry_capacity_run(
     if cleanup_pending:
         summary = {}
     elif run.get("reviewer_slot_dir"):
-        result = _read_reviewer_turn(run)
+        result = _read_reviewer_turn(run, indexed[str(run["variant_id"])]["model"])
         summary = _classify_review_result(
             reviewer_output="", stderr_text=_stderr_text_for_run(run) if result.get("error") else "",
             session_id=None, thread_id=None, backend_error=result.get("backend_error"),
@@ -4227,6 +4231,8 @@ def _maybe_retry_capacity_run(
         "returncode",
         "elapsed_seconds",
         "service_tier",
+        "timed_out",
+        "transport_stalled",
     ):
         run.pop(transient_key, None)
     time.sleep(CAPACITY_RETRY_DELAY_SECONDS)

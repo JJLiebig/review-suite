@@ -151,3 +151,16 @@ def test_claude_failure_classification_comes_from_provider_metadata(tmp_path, ac
     )
     assert result["error"]
     assert result["backend_error"] == expected
+
+
+def test_claude_subscription_preflight_reports_unavailability(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setattr(reviewer_runtime, "_write_target_patch", lambda *args: None)
+    monkeypatch.setattr(reviewer_runtime, "has_claude_subscription", lambda *args: False)
+    with pytest.raises(reviewer_runtime.ReviewerTurnError, match="subscription login is required") as exc:
+        reviewer_runtime.run_reviewer_turn(
+            slot_dir=tmp_path / "slot", review_root=root, model="claude::claude-sonnet-5-5",
+            reasoning_effort="low", prompt="Review.", base="main",
+        )
+    assert exc.value.result["backend_error"] == "unavailable"

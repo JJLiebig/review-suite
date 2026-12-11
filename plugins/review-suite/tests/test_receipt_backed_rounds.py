@@ -208,3 +208,40 @@ def test_interrupted_worker_recovers_native_session_and_validated_filing(tmp_pat
     assert collected["submissions"] == {"file": findings}
     assert collected["grade_block_reason"] == "review_transport_stalled"
     assert "terminal_command" not in collected
+
+
+def test_codex_unsupported_model_blocks_configured_variant(tmp_path):
+    error = {"type": "turn.failed", "error": {
+        "message": "This model is not supported when using Codex with a ChatGPT account.",
+    }}
+    (tmp_path / "stdout.json").write_text(json.dumps(error))
+    collected = local._collect_completed_run_from_artifacts(
+        item={"slot": "alpha", "variant_id": "codex", "reviewer_slot_dir": str(tmp_path.parent),
+              "reviewer_turn_dir": str(tmp_path), "stdout_path": str(tmp_path / "empty-wrapper")},
+        indexed={"codex": {"model": "gpt-6.2-sol", "reasoning_effort": "low"}},
+        sqlite_path=tmp_path / "unused.sqlite", review_cwd=tmp_path,
+    )
+    assert collected["grade_block_reason"] == "selected_model_not_supported"
+
+
+def test_capacity_retry_reads_provider_error_when_wrapper_was_interrupted(tmp_path, monkeypatch):
+    error = {"type": "error", "error": {"name": "APIError", "data": {"message": "429 Too Many Requests"}}}
+    (tmp_path / "stdout.json").write_text(json.dumps(error))
+    run = {"slot": "alpha", "variant_id": "open", "reviewer_slot_dir": str(tmp_path.parent),
+           "reviewer_turn_dir": str(tmp_path), "stdout_path": str(tmp_path / "empty-wrapper"),
+           "transport_stalled": True}
+    monkeypatch.setattr(local, "write_round", lambda *args: None)
+    monkeypatch.setattr(local, "time", SimpleNamespace(sleep=lambda _: None))
+    launches = []
+
+    def replace_child(**kwargs):
+        kwargs["run"]["stdout_path"] = str(tmp_path / "retry-wrapper")
+        launches.append(dict(kwargs["run"]))
+
+    monkeypatch.setattr(local, "_launch_reviewer_process", replace_child)
+    kwargs = dict(round_payload={"runs": [run]}, run=run, state_dir=tmp_path, review_cwd=tmp_path,
+                  indexed={"open": {"model": "opencode::opencode-go/glm-5.4"}})
+    assert local._maybe_retry_capacity_run(**kwargs)
+    assert not local._maybe_retry_capacity_run(**kwargs)
+    assert len(launches) == 1
+    assert "transport_stalled" not in launches[0]

@@ -43,6 +43,11 @@ def _codex_result(stdout: str) -> dict:
                 result["session_id"] = event["thread_id"]
             case "turn.completed":
                 result.update(error=False, usage=event["usage"])
+            case "error":
+                result["rollout_error"] = event.get("message")
+            case "turn.failed":
+                detail = event.get("error") or {}
+                result.update(error=True, rollout_error=detail.get("message") or result.get("rollout_error"))
     return result
 
 
@@ -61,6 +66,8 @@ def read_reviewer_turn_artifacts(turn: Path, model: str, returncode: int | None 
     try:
         if backend == "codex":
             metadata = _codex_result(stdout)
+            if metadata["error"] or returncode:
+                result["rollout_error"] = metadata.get("rollout_error")
         elif backend == "claude":
             metadata = parse_claude_result(stdout, model)
             if metadata["model_mismatch"]:
@@ -116,7 +123,10 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
     elif backend == "claude":
         env = {key: value for key, value in os.environ.items() if key not in CLAUDE_AUTH_ENV}
         if not has_claude_subscription("claude", root, env):
-            raise RuntimeError("Claude Code subscription login is required")
+            raise ReviewerTurnError(
+                "Claude Code subscription login is required",
+                {"turn_dir": str(turn), "backend_error": "unavailable", "preflight": True},
+            )
         config = {"mcpServers": {"findings": {"command": server[0], "args": server[1:]}}}
         command = [
             "claude", "-p", "--output-format", "json", "--model", model, "--effort", effort,
