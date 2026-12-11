@@ -142,3 +142,25 @@ def test_write_failure_does_not_block_local_review(conversation_flow, github, ca
     warning = capsys.readouterr().err
     assert "could not sync Review Suite PR finding comment" in warning
     assert "secret-token" not in warning
+
+
+
+def test_linked_github_fallback_updates_source_comment(conversation_flow, github, monkeypatch):
+    import review_orchestrator
+    from review_suite_core.orchestrator_store import create_cycle_with_public_id
+
+    conversation_flow["responses"].append([[], []])
+    conversation_flow["start"]()
+    source = conversation_flow["state"]()
+    fallback = create_cycle_with_public_id(
+        conversation_flow["state_dir"],
+        {**source, "cycle_key": "orc-fallback", "public_id": "rvw_fallback"},
+        "rvw_fallback",
+    )
+    # The link's validation is independent of the post-save mirror.
+    monkeypatch.setattr(review_orchestrator, "_check_github_fallback", lambda *_, **__: [fallback])
+    conversation_flow["cli"]("--link-github-fallback", "rvw_fallback", "--reason", "Fallback passed")
+    assert conversation_flow["state"]()["stage"] == "aborted"
+    assert "Review: **aborted**" in github.comment["body"]
+    assert "Superseded by rvw_fallback: Fallback passed" in github.comment["body"]
+    assert len(github.writes) == 2

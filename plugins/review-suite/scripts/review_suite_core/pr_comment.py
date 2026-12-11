@@ -22,6 +22,8 @@ def render(state: dict) -> str:
         "",
         f"Review: **{state['stage']}**",
     ]
+    if successor := (state.get("superseded_by") or {}).get("review"):
+        lines.append(f"Superseded by {successor}: {state['superseded_by']['reason']}")
     items = state["comments"]["items"]
     if not items:
         lines.extend(["", "No findings."])

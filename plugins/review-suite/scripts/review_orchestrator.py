@@ -2237,6 +2237,7 @@ def _link_github_fallback(args: argparse.Namespace) -> int:
         if not redirect:
             chain = _check_github_fallback(current, state_dir=state_dir, fallback_id=fallback_id)
             link_github_fallback(state_dir, source=current, chain=chain, reason=reason)
+            _mirror_saved(state_dir, load_cycle_by_key(state_dir, current["cycle_key"]))
         elif (redirect.get("review"), redirect.get("kind")) != (fallback_id, "github-fallback"):
             raise ValueError("source review already has a different successor or link reason")
     emit_toon({"status": "linked", "review": state["public_id"], "superseded_by": {"review": fallback_id}})
