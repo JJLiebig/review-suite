@@ -63,7 +63,9 @@ from review_suite_core.cycle_status import (
     add_status_arguments,
     convergence_restart_decision,
     conversation_next_action,
+    conversation_status,
     cycle_status_fields,
+    fast_retry_capped,
     load_status_cycle,
     public_cycle_status,
     recorded_acceptance,
@@ -2400,7 +2402,10 @@ def _list_findings(state, *, state_dir):
         write_text("No findings await a reply or caller decision.")
         return 0
     record = conversation.current_round(state)
-    write_text(comments.render_findings_list(state["comments"], round_id=record["round_id"]))
+    write_text(comments.render_findings_list(
+        state["comments"], round_id=record["round_id"],
+        include_replied=state["stage"] == "fast_cap",
+    ))
     public_id = state["public_id"]
     if state["stage"] == "deadlock":
         for item in conversation.round_items(state, record):
@@ -2438,7 +2443,7 @@ def _advance_without_decision(
 
     if _run_arena_recovery_backend_once(resumed, state_dir=state_dir):
         return resumed
-    if conversation.cap_reached(resumed) and resumed.get("stage") in {STAGE_CREATED, STAGE_RETRY_REQUESTED}:
+    if fast_retry_capped(resumed):
         return resumed
     result = run_one_expensive_step(resumed, state_dir=state_dir, persist_state=persist_running)
     if result.state.get("stage") == STAGE_DECISION_PENDING:
@@ -2718,7 +2723,7 @@ def _action_payload(
             "cmd": _review_command(public_id, state_dir=state_dir),
             "note": "Commit the GitHub review fixes, then continue this review.",
         }
-    if conversation.cap_reached(state) and stage in {STAGE_CREATED, STAGE_RETRY_REQUESTED}:
+    if fast_retry_capped(state):
         return _fast_cap_action(public_id, state_dir=state_dir)
     if stage == STAGE_CREATED:
         action = {"cmd": _review_command(public_id, state_dir=state_dir)}
@@ -2778,7 +2783,9 @@ def _render(state: dict[str, Any], *, state_dir: Path) -> None:
     payload.update(deslop_status(state))
     if current := _current_label(state):
         payload["current"] = current
-    if state.get("stage") in conversation.STAGES:
+    if status := conversation_status(state):
+        payload["status"] = status
+    elif state.get("stage") in conversation.STAGES:
         payload["status"] = state["stage"]
     if convergence := _public_convergence(state):
         payload["convergence"] = convergence

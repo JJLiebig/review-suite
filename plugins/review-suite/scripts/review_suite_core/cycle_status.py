@@ -381,6 +381,18 @@ def _effective_mode(state: dict[str, Any]) -> str:
     return str(mode.get("effective") or mode.get("requested") or "").strip()
 
 
+def cap_reached(state: dict[str, Any]) -> bool:
+    return _effective_mode(state) == "fast" and state.get("conversation_rounds", 0) >= 2
+
+
+def fast_retry_capped(state: dict[str, Any]) -> bool:
+    return (
+        state.get("stage") in {"created", "retry-requested"}
+        and (state.get("pending_action") or {}).get("kind") != "arena-blocked"
+        and cap_reached(state)
+    )
+
+
 def recorded_acceptance(
     state: dict[str, Any], head: str | None = None
 ) -> dict[str, Any] | None:
@@ -483,6 +495,7 @@ def _public_status_payload(payload: dict[str, object]) -> dict[str, object]:
         "progress",
         "current",
         "conformance",
+        "comments",
         "deslop_comments",
         "convergence",
         "base_interaction",
@@ -819,7 +832,7 @@ def cycle_status_fields(state: dict[str, Any], *, state_dir: Path) -> dict[str, 
     if github_status != "unknown":
         fields["github_review"] = github_status
     payload.update({key: value for key, value in fields.items() if value})
-    payload.update(deslop_status(state))
+    payload.update(conversation_status_fields(state))
     return payload
 
 
@@ -829,7 +842,7 @@ def deslop_status(state: dict[str, Any]) -> dict[str, Any]:
         if item["step"] == "deslop"
     ]}
     completed = any(
-        item["name"] == "deslop"
+        item.get("name") == "deslop"
         for item in (state.get("review_progress") or {}).get("completed_steps", [])
     )
     fields = {}
@@ -858,24 +871,39 @@ def public_cycle_status(payload: dict[str, Any], state: dict[str, Any]) -> dict[
     ):
         if key in payload:
             public[key] = payload[key]
-    if "comments" in state:
-        counts = status_counts(state["comments"])
-        counts.pop("superseded", None)
-        public["comments"] = counts
     convergence = convergence_summary(state)
     if convergence["status"] != "ACTIVE":
         route_convergence(public, convergence, state=state)
     return public
 
 
+CONVERSATION_ACTIONS = {
+    "awaiting_reply": "findings_reply",
+    "ready": "continue",
+    "confirming": "wait",
+    "deadlock": "caller_decision",
+    "fast_cap": "restart_mode",
+}
+
+
+def conversation_status(state: dict[str, Any]) -> str | None:
+    stage = "fast_cap" if fast_retry_capped(state) else state.get("stage")
+    return stage if stage in CONVERSATION_ACTIONS else None
+
+
+def conversation_status_fields(state: dict[str, Any]) -> dict[str, Any]:
+    fields = deslop_status(state)
+    if status := conversation_status(state):
+        fields["status"] = status
+    if "comments" in state:
+        counts = status_counts(state["comments"])
+        counts.pop("superseded", None)
+        fields["comments"] = counts
+    return fields
+
+
 def conversation_next_action(state: dict[str, Any]) -> str | None:
-    return {
-        "awaiting_reply": "findings_reply",
-        "ready": "continue",
-        "confirming": "wait",
-        "deadlock": "caller_decision",
-        "fast_cap": "restart_mode",
-    }.get(state.get("stage"))
+    return CONVERSATION_ACTIONS.get(conversation_status(state))
 
 
 def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str:
