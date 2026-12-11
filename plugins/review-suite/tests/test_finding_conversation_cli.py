@@ -1,0 +1,594 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from test_review_orchestrator_cli import _git, _commit_file, _init_repo, _run_review
+import review_orchestrator as review
+import review_suite_arena
+import review_suite_local
+from review_suite_core import orchestrator_runner, reviewer_runtime
+from review_suite_core.orchestrator_store import load_cycle_by_public_id
+from review_suite_local import write_round
+
+
+REVIEW_ID = "rvw_conversation"
+FINDING = {
+    "severity": "P1",
+    "path": "app.txt",
+    "line": 1,
+    "text": "The result is incorrect.",
+}
+
+
+@pytest.fixture
+def flow(monkeypatch, tmp_path, capsys):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _commit_file(repo, "base.txt", "base", "base")
+    _git(repo, "switch", "-c", "change")
+    _commit_file(repo, "app.txt", "first", "patch")
+    state_dir = tmp_path / "state"
+    monkeypatch.setattr(review, "default_state_dir", lambda **_: state_dir)
+    rounds = []
+    responses = []
+    turns = []
+    resolves = {}
+    closed = []
+    during_turn = []
+    arena = {"enabled": False}
+
+    def run_step(**kwargs):
+        rounds.append(kwargs)
+        round_id = f"round-{len(rounds)}"
+        round_dir = kwargs["state_dir"] / "orchestrator" / "review-rounds"
+        scope = kwargs["review_scope"]
+        info = dict(
+            round_id=round_id,
+            round_state_dir=str(round_dir),
+            reviewed_head=scope["reviewed_head"],
+        )
+        kwargs["on_round_started"](info)
+        runs = []
+        for slot, findings in zip(("alpha", "bravo"), responses.pop(0), strict=False):
+            slot_dir = round_dir / "sessions" / round_id / slot
+            slot_dir.mkdir(parents=True)
+            runs.append(
+                dict(
+                    slot=slot,
+                    reviewer_slot_dir=str(slot_dir),
+                    session_id=f"{round_id}-{slot}",
+                    review_status="completed",
+                    submissions={"file": findings},
+                    model=kwargs["model"],
+                    reasoning_effort=kwargs["reasoning_effort"],
+                )
+            )
+        write_round(
+            round_dir,
+            {
+                "round_id": round_id,
+                "task_class": kwargs["task_class"],
+                "review_scope": scope,
+                "status": "completed",
+                "runs": runs,
+                "receipt_backed": True,
+                "arena_round": arena["enabled"],
+                "grading_required": arena["enabled"],
+            },
+        )
+        return {
+            **info,
+            "status": "completed",
+            "runs": [],
+            "arena_round": arena["enabled"],
+            "grading_required": arena["enabled"],
+        }
+
+    def resume(**kwargs):
+        turns.append(kwargs)
+        for read_status in during_turn:
+            read_status()
+        response = resolves[kwargs["session_id"]]
+        if isinstance(response, Exception):
+            raise response
+        return {
+            "submissions": response,
+            "turn_dir": kwargs["slot_dir"] / f"confirmation-{len(turns)}",
+            "usage": {"output_tokens": 7},
+            "cost_usd": 0.02,
+        }
+
+    def close(**kwargs):
+        closed.append(kwargs["session_id"])
+        kwargs["slot_dir"].rmdir()
+
+    monkeypatch.setattr(orchestrator_runner, "run_review_step", run_step)
+    monkeypatch.setattr(review_suite_arena, "run_receipt_review_step", run_step)
+    monkeypatch.setattr(reviewer_runtime, "run_reviewer_turn", resume)
+    monkeypatch.setattr(reviewer_runtime, "close_reviewer_session", close)
+
+    def cli(*args, code=0):
+        if (
+            args[:2] == ("findings", "list")
+            or args[:2] == ("--show-status", "--json")
+            or code
+        ):
+            monkeypatch.setattr(sys, "argv", ["review.py", "--id", REVIEW_ID, *args])
+            if args[:2] == ("findings", "list"):
+                monkeypatch.setattr(
+                    sys, "argv", ["review.py", *args, "--id", REVIEW_ID]
+                )
+            capsys.readouterr()
+            assert review.main() == code
+            return capsys.readouterr().out
+        argv = ["--id", REVIEW_ID, *args]
+        if args[:2] == ("findings", "reply"):
+            argv = [*args[:2], "--id", REVIEW_ID, *args[2:]]
+        actual, payload = _run_review(monkeypatch, argv)
+        assert actual == code
+        return payload
+
+    return {
+        "repo": repo,
+        "responses": responses,
+        "rounds": rounds,
+        "cli": cli,
+        "turns": turns,
+        "resolves": resolves,
+        "closed": closed,
+        "during_turn": during_turn,
+        "arena": arena,
+        "state_dir": state_dir,
+        "state": lambda: load_cycle_by_public_id(state_dir, REVIEW_ID),
+        "start": lambda mode="fast": cli(
+            "--cd",
+            str(repo),
+            "--base",
+            "main",
+            "--mode",
+            mode,
+            "--skip-deslop",
+            "--no-arena",
+        ),
+    }
+
+
+def test_combined_round_waits_and_only_comment_bearing_slot_resumes(flow):
+    cli = flow["cli"]
+    flow["responses"].append([[], [FINDING]])
+    assert flow["start"]()["status"] == "awaiting_reply"
+    assert flow["closed"] == ["round-1-alpha"]
+    listed = cli("findings", "list")
+    assert "#1 P1 app.txt:1" in listed
+    assert "findings reply" in listed
+    status = json.loads(cli("--show-status", "--json"))
+    assert (status["status"], status["done"], status["comments"]["open"]) == (
+        "awaiting_reply",
+        False,
+        1,
+    )
+    cli(
+        "findings",
+        "reply",
+        '[[1,"rejected","This code is outside the deployed path."]]',
+    )
+    flow["resolves"]["round-1-bravo"] = {"resolve": [[1, "withdraw"]]}
+    assert cli()["done"]
+    assert [turn["session_id"] for turn in flow["turns"]] == ["round-1-bravo"]
+    assert flow["closed"] == ["round-1-alpha", "round-1-bravo"]
+
+
+def test_accepted_p1_starts_fresh_and_carries_rejected_finding(flow):
+    cli = flow["cli"]
+    flow["responses"].extend([[[FINDING], [FINDING]], [[], []]])
+    flow["start"]()
+    fix = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
+    cli(
+        "findings",
+        "reply",
+        json.dumps(
+            [
+                [1, "fixed", fix[:9], "Correct the result"],
+                [2, "rejected", "Outside deployment"],
+            ]
+        ),
+    )
+    result = cli()
+    assert flow["closed"] == [
+        "round-1-alpha",
+        "round-1-bravo",
+        "round-2-alpha",
+        "round-2-bravo",
+    ]
+    assert not flow["turns"]
+    assert result["done"]
+    assert "Outside deployment" in flow["rounds"][1]["custom_instructions"]
+    assert result["accepted_head"] == fix
+
+
+@pytest.mark.parametrize("choice", ["reject", "accept"])
+def test_deadlock_exposes_caller_command_and_records_decision(flow, choice):
+    cli = flow["cli"]
+    flow["responses"].append([[FINDING], []])
+    flow["start"]()
+    cli("findings", "reply", '[[1,"rejected","Deployment excludes this path."]]')
+    flow["resolves"]["round-1-alpha"] = {
+        "resolve": [[1, "maintain", "The route calls it."]]
+    }
+    assert cli()["status"] == "deadlock"
+    status = json.loads(cli("--show-status", "--json"))
+    assert (status["status"], status["done"], status["comments"]["deadlock"]) == (
+        "deadlock",
+        False,
+        1,
+    )
+    error = cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
+    assert "Resolve blocking findings" in error
+    listed = cli("findings", "list")
+    assert all(
+        text in listed
+        for text in (
+            "Deployment excludes",
+            "The route calls it",
+            "--decide 1 accept",
+            "--decide 1 reject",
+        )
+    )
+    cli(
+        "--decide",
+        "1",
+        choice,
+        "--reason",
+        "Caller checked the deployment",
+        "--by",
+        "orchestrator",
+    )
+    item = flow["state"]()["comments"]["items"][0]
+    assert item["thread"][-1]["actor"] == "orchestrator"
+    assert item["status"] == ("decided_reject" if choice == "reject" else "open")
+    if choice == "reject":
+        assert cli()["done"]
+    else:
+        assert not cli()["done"]
+        assert len(flow["turns"]) == 1
+
+
+def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_replies(
+    flow,
+):
+    cli = flow["cli"]
+    low = {**FINDING, "severity": "P2"}
+    flow["responses"].extend([[[FINDING], []], [[FINDING, low], []]])
+    flow["start"]()
+    fix = _commit_file(flow["repo"], "app.txt", "first fix", "fix")
+    cli("findings", "reply", json.dumps([[1, "fixed", fix, "First fix"]]))
+    assert cli()["status"] == "awaiting_reply"
+    cli(
+        "findings",
+        "reply",
+        '[[2,"rejected","Outside the deployment"],[3,"rejected","Intentional behavior"]]',
+    )
+    status = json.loads(cli("--show-status", "--json"))
+    assert (status["status"], status["next_action"], status["done"]) == (
+        "fast_cap",
+        "restart_mode",
+        False,
+    )
+    error = cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
+    assert "Resolve blocking findings" in error
+    result = cli()
+    assert not result["done"]
+    assert "--restart-mode base" in result["Action"]["cmd"]
+    assert len(flow["rounds"]) == 2
+    assert not flow["turns"]
+    items = flow["state"]()["comments"]["items"]
+    assert items[1]["status"] == "replied"
+    assert [event["kind"] for event in items[2]["thread"]] == ["rejected", "round_cap"]
+    flow["responses"].append([[], []])
+    arguments = result["Action"]["cmd"].split("--restart-mode ", 1)[1].split()
+    successor = cli("--restart-mode", *arguments[:-1], "Fast review reached its cap")[
+        "review"
+    ]
+    assert successor != REVIEW_ID
+    assert flow["state"]()["superseded_by"]["review"] == successor
+    assert (
+        load_cycle_by_public_id(flow["state_dir"], successor)["mode"]["effective"]
+        == "base"
+    )
+
+
+def test_low_severity_confirmation_uses_committed_interdiff(flow):
+    cli = flow["cli"]
+    flow["responses"].append([[{**FINDING, "severity": "P2"}], []])
+    flow["start"]()
+    prior = _git(flow["repo"], "rev-parse", "HEAD")
+    fixed = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
+    cli("findings", "reply", json.dumps([[1, "fixed", fixed, "Correct the result"]]))
+    flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "addressed"]]}
+    assert cli()["accepted_head"] == fixed
+    assert [(turn["base"], turn["commit_end"]) for turn in flow["turns"]] == [
+        (prior, fixed)
+    ]
+
+
+def test_three_fresh_fixes_pause_and_continue_is_available_once(flow):
+    cli = flow["cli"]
+    flow["responses"].extend([[[FINDING], []] for _ in range(4)])
+    flow["start"]("base")
+    for i in range(1, 4):
+        fix = _commit_file(flow["repo"], "app.txt", f"fix {i}", "fix")
+        cli("findings", "reply", json.dumps([[i, "fixed", fix, "Correct the result"]]))
+        result = cli()
+        if i < 3:
+            assert not result["done"]
+            assert result["status"] == "awaiting_reply"
+    assert result["status"] == "convergence_pause"
+    status = json.loads(cli("--show-status", "--json"))
+    assert (status["status"], status["done"]) == ("convergence_pause", False)
+    assert "--convergence-decision continue" in result["Action"]["choices"]["CONTINUE"]
+    cli("--convergence-decision", "continue")
+    assert cli()["status"] == "awaiting_reply"
+    fix = _commit_file(flow["repo"], "app.txt", "fix 4", "fix")
+    cli("findings", "reply", json.dumps([[4, "fixed", fix, "Correct the result"]]))
+    result = cli()
+    assert result["status"] == "convergence_pause"
+    assert set(result["Action"]["choices"]) == {"REPLAN", "RESLICE"}
+    assert len(flow["rounds"]) == 4
+
+
+@pytest.mark.parametrize("mode", ["base", "fast"])
+def test_github_findings_review_only_changed_patch_and_preserve_validation_gate(
+    flow, mode
+):
+    cli = flow["cli"]
+    flow["responses"].extend([[[], []], [[]], [[]]])
+    result = flow["start"](mode)
+    if mode == "base":
+        assert not cli()["done"]
+    else:
+        assert result["done"]
+    local_rounds = len(flow["rounds"])
+    before = _git(flow["repo"], "rev-parse", "HEAD")
+    after = _commit_file(flow["repo"], "app.txt", "fix GitHub finding", "fix")
+    cli("--github-result", "findings", "--github-note", "Correct the GitHub finding")
+    assert len(flow["rounds"]) == local_rounds
+    result = cli()
+    assert not result["done"]
+    assert "--github-review" in result["Action"]["cmd"]
+    assert flow["rounds"][-1]["review_scope"]["patch_delta"]["reviewed_head"] == before
+    assert flow["rounds"][-1]["review_scope"]["reviewed_head"] == after
+    assert not cli("--github-result", "clean")["done"]
+    assert cli(
+        "--full-suite",
+        "waived",
+        "--ci",
+        "waived",
+        "--validation-note",
+        "Covered by focused tests",
+    )["done"]
+
+
+def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
+    cli = flow["cli"]
+    flow["arena"]["enabled"] = True
+    flow["responses"].append([[FINDING], []])
+    flow["start"]()
+    assert flow["state"]()["comments"]["items"] == []
+    assert flow["closed"] == []
+    assert not cli()["done"]
+    round_dir = flow["state_dir"] / "orchestrator" / "review-rounds"
+    payload = review_suite_local.load_round(round_dir, "round-1")
+    payload["graded_at"] = "2026-12-11T00:00:00Z"
+    write_round(round_dir, payload)
+    assert cli()["status"] == "awaiting_reply"
+    assert flow["closed"] == ["round-1-bravo"]
+
+
+@pytest.mark.parametrize("has_finding", [False, True])
+def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, has_finding):
+    cli = flow["cli"]
+    repo = flow["repo"]
+    filings = [FINDING] if has_finding else []
+    flow["responses"].extend([[[], []], [filings]])
+    assert flow["start"]()["done"]
+    _git(repo, "switch", "main")
+    # Keep the patch equivalent by structuring the base change as a path rename
+    # outside the branch edits. This drives the structural interaction gate.
+    _git(repo, "mv", "base.txt", "renamed-base.txt")
+    _git(repo, "commit", "-m", "rename shared contract")
+    _git(repo, "switch", "change")
+    _git(repo, "rebase", "main")
+    result = cli("--check-base-interaction")
+    if has_finding:
+        assert result["status"] == "awaiting_reply"
+        cli(
+            "findings",
+            "reply",
+            '[[1,"rejected","The old contract has no callers here."]]',
+        )
+        flow["resolves"]["round-2-alpha"] = {"resolve": [[1, "withdraw"]]}
+        result = cli()
+    state = flow["state"]()
+    assert result["accepted_head"] == _git(repo, "rev-parse", "HEAD")
+    assert state["base_interaction_receipt"]["status"] == "checked"
+    assert state["base_interaction_receipt"]["binding"]["head"] == _git(
+        repo, "rev-parse", "HEAD"
+    )
+    assert "Review result:" not in flow["rounds"][-1]["prompt"]
+
+
+def test_fast_cap_accepts_only_the_head_with_recorded_low_severity_fixes(flow):
+    cli = flow["cli"]
+    low = {**FINDING, "severity": "P2"}
+    flow["responses"].extend([[[FINDING], []], [[low], []]])
+    flow["start"]()
+    first_fix = _commit_file(
+        flow["repo"], "app.txt", "first fix", "fix blocking finding"
+    )
+    cli("findings", "reply", json.dumps([[1, "fixed", first_fix, "First fix"]]))
+    assert cli()["status"] == "awaiting_reply"
+    second_fix = _commit_file(
+        flow["repo"], "app.txt", "second fix", "fix minor finding"
+    )
+    cli("findings", "reply", json.dumps([[2, "fixed", second_fix, "Second fix"]]))
+    result = cli()
+    assert result["done"] and result["accepted_head"] == second_fix
+    assert len(flow["rounds"]) == 2
+    assert not flow["turns"]
+
+
+def test_combined_reply_locates_reviewed_patch_before_multiple_fixes_after_rebase(flow):
+    cli = flow["cli"]
+    repo = flow["repo"]
+    flow["responses"].extend([[[FINDING], [FINDING]], [[], []]])
+    flow["start"]()
+    _git(repo, "switch", "main")
+    _commit_file(repo, "base.txt", "updated base", "base change")
+    _git(repo, "switch", "change")
+    _git(repo, "rebase", "main")
+    rebased = _git(repo, "rev-parse", "HEAD")
+    first = _commit_file(repo, "app.txt", "first fix", "first fix")
+    second = _commit_file(repo, "app.txt", "second fix", "second fix")
+
+    cli(
+        "findings",
+        "reply",
+        json.dumps([[1, "fixed", first, "first"], [2, "fixed", second, "second"]]),
+    )
+    assert flow["state"]()["base_drift"]["equivalent_reviewed_head"] == rebased
+    result = cli()
+    assert result["done"] and result["accepted_head"] == second
+    assert len(flow["rounds"]) == 2
+
+
+def test_ready_and_confirming_status_and_resume_cost_receipt(flow):
+    cli = flow["cli"]
+    flow["responses"].append([[FINDING], []])
+    flow["start"]()
+    cli("findings", "reply", '[[1,"rejected","Deployment excludes this."]]')
+    status = json.loads(cli("--show-status", "--json"))
+    assert (status["status"], status["next_action"]) == ("ready", "continue")
+
+    def read_during_confirmation():
+        actual = subprocess.check_output(
+            [
+                sys.executable,
+                str(Path(review.__file__).with_name("review.py")),
+                "--id",
+                REVIEW_ID,
+                "--show-status",
+                "--json",
+            ],
+            env={**os.environ, "REVIEW_SUITE_STATE_DIR": str(flow["state_dir"])},
+        )
+        status = json.loads(actual)
+        assert (status["status"], status["next_action"], status["done"]) == (
+            "confirming",
+            "wait",
+            False,
+        )
+
+    flow["during_turn"].append(read_during_confirmation)
+    flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "withdraw"]]}
+    assert cli()["done"]
+    record = review_suite_local.load_round(
+        flow["state_dir"] / "orchestrator" / "review-rounds", "round-1"
+    )
+    assert "round-1-alpha" in flow["closed"]
+    (turn,) = record["confirmation_turns"]
+    assert turn["confirmation_id"] == "confirmation-1"
+    assert turn["session_id"] == "round-1-alpha"
+    assert turn["usage"] == {"output_tokens": 7}
+    assert turn["cost_usd"] == 0.02
+
+
+def test_fast_cap_leaves_unrelated_tip_unaccepted(flow):
+    cli = flow["cli"]
+    flow["responses"].extend([[[FINDING], []], [[{**FINDING, "severity": "P2"}], []]])
+    flow["start"]()
+    before = _commit_file(flow["repo"], "app.txt", "first fix", "first fix")
+    cli("findings", "reply", json.dumps([[1, "fixed", before, "First fix"]]))
+    assert cli()["status"] == "awaiting_reply"
+    fix = _commit_file(flow["repo"], "app.txt", "second fix", "second fix")
+    unrelated = _commit_file(
+        flow["repo"], "unrelated.txt", "unrelated change", "unrelated"
+    )
+    assert fix != unrelated
+    cli("findings", "reply", json.dumps([[2, "fixed", fix, "Second fix"]]))
+    assert cli()["status"] == "fast_cap"
+    status = json.loads(cli("--show-status", "--json"))
+    assert not status["done"] and status.get("accepted_head") != unrelated
+
+
+def test_legacy_fast_cycle_can_restart_in_base_mode_with_the_same_brief(flow):
+    from review_suite_core.orchestrator_store import save_cycle
+
+    flow["responses"].extend([[[FINDING], []], [[], []]])
+    flow["start"]()
+    state = flow["state"]()
+    state["schema_version"] = 1
+    state["stage"] = "fix-pending"
+    state["review_brief"] = "Existing frozen review brief"
+    state.pop("comments")
+    save_cycle(flow["state_dir"], state)
+
+    successor_id = flow["cli"](
+        "--restart-mode", "base", "--reason", "Upgrade the older review"
+    )["review"]
+    successor = load_cycle_by_public_id(flow["state_dir"], successor_id)
+    assert successor["mode"]["effective"] == "base"
+    assert successor["review_brief"] == state["review_brief"]
+    assert flow["state"]()["superseded_by"]["review"] == successor_id
+
+
+def test_capped_reply_can_close_at_a_confirmed_head_after_rebase(flow):
+    cli = flow["cli"]
+    repo = flow["repo"]
+    low = {**FINDING, "severity": "P2"}
+    flow["responses"].append([[low], []])
+    flow["start"]()
+    _git(repo, "switch", "main")
+    _commit_file(repo, "base.txt", "updated base", "base change")
+    _git(repo, "switch", "change")
+    _git(repo, "rebase", "main")
+    fix = _commit_file(repo, "app.txt", "fixed", "fix after rebase")
+    cli("findings", "reply", json.dumps([[1, "fixed", fix, "Corrected"]]))
+    flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "addressed"]], "file": [low]}
+    assert cli()["status"] == "awaiting_reply"
+    assert (
+        cli("findings", "reply", '[[2,"rejected","Intentional"]]')["status"] == "ready"
+    )
+    result = cli()
+    assert result["done"] and result["accepted_head"] == fix
+
+
+def test_paid_confirmation_without_receipt_is_accounted_for_without_a_verdict(flow):
+    cli = flow["cli"]
+    flow["responses"].append([[FINDING], []])
+    flow["start"]()
+    cli("findings", "reply", '[[1,"rejected","Outside the scenario"]]')
+    flow["resolves"]["round-1-alpha"] = reviewer_runtime.ReviewerTurnError(
+        "Missing resolve receipt",
+        {
+            "turn_dir": "turn-without-receipt",
+            "usage": {"output_tokens": 7},
+            "cost_usd": 0.02,
+        },
+    )
+    with pytest.warns(UserWarning, match="Missing resolve receipt"):
+        assert cli()["status"] == "fast_cap"
+    state = flow["state"]()
+    assert [event["kind"] for event in state["comments"]["items"][0]["thread"]] == [
+        "rejected"
+    ]
+    record = review_suite_local.load_round(
+        flow["state_dir"] / "orchestrator" / "review-rounds", "round-1"
+    )
+    (turn,) = record["confirmation_turns"]
+    assert turn["review_status"] == "failed"
+    assert turn["usage"] == {"output_tokens": 7}
+    assert turn["cost_usd"] == 0.02

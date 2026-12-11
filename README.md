@@ -59,7 +59,7 @@ Override the [shipped defaults](plugins/review-suite/default_settings.toml) in
 reasoning = "high"
 ```
 
-Jobs are `plan`, `deslop`, `followup`, `base_signoff` and `deep_signoff`; each
+Jobs are `plan`, `deslop`, `base_signoff`, `deep_signoff` and `final_signoff`; each
 can set `model`, `reasoning` and `service_tier`.
 
 ## Arena

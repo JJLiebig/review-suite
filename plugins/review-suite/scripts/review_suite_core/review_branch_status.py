@@ -17,9 +17,8 @@ from review_suite_core.config import default_state_dir
 from review_suite_core.cycle_status import (
     _load_output_round_payload,
     _public_status_payload,
-    _round_blocked,
-    _round_terminal_command,
     convergence_restart_decision,
+    conversation_next_action,
     json_status_payload,
     review_status_details,
     route_convergence,
@@ -27,7 +26,6 @@ from review_suite_core.cycle_status import (
 from review_suite_core.orchestrator_profiles import MODE_STRICTNESS_ORDER
 from review_suite_core.orchestrator_state import (
     HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER,
-    FIX_REVIEW_POLICY,
     convergence_summary,
     green_review_head_change_summary,
     review_ladder_summary,
@@ -291,24 +289,6 @@ def _arena_grade_command(
     return format_command(command)
 
 
-def _auto_decision_command(state: dict[str, object], *, state_dir: Path) -> str | None:
-    pending = dict(state.get("pending_action") or {})
-    if str(pending.get("kind") or "") != "decision":
-        return None
-    round_id = str(pending.get("round_id") or "").strip()
-    if not round_id:
-        return None
-    if _pending_grade_payload(state, state_dir=state_dir) is not None:
-        return None
-    round_record = _round_by_id(state, round_id)
-    if not round_record:
-        return None
-    round_payload = _load_output_round_payload(state_dir, round_record)
-    if _round_blocked(round_record) or _round_blocked(round_payload):
-        return None
-    return _round_terminal_command(round_payload)
-
-
 def _orchestrator_mode_label(state: dict[str, object]) -> str:
     mode = dict(state.get("mode") or {})
     return str(mode.get("effective") or mode.get("requested") or "").strip()
@@ -390,46 +370,13 @@ def _orchestrator_action(
                 "next": _review_command(public_id),
             }
         else:
-            auto_decision = _auto_decision_command(state, state_dir=state_dir)
-            if auto_decision:
-                action: dict[str, object] = {
-                    "cmd": _review_command(public_id),
-                    "note": f"Structured {auto_decision} verdict is ready; rerun this review id to record it and continue.",
-                    "override": {
-                        "clean": _review_command(
-                            public_id, extra=("--decision", "clean")
-                        ),
-                        "findings": _review_command(
-                            public_id, extra=("--decision", "findings")
-                        ),
-                    },
-                }
-            else:
-                action = {
-                    "choices": {
-                        decision: _review_command(
-                            public_id, extra=("--decision", decision)
-                        )
-                        for decision in ("clean", "findings")
-                    },
-                    "note": "Classify the reviewer output, then record clean or findings.",
-                }
-    elif stage == "fix-pending":
-        note = FIX_REVIEW_POLICY
-        if str(state.get("review_brief") or "").strip():
-            note += (
-                " If a finding conflicts with the frozen contract, rerun this review "
-                "id with --contract-conflict <dimension> instead."
-            )
-        action = {
-            "choices": {
-                "fixes_validated": _review_command(
-                    public_id, extra=("--fixes-validated", "ELIGIBILITY_AND_VALIDATION")
-                ),
-                "repeat_review": _review_command(public_id),
-            },
-            "note": note,
-        }
+            action = {"cmd": _review_command(public_id)}
+    elif stage == "confirming":
+        action = {"note": "Wait for the reviewer confirmations. Continue this id if interrupted."}
+    elif stage == "fast_cap":
+        action = {"cmd": _review_command(public_id, extra=("--restart-mode", "base", "--reason", "REASON"))}
+    elif stage in {"awaiting_reply", "deadlock"}:
+        action = {"cmd": format_command([sys.executable, _script_path("review.py"), "findings", "list", "--id", public_id])}
     elif stage in {"review-green", "local-green-handoff"}:
         summary = review_ladder_summary(state, current_head=current_head)
         if summary.get("review_ladder") == "invalidated":
@@ -585,6 +532,8 @@ def _orchestrator_status_override(
     elif bool(summary.get("done")):
         payload["status"] = "done"
         payload["next_action"] = "none"
+    elif next_action := conversation_next_action(state):
+        payload["next_action"] = next_action
     elif action is not None:
         command = str(action.get("cmd") or "")
         if "--github-review" in command:
@@ -608,42 +557,8 @@ def _status_action(
     payload: dict[str, object], *, review_cwd: Path, base: str, state_dir: Path
 ) -> dict[str, object] | None:
     recommendation = str(payload.get("recommendation") or "")
-    if recommendation == "review-followup":
-        since_head = str(payload.get("last_reviewed_head") or "").strip()
-        if not since_head:
-            return None
-        if bool(payload.get("worktree_dirty")):
-            return _with_action_context(
-                {
-                    "lane": "commit-or-stash",
-                    "note": (
-                        "Commit intended follow-up changes or stash unrelated dirty files, "
-                        "then rerun review.py --status to get the review-followup command."
-                    ),
-                },
-                review_cwd=review_cwd,
-            )
-        command = [
-            sys.executable,
-            _script_path("review_followup.py"),
-            "--base",
-            base,
-            "--since",
-            since_head,
-        ]
-        if payload.get("recorded_merge_base"):
-            command.extend(["--reviewed-base", str(payload["recorded_merge_base"])])
-        command.extend(
-            [
-                "--note-file",
-                ".review-suite/fix-note.md",
-            ]
-        )
-        action = {
-            "lane": "review-followup",
-            "cmd": format_command(command),
-        }
-        return _with_action_context(action, review_cwd=review_cwd)
+    if recommendation == "commit-or-stash":
+        return _with_action_context({"note": "Commit intended changes or stash unrelated changes before reviewing."}, review_cwd=review_cwd)
     recommended_lane = str(payload.get("recommended_lane") or "").strip()
     if recommendation in {"coherence-review", "full-review"} and recommended_lane in {
         "review_base",

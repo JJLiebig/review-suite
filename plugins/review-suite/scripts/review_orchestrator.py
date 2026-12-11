@@ -7,9 +7,8 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +38,7 @@ from review_suite_core import (
     SUPPORTED_REASONING_EFFORTS,
     write_text,
 )
+from review_suite_core import comments, conversation
 from review_suite_core.config import (
     LensModelConfig,
     default_state_dir,
@@ -61,6 +61,7 @@ from review_suite_core.cycle_status import (
     _validation_summary,
     add_status_arguments,
     convergence_restart_decision,
+    conversation_next_action,
     cycle_status_fields,
     load_status_cycle,
     public_cycle_status,
@@ -69,12 +70,7 @@ from review_suite_core.cycle_status import (
 )
 from review_suite_core.orchestrator_runner import run_one_expensive_step
 from review_suite_core.orchestrator_state import (
-    DECISION_CLEAN,
-    DECISION_FINDINGS,
-    FIX_REVIEW_POLICY,
-    FIXES_VALIDATED_NOTE,
     CONVERGENCE_DECISIONS,
-    CONTRACT_CONFLICTS,
     GITHUB_RESULT_CLEAN,
     GITHUB_RESULT_FINDINGS,
     GITHUB_RESULT_WAIVED,
@@ -84,8 +80,7 @@ from review_suite_core.orchestrator_state import (
     STAGE_CRASHED,
     STAGE_CREATED,
     STAGE_DECISION_PENDING,
-    STAGE_FIX_PENDING,
-    STAGE_FOLLOWUP_PENDING,
+    STAGE_GITHUB_FIX_PENDING,
     STAGE_RUNNING,
     STAGE_LOCAL_GREEN_HANDOFF,
     STAGE_RETRY_REQUESTED,
@@ -96,15 +91,11 @@ from review_suite_core.orchestrator_state import (
     DESLOP_STATUS_SKIPPED,
     can_advance_or_anchor,
     create_cycle,
-    deslop_is_ready,
     mark_deslop_closed,
-    mark_fix_detected,
     mark_latest_profile_step_rerun_needed,
+    ORCHESTRATOR_STATE_SCHEMA_VERSION,
+    queue_fresh_round,
     record_clean_decision,
-    record_findings_decision,
-    record_fixes_validated,
-    record_followup_clean,
-    record_followup_findings,
     record_github_result,
     record_validation_statuses,
     validation_blockers,
@@ -113,18 +104,12 @@ from review_suite_core.orchestrator_state import (
     HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER,
     mark_review_step_retry,
     convergence_summary,
-    correct_inferred_followup_decision,
-    reject_automatic_findings,
-    record_contract_conflict,
-    record_contract_replan,
     record_convergence_decision,
 )
 from review_suite_core.orchestrator_store import (
     CALLER_PUBLIC_ID_RE,
     create_cycle_with_public_id,
     cycles_dir,
-    existing_contract_link,
-    link_cycle_successor,
     link_github_fallback,
     load_cycle_by_key,
     load_cycle_by_public_id,
@@ -140,34 +125,28 @@ from review_suite_local import (
     latest_rerolled_round_payload,
     load_round,
     payload_has_blocked_runs,
-    rounds_dir,
     print_reviewer_output_section,
     round_has_live_reviewer_process,
     round_needs_caller_grade,
-    round_worktree_tokens,
-    terminal_review_command,
     unique_round_state_dirs,
 )
 
 
-FOLLOWUP_LANE = "review-followup"
 ROUND_WORKTREE_TOKEN = re.compile(
     r"[a-z_]+-([a-z0-9-]+-[0-9a-f]{6})-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}"
 )
 ARENA_REROLL_SLOTS = set(PUBLIC_REVIEWER_LABELS)
-DECISION_COMMANDS = {DECISION_CLEAN, DECISION_FINDINGS}
-NO_DECISION_PENDING_MESSAGE = "no decision is pending for this review cycle"
 BASE_DRIFT_PATH_SAMPLE_LIMIT = 20
 CONTINUATION_REDIRECT_STAGES = {
     STAGE_CREATED,
     STAGE_RUNNING,
     STAGE_DECISION_PENDING,
-    STAGE_FIX_PENDING,
-    STAGE_FOLLOWUP_PENDING,
+    STAGE_GITHUB_FIX_PENDING,
+    *conversation.STAGES,
     STAGE_RETRY_REQUESTED,
     STAGE_BLOCKED,
     STAGE_CRASHED,
-    "decision-required",
+    "convergence_pause",
 }
 REPO_NO_ARENA_CONFIG = "review-suite.no-arena"
 
@@ -194,19 +173,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Replace the frozen review brief and start a fresh same-mode successor cycle.",
     )
     parser.add_argument(
-        "--link-successor",
-        metavar="ID",
-        help="Link an existing review for an approved contract change. Requires --contract-conflict and --reason.",
-    )
-    parser.add_argument(
         "--link-github-fallback",
         metavar="ID",
         help="Link the approved deep fallback named in the GitHub waiver after it passes for the current head. Requires --reason.",
-    )
-    parser.add_argument(
-        "--contract-conflict",
-        choices=tuple(sorted(CONTRACT_CONFLICTS)),
-        help="Report a frozen-contract conflict. For an approved replan, add --reason and --restart-brief or --link-successor.",
     )
     parser.add_argument(
         "--convergence-decision",
@@ -238,12 +207,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--review-brief",
         help="Optional Markdown goal and constraints, frozen for this review cycle.",
     )
-    parser.add_argument("--decision", choices=(DECISION_CLEAN, DECISION_FINDINGS))
-    parser.add_argument(
-        "--fixes-validated",
-        metavar="NOTE",
-        help="Close eligible fixes without repeat review; explain eligibility and validation passed.",
-    )
+    parser.add_argument("--decide", nargs=2, metavar=("ID", "accept|reject"))
+    parser.add_argument("--by")
     parser.add_argument("--github-review", action="store_true")
     parser.add_argument("--github-force", action="store_true")
     parser.add_argument(
@@ -287,18 +252,6 @@ def _help_command() -> str:
 
 def _launcher_script_path(name: str = "review.py") -> Path:
     return launcher_script_path(Path(__file__).with_name("review.py"), name)
-
-
-class NoDecisionPendingError(ValueError):
-    def __init__(self, state: dict[str, Any]) -> None:
-        super().__init__(NO_DECISION_PENDING_MESSAGE)
-        self.state = state
-
-
-class SuccessorAdvanceBusyError(RuntimeError):
-    def __init__(self, state: dict[str, Any]) -> None:
-        super().__init__("successor review is already advancing")
-        self.state = state
 
 
 def _runtime_uses_wsl(state: dict[str, Any]) -> bool:
@@ -659,11 +612,6 @@ def _blocked_decision_recovery_state(
         or _round_blocked_slots(payload)
     ):
         return state
-    if round_record.get("lane") == FOLLOWUP_LANE:
-        active = dict(state.get("active_findings") or {})
-        if active.get("followup_round_id") != round_id:
-            raise ValueError("blocked follow-up does not match active findings")
-        return mark_fix_detected(state, head=str(active["fix_head"]))
     profile_step = dict(round_record.get("profile_step") or {})
     step_index = profile_step.get("index")
     if step_index is None:
@@ -671,19 +619,11 @@ def _blocked_decision_recovery_state(
     step_name = str(
         profile_step.get("name") or pending.get("step") or "review-recovery"
     )
-    fix_verification = pending.get("fix_verification")
-    fix_context = (
-        fix_verification
-        if isinstance(fix_verification, dict) and fix_verification
-        else None
-    )
     if not _round_is_arena_recovery(pending, round_record, payload):
         return mark_review_step_retry(
             state,
             step_index=int(step_index if step_index is not None else 0),
             step_name=step_name,
-            post_findings_rerun=bool(pending.get("post_findings_rerun")),
-            fix_verification=fix_context,
         )
     recovery_state = dict(state)
     recovery_state["stage"] = STAGE_RETRY_REQUESTED
@@ -698,10 +638,6 @@ def _blocked_decision_recovery_state(
         action["arena_round"] = True
     if _round_requires_arena_grade(pending, round_record, payload):
         action["grading_required"] = True
-    if bool(pending.get("post_findings_rerun")):
-        action["post_findings_rerun"] = True
-    if fix_context:
-        action["fix_verification"] = deepcopy(fix_context)
     recovery_state["pending_action"] = action
     return recovery_state
 
@@ -713,11 +649,6 @@ def _blocked_decision_action(
     if recovery_state is state:
         return None
     pending = dict(recovery_state.get("pending_action") or {})
-    if str(pending.get("kind") or "") == "run-followup":
-        return {
-            "cmd": _review_command(public_id, state_dir=state_dir),
-            "note": "Follow-up blocked before inspection; rerun this review id to retry it.",
-        }
     if str(pending.get("kind") or "") == "run-review-step":
         step = str(pending.get("step") or "review").strip() or "review"
         return {
@@ -864,13 +795,11 @@ def _has_id_action(args: argparse.Namespace) -> bool:
     return bool(
         args.check_base_interaction
         or args.accept_base_interaction
-        or args.fixes_validated is not None
+        or args.decide
         or args.restart_mode
         or args.restart_brief is not None
-        or args.contract_conflict
         or args.convergence_decision
         or args.reason
-        or args.decision
         or args.github_review
         or args.github_force
         or args.github_result
@@ -1009,78 +938,6 @@ def _round_by_id(state: dict[str, Any], round_id: str) -> dict[str, Any]:
     return {}
 
 
-def _pending_decision(state: dict[str, Any]) -> tuple[str, str]:
-    pending = dict(state.get("pending_action") or {})
-    round_id = str(pending.get("round_id") or "").strip()
-    lane = str(pending.get("lane") or "").strip()
-    if round_id and lane:
-        return round_id, lane
-    for item in reversed(list(state.get("rounds") or [])):
-        if not isinstance(item, dict) or item.get("status") != STAGE_DECISION_PENDING:
-            continue
-        round_id = str(item.get("round_id") or "").strip()
-        lane = str(item.get("lane") or "").strip()
-        if round_id and lane:
-            return round_id, lane
-    raise ValueError("no decision is pending for this review cycle")
-
-
-def _round_terminal_command(payload: dict[str, Any]) -> str | None:
-    command = str(payload.get("terminal_command") or "").strip().lower()
-    if command in DECISION_COMMANDS:
-        return command
-    commands: list[str] = []
-    for run in list(payload.get("runs") or []):
-        if not isinstance(run, dict):
-            continue
-        if bool(run.get("blocked")) or bool(run.get("grade_blocked")):
-            return None
-        status = str(run.get("review_status") or run.get("status") or "").strip()
-        if status and status != "completed":
-            return None
-        command = str(run.get("terminal_command") or "").strip().lower()
-        if command not in DECISION_COMMANDS:
-            return None
-        commands.append(command)
-    if not commands:
-        return None
-    return DECISION_FINDINGS if DECISION_FINDINGS in commands else DECISION_CLEAN
-
-
-def _auto_decision_command(state: dict[str, Any], *, state_dir: Path) -> str | None:
-    pending = dict(state.get("pending_action") or {})
-    if str(pending.get("kind") or "") != "decision":
-        return None
-    round_id = str(pending.get("round_id") or "").strip()
-    if not round_id or _pending_grade_payload(state, state_dir=state_dir) is not None:
-        return None
-    round_record = _round_by_id(state, round_id)
-    payload = _load_output_round_payload(state_dir, round_record)
-    if bool(round_record.get("review_blocked")) or bool(payload.get("review_blocked")):
-        return None
-    if _round_blocked_slots(round_record) or _round_blocked_slots(payload):
-        return None
-    status_values = {
-        str(round_record.get("review_status") or "").strip(),
-        str(round_record.get("status") or "").strip(),
-        str(payload.get("review_status") or "").strip(),
-        str(payload.get("status") or "").strip(),
-    }
-    if not (status_values & {"completed", "decision-pending"}):
-        return None
-    return _round_terminal_command(payload)
-
-
-def _with_fix_action(state: dict[str, Any]) -> dict[str, Any]:
-    next_state = dict(state)
-    active = dict(next_state.get("active_findings") or {})
-    next_state["pending_action"] = {
-        "kind": "fix-findings",
-        "round_id": active.get("round_id"),
-    }
-    return next_state
-
-
 def _orchestrator_review_state_dir(state_dir: Path) -> Path:
     return state_dir / "orchestrator" / "review-rounds"
 
@@ -1100,55 +957,10 @@ def _round_state_dir_candidates(
     return unique_round_state_dirs(candidates)
 
 
-def _followup_rounds(
-    state: dict[str, Any], source_round_id: str | None, *, state_dirs: list[Path]
-) -> Iterator[tuple[str, dict[str, Any]]]:
-    pending = state.get("pending_action") or {}
-    prior_round_ids = state.get("prior_followup_round_ids") or []
-    recorded_ids = {pending.get("round_id"), *prior_round_ids}
-    recorded_ids.update(item.get("round_id") for item in state.get("rounds") or [])
-    cwd = (state.get("identity") or {}).get("cwd")
-    worktree_tokens = round_worktree_tokens(cwd_path_from_normalized(cwd), cwd) if cwd else set()
-    for directory in state_dirs:
-        for path in rounds_dir(directory).glob("*.json"):
-            round_id = path.stem
-            generated = ROUND_WORKTREE_TOKEN.fullmatch(round_id)
-            # Recorded rounds and legacy names still use the scope checks below.
-            if worktree_tokens and generated and generated[1] not in worktree_tokens and round_id not in recorded_ids:
-                continue
-            payload = load_round(directory, round_id)
-            scope = payload.get("review_scope") or {}
-            scoped_source = scope.get("source_round_id")
-            if not scoped_source or (
-                source_round_id is not None and scoped_source != source_round_id
-            ):
-                continue
-            owner = scope.get("cycle_key")
-            if owner is not None:
-                if owner != state["cycle_key"]:
-                    continue
-            else:
-                source = _round_by_id(state, scoped_source)
-                # Legacy payloads with shared or unknown source IDs need a recorded follow-up.
-                needs_record = source.get("lane") == "review-github" or (
-                    source_round_id is None and not source
-                )
-                if (
-                    needs_record
-                    and (pending.get("round_id"), pending.get("source_round_id"))
-                    != (round_id, scoped_source)
-                    and round_id not in prior_round_ids
-                    and _round_by_id(state, round_id).get("source_round_id") != scoped_source
-                ):
-                    continue
-            yield round_id, payload
-
-
 def _task_class_for_lane(lane: str) -> str:
     return {
         "review_base": "base_review",
         "review_deep": "deep_review",
-        FOLLOWUP_LANE: "base_review",
     }.get(lane, lane)
 
 
@@ -1240,9 +1052,6 @@ def _output_round_candidates(state: dict[str, Any]) -> list[dict[str, Any]]:
     pending = dict(state.get("pending_action") or {})
     if str(pending.get("kind") or "") in {"collect-review-step", "decision"}:
         add_round_id(str(pending.get("round_id") or ""))
-    active = state.get("active_findings")
-    if isinstance(active, dict):
-        add_round_id(str(active.get("round_id") or ""))
     for item in reversed(list(state.get("rounds") or [])):
         if isinstance(item, dict):
             add_round_id(str(item.get("round_id") or ""))
@@ -1250,6 +1059,8 @@ def _output_round_candidates(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _show_findings(state: dict[str, Any], *, state_dir: Path) -> int:
+    if state["stage"] in conversation.STAGES:
+        return _list_findings(state, state_dir=state_dir)
     public_id = str(state.get("public_id") or "").strip()
     closure_findings = str(
         dict(state.get("deslop") or {}).get("findings") or ""
@@ -1338,6 +1149,10 @@ def _next_action_label(summary: dict[str, Any], action: dict[str, Any] | None) -
             return "inspect_changed_since_review"
         return "none"
     command = str(action.get("cmd") or "")
+    if "--restart-mode" in command:
+        return "restart_mode"
+    if " findings list " in command:
+        return "findings_reply"
     if "--github-review" in command:
         return "github_review"
     if "--full-suite" in command or "--ci" in command:
@@ -1368,7 +1183,7 @@ def _add_review_ladder_fields(
     else:
         summary = green_review_head_change_summary(state, summary=summary) or summary
     payload.update(summary)
-    payload["next_action"] = _next_action_label(summary, action)
+    payload["next_action"] = conversation_next_action(state) or _next_action_label(summary, action)
     if summary.get("review_ladder") == "invalidated":
         payload["status"] = "stale"
     elif summary.get("review_ladder") == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER:
@@ -1413,7 +1228,7 @@ def _show_recorded_status(state: dict[str, Any], *, state_dir: Path, as_json: bo
         write_text(json.dumps(public_cycle_status(payload, state), sort_keys=True))
     else:
         action = _action_payload(state, state_dir=state_dir, summary=payload, recorded=True)
-        payload["next_action"] = _next_action_label(payload, action)
+        payload["next_action"] = conversation_next_action(state) or _next_action_label(payload, action)
         if action and payload["review_ladder"] != "invalidated":
             payload["Action"] = action
         emit_toon(payload)
@@ -1434,10 +1249,6 @@ def _identity_head(state: dict[str, Any]) -> str | None:
 def _base_drift_reviewed_head(state: dict[str, Any]) -> str | None:
     if _deslop_is_open(state):
         return str(dict(state.get("deslop") or {}).get("reviewed_head") or "") or None
-    active = dict(state.get("active_findings") or {})
-    reviewed_head = str(active.get("reviewed_head") or "").strip()
-    if reviewed_head:
-        return reviewed_head
     pending = dict(state.get("pending_action") or {})
     pending_round = _round_by_id(state, str(pending.get("round_id") or "").strip())
     reviewed_head = str(pending_round.get("reviewed_head") or "").strip()
@@ -1460,6 +1271,7 @@ def _allowed_base_drift(
     current_merge_base: str,
     reviewed_head: str,
     current_head_value: str,
+    search_fix_ancestors: bool = False,
 ) -> dict[str, Any] | None:
     if (
         not recorded_merge_base
@@ -1491,20 +1303,23 @@ def _allowed_base_drift(
         payload["equivalent_reviewed_head"] = current_head_value
         return payload
     parent_head = _first_parent(review_root, current_head_value)
-    if not parent_head:
-        return payload
-    parent_drift = merge_base_drift_scope(
-        review_cwd=review_root,
-        recorded_merge_base=recorded_merge_base,
-        current_merge_base=current_merge_base,
-        reviewed_head=reviewed_head,
-        current_head=parent_head,
-        include_interaction=False,
-    )
-    if not list(parent_drift.get("overlapping_paths") or []) and bool(
-        parent_drift.get("patch_equivalent")
-    ):
-        payload["equivalent_reviewed_head"] = parent_head
+    while parent_head and parent_head != current_merge_base:
+        if not is_ancestor(review_root, current_merge_base, parent_head):
+            break
+        parent_drift = merge_base_drift_scope(
+            review_cwd=review_root,
+            recorded_merge_base=recorded_merge_base,
+            current_merge_base=current_merge_base,
+            reviewed_head=reviewed_head,
+            current_head=parent_head,
+            include_interaction=False,
+        )
+        if not parent_drift.get("overlapping_paths") and parent_drift.get("patch_equivalent"):
+            payload["equivalent_reviewed_head"] = parent_head
+            break
+        if not search_fix_ancestors:
+            break
+        parent_head = _first_parent(review_root, parent_head)
     return payload
 
 
@@ -1516,7 +1331,7 @@ def _first_parent(review_root: Path, head: str) -> str | None:
 
 
 def _current_cycle_identity_if_compatible(
-    state: dict[str, Any],
+    state: dict[str, Any], *, search_fix_ancestors: bool = False,
 ) -> dict[str, Any] | None:
     identity = dict(state.get("identity") or {})
     cwd = str(identity.get("cwd") or "").strip()
@@ -1545,11 +1360,12 @@ def _current_cycle_identity_if_compatible(
                 current_merge_base=current_merge_base,
                 reviewed_head=reviewed_head,
                 current_head_value=head,
+                search_fix_ancestors=search_fix_ancestors,
             )
             if base_drift is None:
                 return None
             if (
-                state.get("stage") in {STAGE_DECISION_PENDING, STAGE_FIX_PENDING}
+                state.get("stage") in {STAGE_DECISION_PENDING, *conversation.STAGES}
                 and not str(base_drift.get("equivalent_reviewed_head") or "").strip()
             ):
                 return None
@@ -1557,35 +1373,6 @@ def _current_cycle_identity_if_compatible(
             "head": head,
             "merge_base": current_merge_base,
             "base_drift": base_drift,
-        }
-    except AttributeError, OSError, ValueError:
-        return None
-
-
-def _fix_pending_head_change_identity_if_compatible(
-    state: dict[str, Any],
-) -> dict[str, Any] | None:
-    active = dict(state.get("active_findings") or {})
-    reviewed_head = str(active.get("reviewed_head") or "").strip()
-    identity = dict(state.get("identity") or {})
-    cwd = str(identity.get("cwd") or "").strip()
-    base = str(identity.get("base") or "").strip()
-    if not reviewed_head or not cwd or not base:
-        return None
-    try:
-        review_root = cwd_path_from_normalized(cwd)
-        expected_branch = _normalized_branch(str(identity.get("branch") or ""))
-        if _normalized_branch(current_branch(review_root)) != expected_branch:
-            return None
-        if has_worktree_changes(review_root):
-            return None
-        head = current_head(review_root)
-        if head == reviewed_head:
-            return None
-        return {
-            "head": head,
-            "merge_base": merge_base(review_root, base, head),
-            "base_drift": None,
         }
     except AttributeError, OSError, ValueError:
         return None
@@ -1609,394 +1396,6 @@ def _is_material_fix_head(
     head_tree = _reviewed_tree(state, head)
     reviewed_tree = _reviewed_tree(state, reviewed_head)
     return not head_tree or not reviewed_tree or head_tree != reviewed_tree
-
-
-def _apply_decision_to_ready_state(
-    state: dict[str, Any],
-    decision: str,
-    *,
-    state_dir: Path,
-    require_grade: bool = True,
-) -> dict[str, Any]:
-    if state.get("stage") != STAGE_DECISION_PENDING:
-        raise ValueError(NO_DECISION_PENDING_MESSAGE)
-    round_id, lane = _pending_decision(state)
-    if require_grade and _pending_grade_payload(state, state_dir=state_dir) is not None:
-        raise ValueError(
-            "grade the arena round before recording a clean/findings decision"
-        )
-    round_payload = _round_by_id(state, round_id)
-    blocked_slots = _round_blocked_slots(
-        _load_output_round_payload(state_dir, round_payload)
-    ) or _round_blocked_slots(round_payload)
-    if bool(round_payload.get("review_blocked")) or blocked_slots:
-        slot_text = (
-            f" Blocked slots: {', '.join(blocked_slots)}." if blocked_slots else ""
-        )
-        raise ValueError(
-            f"cannot record a {decision} decision for blocked review round {round_id}.{slot_text} "
-            "Rerun or recover the review round before recording a decision."
-        )
-    reviewed_head = str(round_payload.get("reviewed_head") or "").strip() or None
-    if lane == "base-interaction" and decision == DECISION_CLEAN:
-        check = dict(state["base_interaction_pending"])
-        next_state = deepcopy(state)
-        next_state["base_interaction_receipt"] = {
-            "binding": check["binding"],
-            "status": "checked",
-            "round_id": round_id,
-            "output_refs": round_payload.get("output_refs", []),
-        }
-        next_state["stage"] = check["stage"]
-        next_state["pending_action"] = check["pending_action"]
-        next_state["review_heads"] = check["review_heads"]
-        next_state["decisions"].append(
-            {"round_id": round_id, "lane": lane, "command": decision}
-        )
-        next_state.pop("base_interaction_pending", None)
-        return next_state
-    if decision == DECISION_CLEAN:
-        if lane == FOLLOWUP_LANE:
-            next_state = record_followup_clean(
-                state, round_id=round_id, reviewed_head=reviewed_head
-            )
-        else:
-            next_state = record_clean_decision(
-                state, round_id=round_id, lane=lane, reviewed_head=reviewed_head
-            )
-        head = str(dict(state.get("identity") or {}).get("head") or "")
-        if (
-            reviewed_head
-            and head
-            and head != reviewed_head
-            and (
-                not _is_material_fix_head(state, head=head, reviewed_head=reviewed_head)
-                or _test_docs_only_interdiff(state, reviewed_head, head)
-            )
-        ):
-            next_state["review_heads"]["last_reviewed_head"] = head
-            next_state["validation"].update(
-                dict.fromkeys(("focused", "full_suite", "ci"), "unknown")
-            )
-        return next_state
-    if decision == DECISION_FINDINGS:
-        reviewed_tree = _reviewed_tree(state, reviewed_head)
-        if lane == "base-interaction":
-            check = state["base_interaction_pending"]
-            next_state = _with_fix_action(record_findings_decision(
-                state, round_id=round_id, lane=lane, reviewed_head=reviewed_head,
-                reviewed_tree=reviewed_tree))
-            next_state["review_heads"] = deepcopy(check["review_heads"])
-            next_state["identity"].update(head=check["binding"]["head"], merge_base=check["binding"]["base"])
-            next_state.pop("base_interaction_pending", None)
-            return next_state
-        if lane == FOLLOWUP_LANE:
-            return _with_fix_action(
-                record_followup_findings(
-                    state,
-                    round_id=round_id,
-                    reviewed_head=reviewed_head,
-                    reviewed_tree=reviewed_tree,
-                )
-            )
-        next_state = _with_fix_action(
-            record_findings_decision(
-                state,
-                round_id=round_id,
-                lane=lane,
-                reviewed_head=reviewed_head,
-                reviewed_tree=reviewed_tree,
-            )
-        )
-        return next_state
-    raise ValueError(f"unsupported decision: {decision}")
-
-
-def _auto_record_pending_decision_fix(
-    state: dict[str, Any],
-    *,
-    current_head_value: str,
-    state_dir: Path,
-) -> dict[str, Any]:
-    round_id, lane = _pending_decision(state)
-    round_payload = _round_by_id(state, round_id)
-    if (
-        bool(round_payload.get("review_blocked"))
-        or _round_blocked_slots(round_payload)
-        or _round_blocked_slots(_load_output_round_payload(state_dir, round_payload))
-    ):
-        return state
-    reviewed_head = str(round_payload.get("reviewed_head") or "").strip()
-    if not reviewed_head or reviewed_head == current_head_value:
-        return state
-    if (
-        _auto_decision_command(state, state_dir=state_dir) == DECISION_FINDINGS
-    ):
-        return state
-    if _stored_clean_review(_load_output_round_payload(state_dir, round_payload)):
-        if not _is_material_fix_head(
-            state, head=current_head_value, reviewed_head=reviewed_head
-        ) or _test_docs_only_interdiff(state, reviewed_head, current_head_value):
-            return state
-        clean = _apply_decision_to_ready_state(
-            state, DECISION_CLEAN, state_dir=state_dir, require_grade=False
-        )
-        clean["validation"].update(
-            dict.fromkeys(("focused", "full_suite", "ci"), "unknown")
-        )
-        if clean["stage"] in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
-            return mark_latest_profile_step_rerun_needed(clean, head=current_head_value)
-        return clean
-    findings = _apply_decision_to_ready_state(
-        state, DECISION_FINDINGS, state_dir=state_dir, require_grade=False
-    )
-    findings["decisions"][-1]["source"] = "head-change-inference"
-    return mark_fix_detected(findings, head=current_head_value)
-
-
-def _stored_clean_review(payload: dict[str, Any]) -> bool:
-    runs = payload.get("runs") or []
-    if not runs or payload.get("review_blocked") or _round_blocked_slots(payload):
-        return False
-    for run in runs:
-        output = str(run.get("reviewer_output") or "").strip()
-        command = str(
-            run.get("terminal_command") or terminal_review_command(output) or ""
-        )
-        if (
-            str(run.get("review_status") or run.get("status")) != "completed"
-            or command == DECISION_FINDINGS
-            or not (
-                command == DECISION_CLEAN or output.lower().startswith("no findings.")
-            )
-            or re.search(
-                r"\[P[0-3]\]|(?:full )?review comments?:|review (?:result|decision):\s*findings",
-                output,
-                re.I,
-            )
-        ):
-            return False
-    return True
-
-
-def _test_docs_only_interdiff(
-    state: dict[str, Any], reviewed_head: str, head: str
-) -> bool:
-    cwd = str(dict(state.get("identity") or {}).get("cwd") or "")
-    if not cwd:
-        return False
-    result = subprocess.run(
-        ["git", "diff", "--raw", "-z", "--no-renames", reviewed_head, head],
-        cwd=cwd_path_from_normalized(cwd),
-        capture_output=True,
-        check=False,
-    )
-    diff = result.stdout.decode("utf-8").rstrip("\0").split("\0")
-    if result.returncode or not diff or len(diff) % 2:
-        return False
-    for header, name in zip(diff[::2], diff[1::2]):
-        path = Path(name)
-        test_or_doc = (
-            "tests" in path.parts
-            and path.suffix == ".py"
-            or "docs" in path.parts
-            and path.suffix in {".md", ".rst"}
-        )
-        if not test_or_doc or any(
-            mode not in {"000000", "100644", "100755"}
-            for mode in header.lstrip(":").split()[:2]
-        ):
-            return False
-    return True
-
-
-def _correct_inferred_clean_decision(
-    state: dict[str, Any], *, state_dir: Path, reason: str
-) -> dict[str, Any]:
-    review_root, _, _, head, merge_base_head = _current_restart_identity(
-        state, require_exact=False
-    )
-    if merge_base_head != state["identity"]["merge_base"]:
-        raise ValueError("correction requires the unchanged review merge-base")
-    corrections = state.get("decision_corrections") or []
-    if (
-        corrections
-        and corrections[-1]["head"] == head
-        and not state.get("active_findings")
-        and state.get("stage") in {STAGE_CREATED, STAGE_REVIEW_GREEN}
-        and (state.get("rounds") or [{}])[-1].get("round_id")
-        == corrections[-1]["round_id"]
-    ):
-        return state
-    active = dict(state.get("active_findings") or {})
-    round_record = _round_by_id(state, str(active.get("round_id") or ""))
-    payload = _load_output_round_payload(state_dir, round_record)
-    reviewed_head = str(active.get("reviewed_head") or "")
-    if (
-        not _stored_clean_review(payload)
-        or round_record.get("review_blocked")
-        or _round_blocked_slots(round_record)
-        or _pending_grade_payload(state, state_dir=state_dir) is not None
-        or dict(payload.get("review_scope") or {}).get("reviewed_head") != reviewed_head
-        or not is_ancestor(review_root, reviewed_head, head)
-    ):
-        raise ValueError(
-            "correction requires a completed stored clean review and its test/docs-only descendant"
-        )
-    decision = (state.get("decisions") or [{}])[-1]
-    if decision.get("source") not in {None, "head-change-inference"}:
-        raise ValueError("correction cannot replace a caller findings decision")
-    for record in state.get("rounds") or []:
-        if round_has_live_reviewer_process(
-            _load_output_round_payload(state_dir, record)
-        ):
-            raise ValueError("cannot correct while a reviewer is running")
-    source_round_id = str(round_record.get("source_round_id") or "")
-    for _, candidate in _followup_rounds(
-        state, source_round_id, state_dirs=[_orchestrator_review_state_dir(state_dir)]
-    ):
-        if round_has_live_reviewer_process(candidate):
-            raise ValueError("cannot correct while a follow-up reviewer is running")
-    if not _test_docs_only_interdiff(state, reviewed_head, head):
-        raise ValueError("correction requires committed test/docs-only changes")
-    digest = sha256(
-        "\n\n".join(
-            str(run.get("reviewer_output") or "") for run in payload["runs"]
-        ).encode()
-    ).hexdigest()
-    next_state = _with_current_identity(
-        state, head=head, merge_base_head=merge_base_head
-    )
-    return correct_inferred_followup_decision(
-        next_state, head=head, reason=reason, verdict_digest=digest
-    )
-
-
-def _auto_record_structured_decision(
-    state: dict[str, Any], *, state_dir: Path
-) -> dict[str, Any]:
-    command = _auto_decision_command(state, state_dir=state_dir)
-    # Findings require caller classification, including after arena grading.
-    if command is None or command == DECISION_FINDINGS:
-        return state
-    next_state = _apply_decision_to_ready_state(state, command, state_dir=state_dir)
-    next_state["decisions"][-1]["source"] = "automatic"
-    return next_state
-
-
-def _record_caller_disagreement(
-    state: dict[str, Any], *, state_dir: Path, reason: str
-) -> dict[str, Any]:
-    if state.get("stage") == STAGE_DECISION_PENDING:
-        return _record_pending_caller_disposition(state, state_dir=state_dir, reason=reason)
-    _, _, _, head, _ = _current_restart_identity(state)
-    dispositions = state.get("finding_dispositions") or []
-    round_record = (state.get("rounds") or [{}])[-1]
-    if (
-        dispositions
-        and not state.get("active_findings")
-        and dispositions[-1]["reviewed_head"] == head
-        and dispositions[-1]["round_id"] == round_record.get("round_id")
-        and state.get("stage") in {STAGE_CREATED, STAGE_REVIEW_GREEN}
-    ):
-        return state
-    active = dict(state.get("active_findings") or {})
-    payload = _load_output_round_payload(state_dir, round_record)
-    accepted_heads = dict(state.get("convergence") or {}).get(
-        "accepted_findings_heads"
-    ) or [{}]
-    if (
-        state.get("schema_version") != 1
-        or active.get("round_id") != round_record.get("round_id")
-        or active.get("reviewed_head") != head
-        or accepted_heads[-1].get("tree") != _reviewed_tree(state, head)
-        or dict(payload.get("review_scope") or {}).get("reviewed_head") != head
-        or str(payload.get("status") or "") != "completed"
-        or _round_terminal_command(payload) != DECISION_FINDINGS
-        or round_record.get("review_blocked")
-        or payload.get("review_blocked")
-        or _round_blocked_slots(round_record)
-        or _round_blocked_slots(payload)
-        or _pending_grade_payload(state, state_dir=state_dir) is not None
-        or bool(round_record.get("grading_required"))
-        and bool(round_record.get("arena_round") or payload.get("arena_round"))
-        and round_needs_caller_grade(payload)
-        or not payload.get("runs")
-        or any(
-            str(run.get("review_status") or run.get("status") or "") != "completed"
-            or not str(run.get("reviewer_output") or "").strip()
-            for run in payload.get("runs") or []
-        )
-    ):
-        raise ValueError(
-            "caller disagreement requires the latest completed structured findings review at the exact clean head"
-        )
-    source_round_id = str(
-        round_record.get("source_round_id") or active.get("round_id") or ""
-    )
-    for record in state.get("rounds") or []:
-        if round_has_live_reviewer_process(
-            _load_output_round_payload(state_dir, record)
-        ):
-            raise ValueError("cannot reject findings while a reviewer is running")
-    for round_id, candidate in _followup_rounds(
-        state,
-        source_round_id,
-        state_dirs=_round_state_dir_candidates(state_dir, round_record),
-    ):
-        if round_has_live_reviewer_process(candidate):
-            raise ValueError(
-                "cannot reject findings while a follow-up reviewer is running"
-            )
-        if candidate.get("status") in {"completed", "running"} and not _round_by_id(
-            state, round_id
-        ):
-            raise ValueError(
-                "cannot reject findings before inspecting the unconsumed follow-up review"
-            )
-    digest = sha256(
-        "\n\n".join(str(run["reviewer_output"]) for run in payload["runs"]).encode()
-    ).hexdigest()
-    return reject_automatic_findings(state, reason=reason, verdict_digest=digest)
-
-
-def _record_pending_caller_disposition(
-    state: dict[str, Any], *, state_dir: Path, reason: str
-) -> dict[str, Any]:
-    """Classify completed findings before accepting a convergence head."""
-    identity = _current_cycle_identity_if_compatible(state)
-    round_id, _ = _pending_decision(state)
-    record = _round_by_id(state, round_id)
-    payload = _load_output_round_payload(state_dir, record)
-    reviewed_head = str(record.get("reviewed_head") or "")
-    if (
-        not identity
-        or not reviewed_head
-        or _auto_decision_command(state, state_dir=state_dir) != DECISION_FINDINGS
-        or dict(payload.get("review_scope") or {}).get("reviewed_head") != reviewed_head
-        or not payload.get("runs")
-        or any(
-            str(run.get("review_status") or run.get("status") or "") != "completed"
-            or not str(run.get("reviewer_output") or "").strip()
-            for run in payload["runs"]
-        )
-        or any(round_has_live_reviewer_process(_load_output_round_payload(state_dir, item))
-               for item in state.get("rounds") or [])
-    ):
-        raise ValueError("caller disposition requires completed structured findings on the clean review branch")
-    head = identity["head"]
-    if head != reviewed_head and not (
-        is_ancestor(cwd_path_from_normalized(state["identity"]["cwd"]), reviewed_head, head)
-        and _test_docs_only_interdiff(state, reviewed_head, head)
-    ):
-        raise ValueError("caller disposition requires the reviewed head or a test/docs-only descendant")
-    current = _with_current_identity(state, head=head, merge_base_head=identity["merge_base"])
-    result = _apply_decision_to_ready_state(current, DECISION_CLEAN, state_dir=state_dir)
-    result["decisions"][-1].update(
-        source="caller", reason=reason, head=head,
-        verdict_digest=sha256("\n\n".join(str(run["reviewer_output"]) for run in payload["runs"]).encode()).hexdigest(),
-    )
-    return result
 
 
 def _resume_progress(
@@ -2036,40 +1435,6 @@ def _resume_progress(
                 return mark_deslop_closed(state, fixes_applied=True)
             return state
         return state
-    if stage in {STAGE_CREATED, STAGE_FOLLOWUP_PENDING}:
-        return state
-    if stage == STAGE_DECISION_PENDING:
-        if (
-            state_dir is not None
-            and _pending_grade_payload(state, state_dir=state_dir) is not None
-        ):
-            return state
-        try:
-            identity = _current_cycle_identity_if_compatible(state)
-        except OSError, ValueError:
-            return state
-        if identity:
-            head = str(identity.get("head") or "").strip()
-            base_drift = (
-                identity.get("base_drift")
-                if isinstance(identity.get("base_drift"), dict)
-                else None
-            )
-            state = _with_current_identity(
-                state,
-                head=head,
-                merge_base_head=str(identity.get("merge_base") or "").strip(),
-                base_drift=base_drift,
-            )
-            state = _with_equivalent_base_drift_review_head(state, base_drift)
-            if state_dir is None:
-                return state
-            if bool(dict(base_drift or {}).get("patch_equivalent")):
-                return state
-            return _auto_record_pending_decision_fix(
-                state, current_head_value=head, state_dir=state_dir
-            )
-        return state
     if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         from review_suite_core.patch_identity import acceptance, record_acceptance
         live = _current_cycle_identity_if_compatible(state)
@@ -2105,45 +1470,20 @@ def _resume_progress(
         next_state = _with_equivalent_base_drift_review_head(next_state, base_drift)
         from review_suite_core.patch_identity import reviewed_receipt
         next_state["patch_delta"] = reviewed_receipt(state)
+        next_state["conversation_rounds"] = 0
         next_state["github_review"] = {"status": "unknown"}
         return mark_latest_profile_step_rerun_needed(next_state, head=head)
-    if stage != STAGE_FIX_PENDING:
-        return state
-
-    active = dict(state.get("active_findings") or {})
-    reviewed_head = str(active.get("reviewed_head") or "").strip()
-    try:
+    if stage == STAGE_GITHUB_FIX_PENDING:
         identity = _current_cycle_identity_if_compatible(state)
-    except OSError, ValueError:
-        identity = None
-    if not identity:
-        identity = _fix_pending_head_change_identity_if_compatible(state)
-    head = ""
-    if identity:
-        head = str(identity.get("head") or "").strip()
-        base_drift = (
-            identity.get("base_drift")
-            if isinstance(identity.get("base_drift"), dict)
-            else None
-        )
-        state = _with_current_identity(
-            state,
-            head=head,
-            merge_base_head=str(identity.get("merge_base") or "").strip(),
-            base_drift=base_drift,
-        )
-        state = _with_equivalent_base_drift_review_head(state, base_drift)
-    base_drift = dict(base_drift or {}) if identity else {}
-    active = dict(state.get("active_findings") or {})
-    reviewed_head = str(active.get("reviewed_head") or "").strip()
-    if (
-        head
-        and reviewed_head
-        and _is_material_fix_head(state, head=head, reviewed_head=reviewed_head)
-        and not bool(base_drift.get("patch_equivalent"))
-    ):
-        return mark_fix_detected(state, head=head)
-    return _with_fix_action(state)
+        reviewed_head = state["github_review"]["reviewed_head"]
+        if identity and _is_material_fix_head(state, head=identity["head"], reviewed_head=reviewed_head):
+            from review_suite_core.patch_identity import reviewed_receipt
+            delta = reviewed_receipt(state)
+            state = _bind_live_head(state, identity)
+            state["patch_delta"] = delta
+            state["conversation_rounds"] = 0
+            return mark_latest_profile_step_rerun_needed(state, head=identity["head"])
+    return state
 
 
 def _apply_profile_resolution(state: dict[str, Any], resolution: Any) -> dict[str, Any]:
@@ -2172,10 +1512,6 @@ def _apply_profile_resolution(state: dict[str, Any], resolution: Any) -> dict[st
                 "service_tier": step.service_tier,
             }
         )
-        if step.rerun_on_findings:
-            payload["rerun_on_findings"] = True
-        if step.max_review_rounds is not None:
-            payload["max_review_rounds"] = step.max_review_rounds
         return payload
 
     state["review_plan"] = {
@@ -2236,14 +1572,6 @@ def _cycle_cli_skips_deslop(state: dict[str, Any]) -> bool:
     return source == "cli"
 
 
-def _deslop_is_done_or_skipped(state: dict[str, Any]) -> bool:
-    deslop = dict(state.get("deslop") or {})
-    status = str(deslop.get("status") or "").strip()
-    return status == DESLOP_STATUS_DONE or (
-        not bool(deslop.get("tracked")) and status == DESLOP_STATUS_SKIPPED
-    )
-
-
 def _green_cycle_needs_current_head_signoff(
     state: dict[str, Any], *, head: str
 ) -> bool:
@@ -2259,7 +1587,7 @@ def _green_cycle_needs_current_head_signoff(
 
 
 def _continuation_head_match_kind(
-    state: dict[str, Any], *, review_root: Path, head: str
+    state: dict[str, Any], *, head: str
 ) -> str | None:
     identity = dict(state.get("identity") or {})
     recorded_head = str(identity.get("head") or "").strip()
@@ -2268,27 +1596,12 @@ def _continuation_head_match_kind(
     if recorded_head == head:
         return "exact"
     stage = str(state.get("stage") or "")
-    if stage == STAGE_CREATED:
-        if dict(state.get("deslop") or {}).get("status") in {
-            DESLOP_STATUS_DONE,
-            DESLOP_STATUS_CLOSED,
-        }:
-            return "changed"
-        if not _deslop_is_done_or_skipped(state):
-            return None
-        try:
-            if is_ancestor(review_root, recorded_head, head) or is_ancestor(
-                review_root, head, recorded_head
-            ):
-                return None
-            return "amended"
-        except ValueError:
-            return None
+    if stage == STAGE_CREATED and state.get("rounds"):
+        return "changed"
     if stage in {
         STAGE_DECISION_PENDING,
-        STAGE_FIX_PENDING,
-        STAGE_FOLLOWUP_PENDING,
-        "decision-required",
+        STAGE_GITHUB_FIX_PENDING,
+        *conversation.STAGES,
     }:
         return "changed"
     if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
@@ -2359,13 +1672,13 @@ def _compatible_continuation_cycle(
             ):
                 continue
             if (
-                state_stage in {STAGE_DECISION_PENDING, STAGE_FIX_PENDING}
+                state_stage in {STAGE_DECISION_PENDING, *conversation.STAGES}
                 and not str(base_drift.get("equivalent_reviewed_head") or "").strip()
             ):
                 continue
         mode = dict(state.get("mode") or {})
         state_mode = str(mode.get("effective") or mode.get("requested") or "").strip()
-        decision_pending = state_stage == "decision-required"
+        decision_pending = state_stage == "convergence_pause"
         if state_mode != effective_mode and not decision_pending:
             continue
         state_arena_enabled = any(
@@ -2377,7 +1690,7 @@ def _compatible_continuation_cycle(
         if _cycle_cli_skips_deslop(state) != bool(skip_deslop) and not decision_pending:
             continue
         match_kind = _continuation_head_match_kind(
-            state, review_root=review_root, head=head
+            state, head=head
         )
         if match_kind is None:
             continue
@@ -2397,30 +1710,9 @@ def _compatible_continuation_cycle(
             "multiple active review cycles match this repo/base/branch/merge-base; "
             f"rerun with --id for one of: {', '.join(public_ids)}"
         )
-    selected_base_drift = selected_candidates[0][3]
     selected_state = selected_candidates[0][2]
     _reject_review_brief_replacement(selected_state, review_brief)
-    if selected_state.get("stage") == STAGE_CREATED and dict(
-        selected_state.get("deslop") or {}
-    ).get("status") in {DESLOP_STATUS_DONE, DESLOP_STATUS_CLOSED}:
-        return _resume_progress(selected_state, state_dir=state_dir)
-    resumed = _with_current_identity(
-        selected_state,
-        head=head,
-        merge_base_head=merge_base_head,
-        base_drift=selected_base_drift,
-    )
-    if str(resumed.get("stage") or "") in {
-        STAGE_REVIEW_GREEN,
-        STAGE_LOCAL_GREEN_HANDOFF,
-    }:
-        from review_suite_core.patch_identity import acceptance
-        if acceptance(selected_state, head):
-            return _resume_progress(selected_state, state_dir=state_dir)
-        if bool(dict(selected_base_drift or {}).get("patch_equivalent")):
-            return _with_equivalent_base_drift_review_head(resumed, selected_base_drift)
-        return mark_latest_profile_step_rerun_needed(resumed, head=head)
-    return resumed
+    return selected_state
 
 
 def _requested_model_override(args: argparse.Namespace) -> dict[str, str]:
@@ -2705,12 +1997,15 @@ def _create_successor_cycle(
     )
     if not require_exact_identity:
         _check_link_identity(state, replacement)
+        if kind == "review-brief-restart" and _current_mode(replacement) != current_mode:
+            raise ValueError(f"successor review must have the same mode as the source review ({current_mode})")
     existing = load_cycle_by_key(state_dir, str(replacement["cycle_key"]))
     if existing is not None:
         if existing.get("review_brief") != review_brief:
             raise ValueError("review cycle already has a different successor brief")
         return _copy_runtime_options(existing, state), True
     replacement = _copy_runtime_options(replacement, state)
+    replacement["comments"] = comments.carry_forward_decisions(state.get("comments") or comments.new_ledger())
     if arena_disabled:
         replacement["arena_disabled"] = (
             "cli" if state.get("arena_disabled") == "cli" else "repository"
@@ -2757,6 +2052,11 @@ def _reserve_successor_cycle(
         source=superseding_cycle(state, mode=target_mode, reason=reason, kind=kind),
         successor=replacement,
     )
+    if state.get("schema_version") == ORCHESTRATOR_STATE_SCHEMA_VERSION:
+        root = cwd_path_from_normalized(state["identity"]["cwd"])
+        for record in state["rounds"]:
+            if record.get("round_state_dir"):
+                conversation.close_sessions(state, root, record, all_slots=True)
     return saved_replacement
 
 
@@ -2765,34 +2065,11 @@ def _resume_reserved_successor(
 ) -> dict[str, Any]:
     if state.get("stage") not in {STAGE_CREATED, STAGE_RUNNING}:
         return state
-    cycle_key = str(state.get("cycle_key") or "").strip()
-    try:
-        with orchestrator_store_lock(
-            state_dir=state_dir,
-            name=f"successor-{cycle_key}",
-            timeout_seconds=1,
-        ):
-            current = load_cycle_by_key(state_dir, cycle_key) or state
-            if current.get("stage") not in {STAGE_CREATED, STAGE_RUNNING}:
-                return current
-            advanced = _advance_without_decision(current, state_dir=state_dir)
-            return save_cycle(state_dir, advanced)
-    except TimeoutError:
-        raise SuccessorAdvanceBusyError(
-            load_cycle_by_key(state_dir, cycle_key) or state
-        ) from None
+    with _lock_cycle(state_dir, state) as current:
+        if current.get("stage") not in {STAGE_CREATED, STAGE_RUNNING}:
+            return current
+        return save_cycle(state_dir, _advance_without_decision(current, state_dir=state_dir))
 
-
-def _is_successor_cycle(state: dict[str, Any]) -> bool:
-    restart = dict(state.get("restart") or {})
-    return bool(str(restart.get("token") or "").strip())
-
-
-def _successor_needs_locked_resume(state: dict[str, Any]) -> bool:
-    return _is_successor_cycle(state) and state.get("stage") in {
-        STAGE_CREATED,
-        STAGE_RUNNING,
-    }
 
 
 def _restart_cycle(
@@ -2805,7 +2082,7 @@ def _restart_cycle(
         target_mode=target_mode,
         reason=reason,
         kind="mode-restart",
-        require_exact_identity=True,
+        require_exact_identity=state.get("stage") not in conversation.STAGES and "comments" in state,
         review_brief=state.get("review_brief"),
     )
 
@@ -2824,13 +2101,8 @@ def _lock_brief_source(
 ) -> Iterator[dict[str, Any]]:
     cycle_key = state["cycle_key"]
     try:
-        with (
-            orchestrator_store_lock(
-                state_dir=state_dir, name=f"followup-{cycle_key}", timeout_seconds=1,
-            ),
-            orchestrator_store_lock(
-                state_dir=state_dir, name=f"cleanup-{cycle_key}", timeout_seconds=1,
-            ),
+        with orchestrator_store_lock(
+            state_dir=state_dir, name=f"cleanup-{cycle_key}", timeout_seconds=1,
         ):
             current = load_cycle_by_key(state_dir, cycle_key) or state
             yield _copy_runtime_options(current, state)
@@ -2840,71 +2112,34 @@ def _lock_brief_source(
         ) from exc
 
 
-def _check_replan_reviewers(state: dict[str, Any], *, state_dir: Path) -> None:
-    active = dict(state.get("active_findings") or {})
-    if not active and any(
-        round_has_live_reviewer_process(_load_output_round_payload(state_dir, item))
-        for item in state.get("rounds") or []
-    ):
-        raise ValueError("cannot replan while a reviewer is running")
-    for _, payload in _followup_rounds(
-        state,
-        active.get("round_id"),
-        state_dirs=[_orchestrator_review_state_dir(state_dir)],
-    ):
-        if round_has_live_reviewer_process(payload):
-            raise ValueError(
-                "cannot replan while a follow-up reviewer is running; wait for it to finish or stop the owning review command"
-            )
-
-
 def _reserve_review_brief_restart(
     state: dict[str, Any],
     *,
     state_dir: Path,
     review_brief: str,
     reason: str,
-    contract_conflict: str | None = None,
 ) -> dict[str, Any]:
     if not review_brief.strip():
         raise ValueError("--restart-brief cannot be blank")
+    if state.get("stage") == "convergence_pause":
+        raise ValueError("Record a convergence decision before restarting the review brief")
+    if state.get("stage") in conversation.STAGES and comments.has_open_p1(state["comments"]):
+        raise ValueError("Resolve blocking findings or restart in a stricter mode before replacing the brief")
     current_brief = state.get("review_brief")
-    if review_brief == current_brief:
+    if review_brief == current_brief and state.get("schema_version") == ORCHESTRATOR_STATE_SCHEMA_VERSION:
         raise ValueError("--restart-brief must differ from the frozen review brief")
 
-    convergence = convergence_summary(state)
-    if contract_conflict or convergence_restart_decision(state):
-        replanned = (
-            record_contract_replan(state, conflict=contract_conflict)
-            if contract_conflict
-            else state
-        )
-        _check_replan_reviewers(state, state_dir=state_dir)
-        state = replanned
-    elif (
-        state.get("stage")
-        not in {
-            STAGE_CREATED,
-            STAGE_DECISION_PENDING,
-            STAGE_REVIEW_GREEN,
-            STAGE_LOCAL_GREEN_HANDOFF,
-        }
-        or state.get("active_findings") is not None
-        or convergence.get("status") != "ACTIVE"
-        or int(convergence.get("accepted_findings_heads") or 0) != 0
+    if state.get("stage") == STAGE_RUNNING and any(
+        round_has_live_reviewer_process(_load_output_round_payload(state_dir, record))
+        for record in state.get("rounds", [])
     ):
-        raise ValueError(
-            "cannot replace review brief at this checkpoint. Follow the current review action. "
-            "For an approved contract change, use --contract-conflict <dimension> with --reason "
-            "while awaiting a fix or follow-up, between steps after accepted findings, or after recording that conflict"
-        )
-
+        raise ValueError("Wait for or recover the running round before restarting")
     return _reserve_successor_cycle(
         state,
         state_dir=state_dir,
         target_mode=_current_mode(state),
         reason=reason,
-        kind="contract-replan" if contract_conflict else "review-brief-restart",
+        kind="review-brief-restart",
         require_exact_identity=False,
         review_brief=review_brief,
     )
@@ -2918,47 +2153,13 @@ def _check_link_worktree(source: dict[str, Any], successor: dict[str, Any]) -> N
             raise ValueError(f"successor review must have the same {field} as the source review")
 
 
-def _check_link_identity(source: dict[str, Any], successor: dict[str, Any]) -> str:
+def _check_link_identity(source: dict[str, Any], successor: dict[str, Any]) -> None:
     _check_link_worktree(source, successor)
-    mode = _current_mode(source)
-    if _current_mode(successor) != mode:
-        raise ValueError(f"successor review must have the same mode as the source review ({mode})")
-    brief = successor.get("review_brief")
-    if not brief or brief == source.get("review_brief"):
-        raise ValueError("successor review must have a different review brief")
     old, new = source["identity"], successor["identity"]
     review_root = cwd_path_from_normalized(old["cwd"])
     for field, label in (("head", "head"), ("merge_base", "merge-base")):
         if old[field] != new[field] and not is_ancestor(review_root, old[field], new[field]):
             raise ValueError(f"successor review {label} must descend from the source review {label}")
-    return mode
-
-
-def _link_existing_successor(args: argparse.Namespace) -> int:
-    allowed = {"id", "cd", "link_successor", "contract_conflict", "reason"}
-    if any(value not in (None, False) for key, value in vars(args).items() if key not in allowed):
-        raise ValueError("--link-successor cannot be combined with other review actions or creation flags")
-    if not args.id or not args.contract_conflict:
-        raise ValueError("--link-successor requires --id and --contract-conflict")
-    reason = _restart_reason(args, option="--link-successor")
-    successor_id = args.link_successor.strip()
-    if not successor_id or successor_id == args.id.strip():
-        raise ValueError("--link-successor requires a different review id")
-    state_dir, state = _load_cycle_and_state_dir(Path(default_state_dir()).resolve(strict=False), args.id)
-    _reject_id_creation_args(args, state)
-    with _lock_brief_source(state, state_dir=state_dir) as current:
-        if not existing_contract_link(current, successor_id=successor_id, conflict=args.contract_conflict):
-            replanned = record_contract_replan(current, conflict=args.contract_conflict)
-            _check_replan_reviewers(current, state_dir=state_dir)
-            successor = load_cycle_by_public_id(state_dir, successor_id)
-            mode = _check_link_identity(current, successor)
-            link_cycle_successor(
-                state_dir,
-                source=superseding_cycle(replanned, mode=mode, reason=reason, kind="contract-replan"),
-                successor=successor,
-            )
-    emit_toon({"status": "linked", "review": state["public_id"], "superseded_by": {"review": successor_id}})
-    return 0
 
 
 def _check_github_fallback(
@@ -3004,7 +2205,7 @@ def _check_github_fallback(
     terminal = chain[-1]
     _, _, _, head, _ = _current_restart_identity(terminal, require_exact=False)
     if (
-        terminal.get("active_findings")
+        terminal.get("stage") in conversation.STAGES
         or convergence_summary(terminal)["status"] != "ACTIVE"
         or any(
             not summary["done"] or summary.get("accepted_head") != head
@@ -3041,11 +2242,248 @@ def _link_github_fallback(args: argparse.Namespace) -> int:
     return 0
 
 
+@contextmanager
+def _lock_cycle(state_dir, state):
+    try:
+        with orchestrator_store_lock(
+            state_dir=state_dir, name=f"conversation-{state['cycle_key']}", timeout_seconds=1,
+        ):
+            yield load_cycle_by_key(state_dir, state["cycle_key"]) or state
+    except TimeoutError as exc:
+        raise ValueError("Review is busy. Wait for the active command to finish.") from exc
+
+
+def _require_current_cycle(state):
+    if successor := (state.get("superseded_by") or {}).get("review"):
+        raise ValueError(f"Review was superseded. Continue with {successor}.")
+    if state.get("schema_version") != ORCHESTRATOR_STATE_SCHEMA_VERSION:
+        raise ValueError("This review uses an older workflow. Start a linked review with --restart-brief or --restart-mode.")
+
+
+def _bind_live_head(state, identity):
+    old_head = state["identity"]["head"]
+    state = _with_current_identity(
+        state, head=identity["head"], merge_base_head=identity["merge_base"],
+        base_drift=identity.get("base_drift"),
+    )
+    if old_head != identity["head"] and state["validation"].get("head") != identity["head"]:
+        state["validation"].update(dict.fromkeys(("focused", "full_suite", "ci"), "unknown"))
+        state["validation"].pop("note", None)
+    return state
+
+
+def _finish_findings(state, record):
+    head = record.get("conversation_head") or record["reviewed_head"]
+    if record["lane"] == "base-interaction":
+        check = state.pop("base_interaction_pending")
+        if head != check["binding"]["head"]:
+            from review_suite_core.patch_identity import reviewed_receipt
+            state["patch_delta"] = reviewed_receipt(state)
+            state["conversation_rounds"] = 0
+            return mark_latest_profile_step_rerun_needed(state, head=head)
+        state["base_interaction_receipt"] = {
+            "binding": check["binding"], "status": "checked", "round_id": record["round_id"],
+        }
+        state.update(stage=check["stage"], pending_action=check["pending_action"], review_heads=check["review_heads"])
+        record.update(status="decided", command="clean")
+        return state
+    clean = record_clean_decision(state, round_id=record["round_id"], lane=record["lane"], reviewed_head=head)
+    reviewed_base = record["reviewed_base"]
+    if head == record["reviewed_head"] and reviewed_base != clean["identity"]["merge_base"]:
+        from review_suite_core.patch_identity import reviewed_receipt
+        clean["review_patch"] = reviewed_receipt({
+            **clean, "identity": {**clean["identity"], "merge_base": reviewed_base},
+        })
+    return clean
+
+
+def _collect_findings(state, *, state_dir, persist=True):
+    record = conversation.current_round(state)
+    if record["lane"] != "base-interaction":
+        recovery = _blocked_decision_recovery_state(state, state_dir=state_dir)
+        if recovery is not state:
+            return recovery
+    elif record.get("review_blocked"):
+        return state
+    if _pending_grade_payload(state, state_dir=state_dir) is not None:
+        return state
+    payload = conversation.read_round(record)
+    if payload.get("status") != "completed":
+        return state
+    scope = payload["review_scope"]
+    state = _bind_live_head(state, {"head": scope["reviewed_head"], "merge_base": scope["merge_base"]})
+    if record["lane"] != "base-interaction":
+        state.pop("patch_delta", None)
+    record = conversation.current_round(state)
+    record["reviewed_base"] = scope["merge_base"]
+    conversation.add_receipts(state, record, payload)
+    if conversation.round_items(state, record):
+        if record["lane"] != "base-interaction":
+            state["validation"]["review_green"] = "unknown"
+        state["stage"] = "awaiting_reply"
+    else:
+        state = _finish_findings(state, record)
+    if persist:
+        state = save_cycle(state_dir, state)
+        conversation.close_sessions(state, cwd_path_from_normalized(state["identity"]["cwd"]), record)
+    return state
+
+
+def _advance_conversation(state, *, state_dir):
+    record = conversation.current_round(state)
+    items = conversation.round_items(state, record)
+    open_items = [item for item in items if item["status"] not in comments.CLOSED]
+    if any(item["status"] in comments.PENDING for item in open_items):
+        return state
+    live = _current_cycle_identity_if_compatible(state)
+    if not live or (live["head"], live["merge_base"]) != (state["identity"]["head"], state["identity"]["merge_base"]):
+        raise ValueError("Restore the clean recorded review head and base before continuing")
+    root = cwd_path_from_normalized(state["identity"]["cwd"])
+    fresh = False
+    if open_items and not conversation.cap_reached(state):
+        fresh = comments.has_accepted_p1_fix(state["comments"], round_id=record["round_id"])
+        if fresh:
+            convergence = state["convergence"]
+            heads = convergence["accepted_findings_heads"]
+            if not heads or heads[-1]["head"] != live["head"]:
+                heads.append({"head": live["head"]})
+                if len(heads) >= (4 if convergence.get("continue_used") else 3):
+                    convergence.update(status="DECISION_REQUIRED", reason="budget_exhausted", decision=None)
+                    state["stage"] = "convergence_pause"
+                    return state
+            comments.supersede_round(state["comments"], round_id=record["round_id"])
+            record.update(status="decided", command="findings")
+            if record["lane"] == "base-interaction":
+                record["conversation_head"] = live["head"]
+                state = _finish_findings(state, record)
+            else:
+                queue_fresh_round(state, record)
+        else:
+            state["conversation_rounds"] = state.get("conversation_rounds", 0) + 1
+            state["stage"] = "confirming"
+            state = save_cycle(state_dir, state)
+            record = conversation.current_round(state)
+            conversation.resume_sessions(
+                state, root, record, state_dir=state_dir, head=live["head"], equivalent_head=record.get("equivalent_reviewed_head"),
+            )
+            if record.get("equivalent_reviewed_head") == live["head"]:
+                record["conversation_head"] = record["reviewed_head"]
+            refresh_git_reads()
+            if _current_cycle_identity_if_compatible(state) != live:
+                raise ValueError("Review branch changed while reviewers were running")
+    elif conversation.cap_reached(state):
+        conversation.update_stage(state, record)
+        if any(
+            item["status"] == "superseded" and item["thread"][-1]["kind"] == "round_cap"
+            and item["thread"][-2]["kind"] == "fixed"
+            for item in items
+        ):
+            record["conversation_head"] = live["head"]
+    if not fresh and not comments.active_sessions(state["comments"], round_id=record["round_id"]):
+        state = _finish_findings(state, record)
+    state = save_cycle(state_dir, state)
+    conversation.close_sessions(state, root, record)
+    return state
+
+
+def _fast_cap_action(public_id, *, state_dir):
+    return {
+        "cmd": _review_command(public_id, "--restart-mode", "base", "--reason", "REASON", state_dir=state_dir),
+        "note": "Fast review used both rounds. Continue in base mode for unresolved findings.",
+    }
+
+
+def _findings_action(state, *, state_dir):
+    record = conversation.current_round(state)
+    items = conversation.round_items(state, record)
+    public_id = state["public_id"]
+    if state["stage"] == "deadlock":
+        return {"cmd": _findings_command(public_id, "list"), "note": "Send the deadlocked findings to the caller."}
+    if any(item["status"] in comments.PENDING for item in items):
+        return {"cmd": _findings_command(public_id, "list")}
+    if state["stage"] == "fast_cap":
+        return _fast_cap_action(public_id, state_dir=state_dir)
+    if state["stage"] == "confirming":
+        return {"note": "Wait for the reviewer confirmations. Continue this id if interrupted."}
+    return {"cmd": _review_command(public_id, state_dir=state_dir)}
+
+
+def _findings_command(public_id, action, *payload):
+    return format_command([sys.executable, str(_launcher_script_path()), "findings", action, "--id", public_id, *payload])
+
+
+def _findings_cli(argv):
+    parser = AxiArgumentParser(prog="review.py findings")
+    parser.add_argument("action", choices=("list", "reply"))
+    parser.add_argument("--id", required=True)
+    parser.add_argument("replies", nargs="?")
+    args = parser.parse_intermixed_args(argv)
+    state_dir, state = _load_cycle_and_state_dir(Path(default_state_dir()).resolve(), args.id)
+    _require_current_cycle(state)
+    if args.action == "list":
+        if args.replies is not None:
+            raise ValueError("findings list takes no payload")
+        return _list_findings(state, state_dir=state_dir)
+    if args.replies is None:
+        raise ValueError("findings reply requires a JSON array")
+    with _lock_cycle(state_dir, state) as state:
+        _require_current_cycle(state)
+        if state["stage"] != "awaiting_reply":
+            raise ValueError("Review is not awaiting replies")
+        live = _current_cycle_identity_if_compatible(state, search_fix_ancestors=True)
+        if not live:
+            raise ValueError("Commit fixes on the clean review branch and resolve base changes first")
+        replies = json.loads(args.replies)
+        root = cwd_path_from_normalized(state["identity"]["cwd"])
+        equivalent = (live.get("base_drift") or {}).get("equivalent_reviewed_head")
+        previous = equivalent or state["identity"]["head"]
+        if live["head"] != previous and not is_ancestor(root, previous, live["head"]):
+            raise ValueError("The current head must descend from the reviewed head")
+        conversation.reply(state, replies, root=root, head=live["head"], equivalent_head=equivalent)
+        if live["head"] != state["identity"]["head"] and live["head"] != equivalent and not any(
+            len(row) == 4 and row[1] == "fixed" for row in replies
+        ):
+            raise ValueError("A changed head requires a committed fix reply")
+        state = _bind_live_head(state, live)
+        if equivalent:
+            conversation.current_round(state)["equivalent_reviewed_head"] = equivalent
+        saved = save_cycle(state_dir, state)
+        _render(saved, state_dir=state_dir)
+        return 0
+
+
+def _list_findings(state, *, state_dir):
+    if state["stage"] not in conversation.STAGES:
+        write_text("No findings await a reply or caller decision.")
+        return 0
+    record = conversation.current_round(state)
+    write_text(comments.render_findings_list(state["comments"], round_id=record["round_id"]))
+    public_id = state["public_id"]
+    if state["stage"] == "deadlock":
+        for item in conversation.round_items(state, record):
+            if item["status"] == "deadlock":
+                for decision in ("accept", "reject"):
+                    write_text(_review_command(public_id, "--decide", str(item["id"]), decision, "--reason", "REASON", state_dir=state_dir))
+    elif any(item["status"] in comments.PENDING for item in conversation.round_items(state, record)):
+        write_text(_findings_command(public_id, "reply", "JSON_ARRAY"))
+    else:
+        action = _findings_action(state, state_dir=state_dir)
+        write_text(action.get("cmd") or action["note"])
+    return 0
+
+
 def _advance_without_decision(
     state: dict[str, Any], *, state_dir: Path
 ) -> dict[str, Any]:
-    ready_state = state
-    ran_expensive_step = False
+    _require_current_cycle(state)
+    resumed = _resume_progress(state, state_dir=state_dir)
+    if resumed.get("stage") == STAGE_DECISION_PENDING:
+        return _collect_findings(resumed, state_dir=state_dir)
+    if resumed.get("stage") in {"ready", "confirming"}:
+        rounds_used = resumed.get("conversation_rounds", 0)
+        resumed = _advance_conversation(resumed, state_dir=state_dir)
+        if resumed["stage"] != STAGE_CREATED or resumed.get("conversation_rounds", 0) != rounds_used:
+            return resumed
 
     def persist_running(next_state: dict[str, Any]) -> dict[str, Any]:
         saved = save_cycle(state_dir, next_state)
@@ -3055,72 +2493,14 @@ def _advance_without_decision(
             raise ValueError("review state changed before launch. Follow the current review action.")
         return saved
 
-    for _ in range(6):
-        if deslop_is_ready(ready_state) or _deslop_is_open(ready_state):
-            resumed = _resume_progress(ready_state, state_dir=state_dir)
-            recovery = _blocked_decision_recovery_state(resumed, state_dir=state_dir)
-            if recovery != resumed and recovery.get("stage") == STAGE_FOLLOWUP_PENDING:
-                # Persist the retry before the existing follow-up ownership check.
-                return recovery
-            resumed = recovery
-        else:
-            resumed = ready_state
-        decided = (
-            _auto_record_structured_decision(resumed, state_dir=state_dir)
-            if deslop_is_ready(resumed)
-            else resumed
-        )
-        if decided != resumed:
-            ready_state = decided
-            continue
-        if ran_expensive_step:
-            return resumed
-        result = run_one_expensive_step(
-            resumed, state_dir=state_dir, persist_state=persist_running
-        )
-        if result.ran_step:
-            ran_expensive_step = True
-            ready_state = result.state
-            continue
-        if _run_arena_recovery_backend_once(resumed, state_dir=state_dir):
-            ready_state = resumed
-            continue
-        return _resume_progress(resumed, state_dir=state_dir)
-    return ready_state
-
-
-def _apply_decision(
-    state: dict[str, Any], decision: str, *, state_dir: Path
-) -> dict[str, Any]:
-    ready_state = (
-        _resume_progress(state, state_dir=state_dir)
-        if deslop_is_ready(state)
-        else state
-    )
-    if not deslop_is_ready(ready_state):
-        ready_state = run_one_expensive_step(ready_state, state_dir=state_dir).state
-        if not deslop_is_ready(ready_state):
-            return ready_state
-        ready_state = _resume_progress(ready_state, state_dir=state_dir)
-    try:
-        if (
-            decision == DECISION_CLEAN
-            and _auto_decision_command(ready_state, state_dir=state_dir) == DECISION_FINDINGS
-        ):
-            raise ValueError("rejecting pending structured findings requires --reason")
-        result = _apply_decision_to_ready_state(
-            ready_state, decision, state_dir=state_dir
-        )
-        if decision == DECISION_FINDINGS:
-            result["decisions"][-1]["source"] = "caller"
-        return result
-    except ValueError as exc:
-        if (
-            str(exc) == NO_DECISION_PENDING_MESSAGE
-            and ready_state.get("stage") != STAGE_DECISION_PENDING
-        ):
-            raise NoDecisionPendingError(ready_state) from exc
-        raise
+    if _run_arena_recovery_backend_once(resumed, state_dir=state_dir):
+        return resumed
+    if conversation.cap_reached(resumed) and resumed.get("stage") in {STAGE_CREATED, STAGE_RETRY_REQUESTED}:
+        return resumed
+    result = run_one_expensive_step(resumed, state_dir=state_dir, persist_state=persist_running)
+    if result.state.get("stage") == STAGE_DECISION_PENDING:
+        return _collect_findings(result.state, state_dir=state_dir)
+    return result.state
 
 
 def _has_validation_status(args: argparse.Namespace) -> bool:
@@ -3170,42 +2550,7 @@ def _record_github_result(
         result=str(args.github_result),
         note=args.github_note,
         reviewed_head=reviewed_head or None,
-        reviewed_tree=_reviewed_tree(state, reviewed_head),
     )
-
-
-def _last_decision_is_clean_followup(state: dict[str, Any]) -> bool:
-    for item in reversed(list(state.get("decisions") or [])):
-        if not isinstance(item, dict):
-            continue
-        return (
-            str(item.get("lane") or "") == FOLLOWUP_LANE
-            and str(item.get("command") or "") == DECISION_CLEAN
-        )
-    return False
-
-
-def _review_step_label(state: dict[str, Any], pending: dict[str, Any]) -> str:
-    step = str(pending.get("step") or "").strip() or "next review step"
-    try:
-        position = int(pending.get("step_index")) + 1
-    except TypeError, ValueError:
-        position = None
-    steps = list(dict(state.get("review_plan") or {}).get("steps") or [])
-    if position is not None and steps:
-        return f"review step {position}/{len(steps)} {step}"
-    return f"review step {step}"
-
-
-def _continuation_note(state: dict[str, Any]) -> str | None:
-    pending = dict(state.get("pending_action") or {})
-    kind = str(pending.get("kind") or "").strip()
-    if kind == "run-review-step":
-        if not _last_decision_is_clean_followup(state):
-            return None
-        label = _review_step_label(state, pending)
-        return f"Clean follow-up is not final signoff; run {label} before treating the review as green."
-    return None
 
 
 def _github_handoff_action(
@@ -3424,7 +2769,12 @@ def _action_payload(
     public_id = str(state.get("public_id") or "").strip()
     action: dict[str, Any] | None = None
     stage = state.get("stage")
-    if stage in {"decision-required", "convergence-decided"}:
+    if state.get("schema_version") == 1 and stage not in {STAGE_ABORTED, STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
+        return {
+            "cmd": _review_command(public_id, "--restart-brief", "MARKDOWN", "--reason", "REASON", state_dir=state_dir),
+            "note": "Restart this review under the current workflow.",
+        }
+    if stage in {"convergence_pause", "convergence-decided"}:
         if convergence_restart_decision(state):
             return {
                 "cmd": _review_command(public_id, "--restart-brief", "MARKDOWN", "--reason", "REASON", state_dir=state_dir),
@@ -3442,11 +2792,7 @@ def _action_payload(
                     state_dir=state_dir,
                 )
                 for decision in convergence["recommendations"]
-            } | ({
-                "fixes_validated": _review_command(
-                    public_id, "--fixes-validated", "ELIGIBILITY_AND_VALIDATION", state_dir=state_dir
-                ),
-            } if convergence.get("reason") == "budget_exhausted" and state.get("active_findings") else {}),
+            },
             "note": "At this checkpoint, reassess how to deliver the same feature and record an available decision: CONTINUE grants the one permitted extra fix/review round, REPLAN revises the implementation plan, and RESLICE splits the work into smaller reviewable changes.",
         }
     if stage == STAGE_ABORTED and isinstance(state.get("superseded_by"), dict):
@@ -3468,6 +2814,8 @@ def _action_payload(
             state, arena_recovery, public_id, state_dir=state_dir
         )
     if stage == STAGE_DECISION_PENDING:
+        if state.get("base_interaction_pending") and conversation.cap_reached(state):
+            return _fast_cap_action(public_id, state_dir=state_dir)
         blocked_action = _blocked_decision_action(
             state, state_dir=state_dir, public_id=public_id
         )
@@ -3485,66 +2833,18 @@ def _action_payload(
             return _with_deslop_done_action(
                 state, action, public_id, state_dir=state_dir
             )
-        auto_decision = _auto_decision_command(state, state_dir=state_dir)
-        if auto_decision:
-            action = {
-                "cmd": _review_command(public_id, state_dir=state_dir),
-                "note": f"Structured {auto_decision} verdict is ready; rerun this review id to record it and continue.",
-                "override": {
-                    DECISION_CLEAN: _review_command(
-                        public_id, "--decision", DECISION_CLEAN,
-                        *(["--reason", "WHY_FINDING_IS_INVALID_AND_DESCENDANT_VALIDATION"]
-                          if auto_decision == DECISION_FINDINGS else []),
-                        state_dir=state_dir
-                    ),
-                    DECISION_FINDINGS: _review_command(
-                        public_id, "--decision", DECISION_FINDINGS, state_dir=state_dir
-                    ),
-                },
-            }
-            if auto_decision == DECISION_FINDINGS:
-                action = {
-                    "choices": action["override"],
-                    "note": "Classify the completed findings before accepting a convergence head; explain rejection and descendant validation with --reason.",
-                }
-            return _with_deslop_done_action(
-                state, action, public_id, state_dir=state_dir
-            )
-        action = {
-            "choices": {
-                decision: _review_command(
-                    public_id, "--decision", decision, state_dir=state_dir
-                )
-                for decision in (DECISION_CLEAN, DECISION_FINDINGS)
-            },
-            "note": "Classify the reviewer output, then record clean or findings.",
+        return {"cmd": _review_command(public_id, state_dir=state_dir)}
+    if stage in conversation.STAGES:
+        return _findings_action(state, state_dir=state_dir)
+    if stage == STAGE_GITHUB_FIX_PENDING:
+        return {
+            "cmd": _review_command(public_id, state_dir=state_dir),
+            "note": "Commit the GitHub review fixes, then continue this review.",
         }
-        return _with_deslop_done_action(state, action, public_id, state_dir=state_dir)
-    if stage in {STAGE_FIX_PENDING, STAGE_FOLLOWUP_PENDING}:
-        note = FIX_REVIEW_POLICY
-        if str(state.get("review_brief") or "").strip():
-            note += (
-                " If a finding conflicts with the frozen contract, rerun this review "
-                "id with --contract-conflict <dimension> instead."
-            )
-        action = {
-            "choices": {
-                "fixes_validated": _review_command(
-                    public_id,
-                    "--fixes-validated",
-                    "ELIGIBILITY_AND_VALIDATION",
-                    state_dir=state_dir,
-                ),
-                "repeat_review": _review_command(public_id, state_dir=state_dir),
-            },
-            "note": note,
-        }
-        return _with_deslop_done_action(state, action, public_id, state_dir=state_dir)
+    if conversation.cap_reached(state) and stage in {STAGE_CREATED, STAGE_RETRY_REQUESTED}:
+        return _fast_cap_action(public_id, state_dir=state_dir)
     if stage == STAGE_CREATED:
         action = {"cmd": _review_command(public_id, state_dir=state_dir)}
-        note = _continuation_note(state)
-        if note:
-            action["note"] = note
         return _with_deslop_done_action(state, action, public_id, state_dir=state_dir)
     if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         deslop = dict(state.get("deslop") or {})
@@ -3618,36 +2918,12 @@ def _render(state: dict[str, Any], *, state_dir: Path) -> None:
         payload["conformance"] = conformance
     if reason := dict(state.get("deslop") or {}).get("dismissal_reason"):
         payload["closure_dismissal_reason"] = reason
+    if state.get("stage") in conversation.STAGES:
+        payload["status"] = state["stage"]
     if convergence := _public_convergence(state):
         payload["convergence"] = convergence
     if validation := _validation_summary(state):
         payload["validation"] = validation
-    if (
-        state.get("validated_fixes")
-        and state["validated_fixes"][-1]["head"] == current_head_value
-        and not state.get("active_findings")
-    ):
-        payload["fix_resolution"] = FIXES_VALIDATED_NOTE
-    emit_toon(payload)
-
-
-def _render_stale_decision_recovery(
-    state: dict[str, Any], *, state_dir: Path, decision: str
-) -> None:
-    action = _action_payload(state, state_dir=state_dir)
-    note = "The review already advanced past that decision."
-    if action:
-        note += " Continue with Action.cmd; do not add --decision unless Action.override asks for it."
-    else:
-        note += " No further action is pending."
-    payload: dict[str, Any] = {
-        "review": state.get("public_id"),
-        "status": "decision_not_pending",
-        "decision": decision,
-        "note": note,
-    }
-    if action:
-        payload["Action"] = action
     emit_toon(payload)
 
 
@@ -3685,50 +2961,20 @@ def _run_github_review(state: dict[str, Any], *, state_dir: Path, force: bool) -
     return subprocess.run(command, check=False).returncode
 
 
-def _inconclusive_base_interaction_round(
-    state: dict[str, Any], pending: dict[str, Any], *, state_dir: Path
-) -> str:
-    round_id = str(pending.get("round_id") or "")
-    refusal = "cannot override a pending base interaction unless its round finished without a verdict"
-    if (
-        not round_id
-        or state["stage"] != STAGE_DECISION_PENDING
-        or _pending_decision(state) != (round_id, "base-interaction")
-    ):
-        raise ValueError(refusal)
-    payload = load_round(_orchestrator_review_state_dir(state_dir), round_id)
-    runs = payload.get("runs") or []
-    if (
-        payload.get("status") != "completed"
-        or (payload.get("review_scope") or {}).get("base_interaction") != pending["binding"]
-        or payload_has_blocked_runs(payload)
-        or payload.get("terminal_command") in DECISION_COMMANDS
-        or not runs
-        or any(
-            (run.get("review_status") or run.get("status")) != "completed"
-            or not (output := str(run.get("reviewer_output") or "").strip())
-            or run.get("terminal_command") in DECISION_COMMANDS
-            or terminal_review_command(output) is not None
-            for run in runs
-        )
-    ):
-        raise ValueError(refusal)
-    return round_id
-
-
 def _check_base_interaction(
     state: dict[str, Any], *, state_dir: Path, reason: str | None
 ) -> int:
     from review_suite_core.patch_identity import (
         acceptance,
         bound_interaction,
+        interaction_diffs,
         interaction_prompt,
         record_acceptance,
     )
     from review_suite_core.orchestrator_state import mark_decision_pending
-    from review_suite_core.orchestrator_runner import _attach_review_result
+    from review_suite_core.orchestrator_runner import _attach_review_result, _review_instructions
     from review_suite_arena import (
-        run_orchestrator_followup_review_step,
+        run_receipt_review_step,
         resume_orchestrator_review_step,
     )
     from review_suite_local import ensure_clean_git_worktree
@@ -3768,7 +3014,7 @@ def _check_base_interaction(
             if pending:
                 head = binding["head"]
             if reason:
-                if state.get("active_findings"):
+                if pending or state["stage"] in conversation.STAGES:
                     raise ValueError("cannot override active findings")
                 if binding != current_binding:
                     raise ValueError(
@@ -3778,22 +3024,11 @@ def _check_base_interaction(
                     "binding": binding,
                     "reason": reason.strip(),
                 }
-                if pending:
-                    override["round_id"] = _inconclusive_base_interaction_round(
-                        state, pending, state_dir=state_dir
-                    )
-                    state.update(
-                        stage=pending["stage"],
-                        pending_action=pending["pending_action"],
-                        review_heads=pending["review_heads"],
-                    )
-                    state.pop("base_interaction_pending")
-                else:
-                    prior = state.get("base_interaction_receipt") or {}
-                    if prior.get("status") == "overridden" and all(
-                        prior.get(key) == value for key, value in override.items()
-                    ):
-                        return _show_status(state, state_dir=state_dir)
+                prior = state.get("base_interaction_receipt") or {}
+                if prior.get("status") == "overridden" and all(
+                    prior.get(key) == value for key, value in override.items()
+                ):
+                    return _show_status(state, state_dir=state_dir)
                 state = record_acceptance(state, accepted)
                 state.setdefault("base_interaction_overrides", []).append(deepcopy(override))
                 state["base_interaction_receipt"] = {**override, "status": "overridden"}
@@ -3808,6 +3043,8 @@ def _check_base_interaction(
                         state = save_cycle(state_dir, observed, preserve_validation=True)
                     return _show_status(state, state_dir=state_dir)
                 state = observed
+            if state["stage"] in conversation.STAGES:
+                return _show_status(state, state_dir=state_dir)
             if not pending and state["stage"] not in {
                 STAGE_REVIEW_GREEN,
                 STAGE_LOCAL_GREEN_HANDOFF,
@@ -3866,6 +3103,10 @@ def _check_base_interaction(
                     "pending_action": deepcopy(state.get("pending_action")),
                     "review_heads": deepcopy(state.get("review_heads")),
                 }
+                if not state.get("base_interaction_pending"):
+                    state["conversation_rounds"] = 0
+                if conversation.cap_reached(state):
+                    return _show_status(state, state_dir=state_dir)
                 state["base_interaction_pending"] = pending
                 state = save_cycle(state_dir, state, preserve_validation=True)
 
@@ -3873,13 +3114,15 @@ def _check_base_interaction(
                     pending["round_id"] = str(info["round_id"])
                     latest = load_cycle_by_key(state_dir, state["cycle_key"]) or state
                     latest["base_interaction_pending"] = pending
+                    latest["conversation_rounds"] = latest.get("conversation_rounds", 0) + 1
                     save_cycle(state_dir, latest, preserve_validation=True)
 
-                prompt = interaction_prompt(
-                    accepted, bound_interaction(state, accepted, recorded=True)
-                )
-                result = run_orchestrator_followup_review_step(
-                    **common,
+                scope = bound_interaction(state, accepted, recorded=True)
+                diffs = interaction_diffs(accepted, scope)
+                prompt = interaction_prompt(binding, scope, diffs)
+                result = run_receipt_review_step(
+                    **common, lane="base-interaction", step_name="base-interaction",
+                    reviewer_count=1,
                     task_class="base_review",
                     model=step.model,
                     reasoning_effort=step.reasoning_effort,
@@ -3888,8 +3131,9 @@ def _check_base_interaction(
                         "reviewed_head": head,
                         "merge_base": binding["base"],
                         "base_interaction": binding,
+                        "interaction_diffs": diffs,
                     },
-                    prompt=prompt,
+                    prompt=prompt + "\n" + (_review_instructions(state) or ""),
                     allow_unsafe_windows_wsl_fallback=False,
                     on_round_started=started,
                 )
@@ -3912,8 +3156,10 @@ def _check_base_interaction(
             )
             state["review_heads"] = deepcopy(state["base_interaction_pending"]["review_heads"])
             state = _attach_review_result(state, result)
-            state = _auto_record_structured_decision(state, state_dir=state_dir)
+            state = _collect_findings(state, state_dir=state_dir, persist=False)
             saved = save_cycle(state_dir, state, preserve_validation=True, pending_base_round=decision_round)
+            if not result.get("blocked") and result.get("status") == "completed":
+                conversation.close_sessions(saved, cwd, _round_by_id(saved, str(result["round_id"])))
             return _show_status(saved, state_dir=state_dir)
     except TimeoutError:
         return _show_status(
@@ -3926,10 +3172,11 @@ def _check_base_interaction(
 def main() -> int:
     parser = build_parser()
     args: argparse.Namespace | None = None
+    locks = ExitStack()
     try:
+        if sys.argv[1:2] == ["findings"]:
+            return _findings_cli(sys.argv[2:])
         args = parser.parse_args()
-        if args.link_successor is not None:
-            return _link_existing_successor(args)
         if args.link_github_fallback is not None:
             return _link_github_fallback(args)
         if args.check_base_interaction or args.accept_base_interaction:
@@ -3953,6 +3200,8 @@ def main() -> int:
             state_dir = Path(default_state_dir()).resolve(strict=False)
             state_dir, state = _load_cycle_and_state_dir(state_dir, str(args.id))
             _reject_id_creation_args(args, state)
+            state = locks.enter_context(_lock_cycle(state_dir, state))
+            _require_current_cycle(state)
             return _check_base_interaction(
                 state, state_dir=state_dir, reason=args.reason
             )
@@ -3962,35 +3211,6 @@ def main() -> int:
         state_dir = Path(default_state_dir()).resolve(strict=False) if not args.show_status else None
         has_validation_status = _has_validation_status(args)
         has_restart_brief = args.restart_brief is not None
-        if args.fixes_validated is not None:
-            if not args.id:
-                raise ValueError("--fixes-validated requires --id")
-            if not args.fixes_validated.strip():
-                raise ValueError(
-                    "--fixes-validated requires an eligibility and validation note"
-                )
-            if any(
-                (
-                    args.status,
-                    args.show_status,
-                    args.show_findings,
-                    args.decision,
-                    args.deslop_done,
-                    args.restart_mode,
-                    has_restart_brief,
-                    args.reason,
-                    args.github_review,
-                    args.github_force,
-                    args.github_result,
-                    args.github_note,
-                    args.contract_conflict,
-                    args.convergence_decision,
-                    has_validation_status,
-                )
-            ):
-                raise ValueError(
-                    "--fixes-validated cannot be combined with another id action"
-                )
         if args.json and not (args.status or args.show_status):
             raise ValueError("--json requires --status or --show-status")
         if args.json and args.verbose:
@@ -4010,10 +3230,8 @@ def main() -> int:
                 args.mode
                 or args.restart_mode
                 or has_restart_brief
-                or args.contract_conflict
                 or args.convergence_decision
                 or args.reason
-                or args.decision
                 or args.github_review
                 or args.github_force
                 or args.github_result
@@ -4039,64 +3257,34 @@ def main() -> int:
             raise ValueError("--restart-mode requires --id")
         if has_restart_brief and not args.id:
             raise ValueError("--restart-brief requires --id")
-        convergence_action = args.contract_conflict or args.convergence_decision
-        if convergence_action and not args.id:
-            raise ValueError("convergence actions require --id")
-        convergence_conflict = args.contract_conflict and args.convergence_decision
-        other_action = (
-            any(
-                getattr(args, name)
-                for name in (
-                    "restart_mode",
-                    "reason",
-                    "decision",
-                    "github_review",
-                    "github_force",
-                    "github_result",
-                    "github_note",
-                    "deslop_done",
-                    "show_findings",
-                    "show_status",
-                    "wsl",
-                )
-            )
-            or has_restart_brief
-            or has_validation_status
-        )
-        contract_replan = bool(args.contract_conflict and has_restart_brief)
-        if (
-            convergence_action
-            and not contract_replan
-            and (convergence_conflict or other_action)
+        if (args.decide or args.convergence_decision) and not args.id:
+            raise ValueError("--decide and --convergence-decision require --id")
+        if args.by and not args.decide:
+            raise ValueError("--by requires --decide")
+        if args.decide and (not str(args.reason or "").strip() or any(
+            value for key, value in vars(args).items()
+            if key not in {"id", "cd", "decide", "by", "reason"}
+        )):
+            raise ValueError("--decide requires --reason and cannot be combined with other actions")
+        if args.convergence_decision and any(
+            value for key, value in vars(args).items()
+            if key not in {"id", "cd", "convergence_decision"}
         ):
-            raise ValueError(
-                "convergence actions cannot be combined with another id action"
-            )
-        if contract_replan and (
-            args.convergence_decision
-            or args.restart_mode
-            or args.deslop_done
-            or args.wsl
-        ):
-            raise ValueError(
-                "contract replan cannot be combined with another id action"
-            )
+            raise ValueError("--convergence-decision cannot be combined with other actions")
         if args.reason and not (
             args.restart_mode
             or has_restart_brief
             or args.deslop_done
-            or args.id
-            and args.decision == DECISION_CLEAN
+            or args.decide
         ):
             raise ValueError(
-                "--reason requires --restart-mode, --restart-brief, --deslop-done, or --id with --decision clean"
+                "--reason requires --restart-mode, --restart-brief, --deslop-done, or --decide"
             )
         if args.deslop_done and not args.id:
             raise ValueError("--deslop-done requires --id")
         if args.deslop_done and (
             args.restart_mode
             or has_restart_brief
-            or args.decision
             or args.github_review
             or args.github_force
             or args.github_result
@@ -4111,7 +3299,6 @@ def main() -> int:
             )
         if args.restart_mode and (
             has_restart_brief
-            or args.decision
             or args.github_review
             or args.github_force
             or args.github_result
@@ -4121,8 +3308,7 @@ def main() -> int:
                 "--restart-mode cannot be combined with restart-brief, decisions, GitHub review, GitHub results, or validation status flags"
             )
         if has_restart_brief and (
-            args.decision
-            or args.github_review
+            args.github_review
             or args.github_force
             or args.github_result
             or has_validation_status
@@ -4130,15 +3316,12 @@ def main() -> int:
             raise ValueError(
                 "--restart-brief cannot be combined with decisions, GitHub review, GitHub results, or validation status flags"
             )
-        if args.decision and not args.id:
-            raise ValueError("--decision requires --id")
         if args.github_force and not args.github_review:
             raise ValueError("--github-force requires --github-review")
         if args.github_review and not args.id:
             raise ValueError("--github-review requires --id")
         if args.github_review and (
-            args.decision
-            or args.github_result
+            args.github_result
             or args.github_note
             or has_validation_status
         ):
@@ -4147,7 +3330,7 @@ def main() -> int:
             )
         if args.github_result and not args.id:
             raise ValueError("--github-result requires --id")
-        if args.github_result and (args.decision or has_validation_status):
+        if args.github_result and has_validation_status:
             raise ValueError(
                 "--github-result cannot be combined with decisions or validation status flags"
             )
@@ -4164,7 +3347,6 @@ def main() -> int:
         if args.show_findings and (
             args.restart_mode
             or has_restart_brief
-            or args.decision
             or args.github_review
             or args.github_force
             or args.github_result
@@ -4177,7 +3359,6 @@ def main() -> int:
         if args.show_status and (
             args.restart_mode
             or has_restart_brief
-            or args.decision
             or args.github_review
             or args.github_force
             or args.github_result
@@ -4209,61 +3390,27 @@ def main() -> int:
             else:
                 state = _apply_runtime_options(state, args)
                 _reject_id_creation_args(args, state)
-            if state.get("base_interaction_pending") and not _has_id_action(args):
-                return _check_base_interaction(state, state_dir=state_dir, reason=None)
-            if args.fixes_validated is not None:
-                identity = _current_cycle_identity_if_compatible(state)
-                if not identity and state.get("stage") == STAGE_FIX_PENDING:
-                    identity = _fix_pending_head_change_identity_if_compatible(state)
-                resolutions = state.get("validated_fixes") or []
-                if (
-                    identity
-                    and resolutions
-                    and resolutions[-1]["head"] == identity["head"]
-                ):
-                    _render(state, state_dir=state_dir)
-                    return 0
-                active = dict(state.get("active_findings") or {})
-                if not identity or not _is_material_fix_head(
-                    state,
-                    head=identity["head"],
-                    reviewed_head=str(active.get("reviewed_head") or ""),
-                ):
-                    raise ValueError(
-                        "--fixes-validated requires committed fixes on the clean review branch"
-                    )
-                state = _with_current_identity(
-                    state,
-                    head=identity["head"],
-                    merge_base_head=identity["merge_base"],
-                    base_drift=identity.get("base_drift"),
-                )
-                for round_id, payload in _followup_rounds(
-                    state,
-                    str(active.get("round_id") or ""),
-                    state_dirs=_round_state_dir_candidates(state_dir, active),
-                ):
-                    if round_has_live_reviewer_process(payload):
-                        raise ValueError("cannot validate fixes while a follow-up reviewer is running")
-                    if payload.get("status") in {"completed", "running"} and not _round_by_id(state, round_id):
-                        raise ValueError("inspect the unconsumed follow-up review before validating fixes")
-                state = record_fixes_validated(
-                    state,
-                    head=identity["head"],
-                    note=args.fixes_validated,
-                )
-                saved = save_cycle(state_dir, state)
-                _render(saved, state_dir=state_dir)
-                return 0
             if args.show_findings:
                 return _show_findings(state, state_dir=state_dir)
             if args.show_status:
                 return _show_recorded_status(state, state_dir=state_dir, as_json=bool(args.json))
-            if args.contract_conflict and not has_restart_brief:
-                state = record_contract_conflict(
-                    state, conflict=str(args.contract_conflict)
+            state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
+            if not (args.restart_mode or has_restart_brief):
+                _require_current_cycle(state)
+            if state.get("base_interaction_pending") and state.get("stage") not in conversation.STAGES and not _has_id_action(args):
+                return _check_base_interaction(state, state_dir=state_dir, reason=None)
+            if args.decide:
+                record = conversation.current_round(state) if state["stage"] == "deadlock" else None
+                if record is None:
+                    raise ValueError("Caller decisions require a deadlocked finding")
+                finding_id, decision = args.decide
+                comments.apply_caller_decision(
+                    state["comments"], int(finding_id), decision, reason=args.reason,
+                    by=args.by or "caller",
                 )
+                conversation.update_stage(state, record)
                 saved = save_cycle(state_dir, state)
+                conversation.close_sessions(saved, cwd_path_from_normalized(state["identity"]["cwd"]), record)
                 _render(saved, state_dir=state_dir)
                 return 0
             if args.convergence_decision:
@@ -4304,7 +3451,6 @@ def main() -> int:
                     state_dir=state_dir,
                     review_brief=str(args.restart_brief),
                     reason=_restart_reason(args, option="--restart-brief"),
-                    contract_conflict=args.contract_conflict,
                 )
                 _render(state, state_dir=state_dir)
                 return 0
@@ -4319,7 +3465,10 @@ def main() -> int:
                     saved, state_dir=state_dir, force=bool(args.github_force)
                 )
             if args.github_result:
-                resumed = _resume_progress(state, state_dir=state_dir)
+                resumed = (
+                    state if args.github_result == GITHUB_RESULT_FINDINGS
+                    else _resume_progress(state, state_dir=state_dir)
+                )
                 if resumed != state and resumed.get("stage") not in {
                     STAGE_REVIEW_GREEN,
                     STAGE_LOCAL_GREEN_HANDOFF,
@@ -4331,51 +3480,7 @@ def main() -> int:
                 saved = save_cycle(state_dir, state)
                 _render(saved, state_dir=state_dir)
                 return 0
-            if args.decision:
-                base_round = (state.get("base_interaction_pending") or {}).get("round_id")
-                save_options = (
-                    {"pending_base_round": base_round, "preserve_validation": not has_validation_status}
-                    if base_round else {}
-                )
-                if args.reason:
-                    latest_round = (state.get("rounds") or [{}])[-1]
-                    reasoned_clean = (
-                        _correct_inferred_clean_decision
-                        if _stored_clean_review(
-                            _load_output_round_payload(state_dir, latest_round)
-                        )
-                        else _record_caller_disagreement
-                    )
-                    state = reasoned_clean(
-                        state, state_dir=state_dir, reason=args.reason
-                    )
-                    if has_validation_status:
-                        state = _record_validation_status(state, args)
-                    saved = save_cycle(state_dir, state, **save_options)
-                    _render(saved, state_dir=state_dir)
-                    return 0
-                if has_validation_status:
-                    state = _record_validation_status(state, args)
-                try:
-                    state = _apply_decision(
-                        state, str(args.decision), state_dir=state_dir
-                    )
-                except NoDecisionPendingError as exc:
-                    recovery_state = exc.state
-                    should_save = recovery_state != state
-                    if has_validation_status:
-                        recovery_state = _record_validation_status(recovery_state, args)
-                        should_save = True
-                    if should_save:
-                        recovery_state = save_cycle(state_dir, recovery_state, **save_options)
-                    _render_stale_decision_recovery(
-                        recovery_state, state_dir=state_dir, decision=str(args.decision)
-                    )
-                    return 0
-                saved = save_cycle(state_dir, state, **save_options)
-                _render(saved, state_dir=state_dir)
-                return 0
-            if has_validation_status and not args.decision:
+            if has_validation_status:
                 resumed = (
                     _resume_progress(state, state_dir=state_dir)
                     if _github_review_status(state) in {"clean", "waived"}
@@ -4386,29 +3491,14 @@ def main() -> int:
                     _render(saved, state_dir=state_dir)
                     return 0
                 state = _record_validation_status(state, args)
-            elif not args.decision:
-                state = (
-                    _resume_reserved_successor(state, state_dir=state_dir)
-                    if _successor_needs_locked_resume(state)
-                    else _advance_without_decision(state, state_dir=state_dir)
-                )
+            else:
+                state = _advance_without_decision(state, state_dir=state_dir)
         else:
             state = _create_or_resume_cycle(args=args, state_dir=state_dir)
+            state = _apply_runtime_options(locks.enter_context(_lock_cycle(state_dir, state)), args)
             state = _advance_without_decision(state, state_dir=state_dir)
-        saved = save_cycle(state_dir, state, validation_only=has_validation_status and not args.decision)
+        saved = save_cycle(state_dir, state, validation_only=has_validation_status)
         _render(saved, state_dir=state_dir)
-        return 0
-    except SuccessorAdvanceBusyError as exc:
-        emit_toon(
-            {
-                "review": str(exc.state.get("public_id") or ""),
-                "status": "busy",
-                "done": False,
-                "review_ladder": "pending",
-                "next_action": "wait",
-                "note": "The successor review is already advancing; retry this id after the active command finishes.",
-            }
-        )
         return 0
     except (ValueError, OSError) as exc:
         status = "usage_error" if isinstance(exc, ValueError) else "error"
@@ -4420,3 +3510,5 @@ def main() -> int:
             status=status,
             help_items=[_help_command()] if status == "usage_error" else None,
         )
+    finally:
+        locks.close()

@@ -1116,7 +1116,7 @@ def run_orchestrator_review_step(
             custom_instructions=custom_instructions,
         )
         review_scope, prompt = request.review_scope, request.prompt
-    return _run_orchestrator_manual_review_step(
+    return run_receipt_review_step(
         lane=lane,
         task_class=task_class,
         step_name=step_name,
@@ -1274,7 +1274,7 @@ def run_orchestrator_arena_step(**kwargs) -> dict[str, object]:
     return run_orchestrated_arena_round(**kwargs)
 
 
-def _run_orchestrator_manual_review_step(
+def run_receipt_review_step(
     *,
     lane: str,
     task_class: str,
@@ -1292,7 +1292,7 @@ def _run_orchestrator_manual_review_step(
     progress_interval_seconds: int,
     allow_unsafe_windows_wsl_fallback: bool,
     grading_required: bool = False,
-    receipt_backed: bool = False,
+    receipt_backed: bool = True,
     step_position: int | None = None,
     step_total: int | None = None,
     on_round_started: Callable[[dict[str, object]], None] | None = None,
@@ -1465,45 +1465,6 @@ def resume_orchestrator_review_step(
             else None
         ),
     )
-
-
-def run_orchestrator_followup_review_step(
-    *,
-    task_class: str,
-    model: str,
-    reasoning_effort: str,
-    service_tier: str | None,
-    review_cwd: Path,
-    state_dir: Path,
-    sqlite_path: Path,
-    review_scope: dict[str, object],
-    prompt: str,
-    task_id: str | None,
-    progress_interval_seconds: int,
-    allow_unsafe_windows_wsl_fallback: bool,
-    on_round_started: Callable[[dict[str, object]], None] | None = None,
-) -> dict[str, object]:
-    result = _run_orchestrator_manual_review_step(
-        task_class=task_class,
-        lane="review-followup",
-        step_name="followup",
-        reviewer_count=1,
-        model=model,
-        reasoning_effort=reasoning_effort,
-        service_tier=service_tier,
-        review_cwd=review_cwd,
-        state_dir=state_dir,
-        sqlite_path=sqlite_path,
-        review_scope=review_scope,
-        prompt=prompt,
-        task_id=task_id,
-        progress_interval_seconds=progress_interval_seconds,
-        allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
-        grading_required=False,
-        on_round_started=on_round_started,
-    )
-    result["kind"] = "followup"
-    return result
 
 
 def _record_anchor_warning(exc: Exception) -> None:
@@ -2356,9 +2317,6 @@ def _cost_row_payload(row) -> dict[str, object]:
         "tokens": row.tokens,
         "cost_usd": row.cost_usd,
     }
-    followup_sessions = row.lane_sessions.get("review_followup", 0)
-    if followup_sessions:
-        payload["fu_sessions"] = followup_sessions
     return payload
 
 

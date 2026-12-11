@@ -3994,6 +3994,7 @@ def _launch_reviewer_process_unchecked(
                 "turn_id": turn_id,
                 "base": str(review_scope["merge_base"]), "commit_end": str(review_scope["reviewed_head"]),
                 "patch_delta": review_scope.get("patch_delta"),
+                "interaction_diffs": review_scope.get("interaction_diffs"),
                 "model": variant["model"], "reasoning_effort": variant["reasoning_effort"],
                 "service_tier": service_tier, "prompt": prompt,
                 "allow_unsafe_windows_wsl_fallback": allow_unsafe_windows_wsl_fallback,

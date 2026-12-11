@@ -115,7 +115,6 @@ def test_legacy_migration_preserves_non_model_settings_only(tmp_path: Path) -> N
     assert migrated["base"]["service_tier"] == "flex"
     fast = load_orchestrator_profiles(config)["stable"]["fast"].steps[0]
     assert fast.count == 1
-    assert fast.max_review_rounds == 2
     assert (tmp_path / "config.json").read_text() == original
     assert (tmp_path / "runs.jsonl").read_text() == "historical results"
     assert load_config(tmp_path) == config

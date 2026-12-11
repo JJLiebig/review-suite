@@ -523,7 +523,7 @@ def record_acceptance(state: dict[str, Any], accepted: dict[str, Any]) -> dict[s
     }
 
 
-def interaction_prompt(accepted: dict[str, Any], scope: dict[str, Any]) -> str:
+def interaction_diffs(accepted: dict[str, Any], scope: dict[str, Any]) -> dict[str, list[str]]:
     repo = Path(accepted["repo"])
     old, base, head = (
         accepted["reviewed_base"],
@@ -540,17 +540,24 @@ def interaction_prompt(accepted: dict[str, Any], scope: dict[str, Any]) -> str:
             if p
         ]
     )
-    base_command = json.dumps(["git", "diff", "--no-ext-diff", "--no-textconv", old, base, "--", *base_paths])
-    pr_command = json.dumps(["git", "diff", "--no-ext-diff", "--no-textconv", base, head, "--", *paths]) if paths else "No shared-path hunks; trace affected PR call sites."
+    argv = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv"]
+    diffs = {"Flagged base diff": [*argv, old, base, "--", *base_paths]}
+    if paths:
+        diffs["Shared-path PR hunks"] = [*argv, base, head, "--", *paths]
+    return diffs
+
+
+def interaction_prompt(
+    binding: dict[str, Any], scope: dict[str, Any], diffs: dict[str, list[str]]
+) -> str:
+    commands = "\n".join(f"{label} command: {json.dumps(['git', *args])}" for label, args in diffs.items())
     return (
         "Review only interactions between the flagged base changes and the PR code that uses or touches them. "
         "Never review the full PR. Inspect affected call sites and dependencies as needed, and only their "
         "relevant changed hunks. For structural changes trace callers of removed, moved or changed contracts. "
         "Read these diffs in bounded sections, focusing on the flagged contracts and their callers. "
-        "Execute the supplied Git argument vectors directly without a shell; never interpolate repository paths into shell commands. "
+        "Read the scoped attachments when available. Otherwise, execute the supplied Git argument vectors directly without a shell. "
         "Report only material correctness defects with a reachable trigger. "
-        f"Current head: {head}; base: {base}. Flag reason: {scope['reason']}.\n"
-        f"Flagged base diff command: {base_command}\n"
-        f"Shared-path PR hunks command: {pr_command}\n"
-        "End with `Review result: clean` or `Review result: findings`."
+        f"Current head: {binding['head']}; base: {binding['base']}. Flag reason: {scope['reason']}.\n"
+        + commands
     )
