@@ -22,6 +22,7 @@ from . import comments, reviewer_runtime
 from .codex_runtime import effective_execution_cwd
 from .cycle_status import cap_reached
 from .paths import utc_now_iso
+from .review_backend import split_review_backend_model
 from .round_store import load_round
 from .workflow_state import has_committed_diff, is_ancestor, resolve_ref
 
@@ -185,6 +186,34 @@ def allocate_confirmations(state, record):
     ]
 
 
+def confirmation_accounting(run, result, attempt, previous_turns):
+    usage = result.get("usage") or {}
+    cost = result.get("cost_usd")
+    backend, _ = split_review_backend_model(run["model"])
+    if backend == "opencode":
+        return usage, cost if cost is not None else compute_cost_usd(run, usage)
+
+    # Codex and Claude report session totals when resuming. Failed attempts can
+    # still be paid, and recovery can encounter the current receipt already saved.
+    prior = [
+        turn for turn in previous_turns
+        if turn["slot"] == attempt["slot"]
+        and turn["session_id"] == attempt["session_id"]
+        and turn["confirmation_id"] != attempt["confirmation_id"]
+    ]
+    if run["session_id"] == attempt["session_id"]:
+        prior.append(run)
+    usage = {
+        key: max(0, total - sum((turn.get("usage") or {}).get(key, 0) for turn in prior))
+        for key, total in usage.items()
+    }
+    if backend == "claude" and cost is not None:
+        cost = max(0.0, cost - sum(turn.get("cost_usd") or 0.0 for turn in prior))
+    else:
+        cost = compute_cost_usd(run, usage)
+    return usage, cost
+
+
 def resume_sessions(state, root, record, *, state_dir, head, head_is_current, equivalent_head=None):
     ledger = state["comments"]
     round_id = record["round_id"]
@@ -254,10 +283,21 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
         if result.get("error") or result.get("session_id") != run["session_id"] or "resolve" not in submissions:
             warn(f"Reviewer slot {run['slot']} could not confirm its findings: {result.get('error') or 'missing receipt or session'}", stacklevel=2)
             submissions = None
-        usage = result.get("usage") or {}
-        cost_usd = result.get("cost_usd")
+        reported_session = result.get("session_id")
+        if (
+            result.get("error")
+            and reported_session == run["session_id"]
+            and (result.get("usage") or result.get("cost_usd") is not None)
+        ):
+            # The failed child result can substitute the requested session ID.
+            native = reviewer_runtime.read_reviewer_turn_artifacts(turn, run["model"])
+            reported_session = native.get("session_id") or reported_session
+        accounted_attempt = {**attempt, "session_id": reported_session or run["session_id"]}
+        usage, cost_usd = confirmation_accounting(
+            run, result, accounted_attempt, payload.get("confirmation_turns", ()),
+        )
         receipt = {
-            **attempt,
+            **accounted_attempt,
             "review_status": "completed" if submissions is not None else "failed",
             "confirmation_round": state["conversation_rounds"],
             "model": run["model"],
@@ -267,7 +307,7 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
             "finished_at": utc_now_iso(),
             "elapsed_seconds": result.get("elapsed_seconds") or 0.0,
             "usage": usage,
-            "cost_usd": compute_cost_usd(run, usage) if cost_usd is None else cost_usd,
+            "cost_usd": cost_usd,
         }
         return attribution, submissions, receipt
 
