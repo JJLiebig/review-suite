@@ -64,9 +64,9 @@ def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, gi
     conversation_flow["responses"].append([[FINDING], []])
     conversation_flow["start"]()
     assert github.comment["body"].startswith("<!-- review-suite-ledger:rvw_conversation -->\n")
-    assert "P1 — app.txt:1" in github.comment["body"]
+    assert "P1 app.txt:1" in github.comment["body"]
     assert "The result is incorrect." in github.comment["body"]
-    assert "**open**" in github.comment["body"]
+    assert "**(open)**" in github.comment["body"]
     assert conversation_flow["state"]()["pr_comment"]["comment_id"] == 71
     cli = conversation_flow["cli"]
     calls = len(github.calls)
@@ -77,10 +77,10 @@ def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, gi
     assert "Excluded from deployment." in github.comment["body"]
     conversation_flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "maintain", "Actually reachable."]]}
     cli()
-    assert "**deadlock**" in github.comment["body"]
+    assert "**(deadlock)**" in github.comment["body"]
     assert "Actually reachable." in github.comment["body"]
     cli("--decide", "1", "reject", "--reason", "Caller checked scope")
-    assert "**decided_reject**" in github.comment["body"]
+    assert "**(decided_reject)**" in github.comment["body"]
     assert "Caller checked scope" in github.comment["body"]
     assert cli()["done"]
     assert "review-green" in github.comment["body"]
@@ -152,6 +152,7 @@ def test_linked_github_fallback_updates_source_comment(conversation_flow, github
     conversation_flow["responses"].append([[], []])
     conversation_flow["start"]()
     source = conversation_flow["state"]()
+    assert "No findings." in github.comment["body"]
     fallback = create_cycle_with_public_id(
         conversation_flow["state_dir"],
         {**source, "cycle_key": "orc-fallback", "public_id": "rvw_fallback"},

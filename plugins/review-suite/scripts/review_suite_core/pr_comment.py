@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .comments import render_ledger_markdown
 from .config import load_config
 from .paths import cwd_path_from_normalized
 from .workflow_state import current_branch
@@ -24,20 +25,7 @@ def render(state: dict) -> str:
     ]
     if successor := (state.get("superseded_by") or {}).get("review"):
         lines.append(f"Superseded by {successor}: {state['superseded_by']['reason']}")
-    items = state["comments"]["items"]
-    if not items:
-        lines.extend(["", "No findings."])
-    for item in items:
-        lines.extend([
-            "",
-            f"### #{item['id']} {item['severity']} — {item['path']}:{item['line']}",
-            f"Status: **{item['status']}**",
-            "",
-            item["text"],
-        ])
-        for event in item["thread"]:
-            detail = " ".join(filter(None, (event.get("sha"), event.get("text"))))
-            lines.append(f"- {event['actor']}: **{event['kind']}** {detail}".rstrip())
+    lines.extend(["", render_ledger_markdown(state["comments"]) or "No findings."])
     return "\n".join(lines) + "\n"
 
 
