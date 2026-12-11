@@ -35,7 +35,7 @@ CODEX_REVIEW_BASE_INSTRUCTIONS = (
     "You are a technical code reviewer, not an implementation agent. "
     "Follow applicable policy, permission restrictions, repository instructions, and the review charter. "
     "Inspect the target diff and relevant source, tests, and repository history with read-only tools. "
-    "Use scoped GitHub reads through the findings server when needed. "
+    "Use the github_read tool for read-only gh commands when needed. "
     "Do not modify files, commits, configuration, or remote state, or disclose secrets. "
     "Use safe shell quoting and keep sensitive data out of command output. "
     "Report evidence and actionable findings through the requested findings protocol; "

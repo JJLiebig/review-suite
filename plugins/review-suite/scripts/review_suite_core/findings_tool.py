@@ -7,13 +7,12 @@ import re
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
-from urllib.parse import urlsplit
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from review_suite_core.comments import (
-    add_round_comments, apply_confirm_verdicts, display_commit_mentions, new_ledger, short_commit_ref,
+    add_round_comments, apply_confirm_verdicts, display_commit_mentions, new_ledger,
 )
 from review_suite_core.patch_identity import git
 
@@ -47,26 +46,22 @@ RESOLVE_RECORD_SCHEMA = {
     "minItems": 2,
     "maxItems": 3,
 }
-GITHUB_READ_COMMANDS = {
-    "pr": ("pr", "view", "--json", "number,title,state,body,url,author,baseRefName,headRefName"),
-    "pr_diff": ("pr", "diff", "--color", "never"),
-    "pr_comments": ("pr", "view", "--json", "comments,reviews"),
-    "pr_checks": ("pr", "checks", "--json", "name,workflow,state,bucket,link"),
-    "issue": ("issue", "view", "--json", "number,title,state,body,url,author,labels"),
-    "issue_comments": ("issue", "view", "--json", "comments", "--jq", ".comments"),
-}
-GITHUB_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
+GITHUB_READ_VERBS = {"view", "list", "diff", "checks", "status"}
+GITHUB_BLOCKED_GROUPS = {"auth", "config", "extension", "secret", "alias", "attestation", "codespace", "ssh-key", "gpg-key"}
+GITHUB_BLOCKED_FLAGS = {"--web", "-w", "--show-token", "--input", "-X", "--method"}
+GITHUB_OUTPUT_LIMIT = 60_000
 GITHUB_READ_TOOL = {
     "name": "github_read",
-    "description": "Read a GitHub PR, diff, discussion and inline comments, checks, or an issue and its comments.",
+    "description": (
+        "Run a read-only gh command on the host's GitHub login. Pass the arguments after `gh`. "
+        "Allowed: `api` GET requests and GraphQL queries, `search`, and any "
+        "view/list/diff/checks/status subcommand, such as [\"pr\", \"view\", \"42\", \"--comments\"]. "
+        "Writes are refused."
+    ),
     "inputSchema": {
         "type": "object",
-        "required": ["operation", "number"],
-        "properties": {
-            "operation": {"type": "string", "enum": list(GITHUB_READ_COMMANDS)},
-            "number": {"type": "integer", "minimum": 1},
-            "repo": {"type": "string", "description": "Optional owner/repo. Defaults to the reviewed checkout."},
-        },
+        "required": ["args"],
+        "properties": {"args": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
     },
 }
 
@@ -79,7 +74,7 @@ def _gh(root: Path, *args: str) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
             ["gh", *args], cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-            encoding="utf-8", errors="replace", timeout=60, check=False,
+            encoding="utf-8", errors="replace", timeout=120, check=False,
         )
     except FileNotFoundError:
         raise ValueError("GitHub reads require the gh CLI on the host.") from None
@@ -87,68 +82,39 @@ def _gh(root: Path, *args: str) -> subprocess.CompletedProcess:
         raise ValueError("GitHub read timed out.") from None
 
 
-def _gh_output(result: subprocess.CompletedProcess, *, checks: bool = False) -> str:
-    if result.returncode == 0 or (checks and result.returncode in (1, 8) and result.stdout.strip()):
-        return result.stdout
-    if result.returncode == 4 or "HTTP 401" in result.stderr:
-        raise ValueError("GitHub authentication is required. Check gh auth status on the host.")
-    raise ValueError("GitHub read failed. Check the repository, number, and host gh access.")
+def _read_only_gh_args(args: list) -> list[str]:
+    if not args or not all(isinstance(arg, str) for arg in args):
+        raise ValueError("Pass gh arguments as a non-empty array of strings.")
+    if any(arg.split("=", 1)[0] in GITHUB_BLOCKED_FLAGS for arg in args):
+        raise ValueError("That gh flag is not available to reviewers.")
+    group = args[0]
+    if group == "api":
+        endpoint = next((arg for arg in args[1:] if not arg.startswith("-")), "")
+        if endpoint == "graphql":
+            queries = [arg.split("=", 1)[1] for arg in args if arg.startswith("query=")]
+            if not queries or any(not re.match(r"\s*(query\b|\{)", query) for query in queries):
+                raise ValueError("Only GraphQL queries are allowed.")
+            return args
+        return ["api", "--method", "GET", *args[1:]]
+    if group == "search":
+        return args
+    if group in GITHUB_BLOCKED_GROUPS or len(args) < 2 or args[1] not in GITHUB_READ_VERBS:
+        raise ValueError("Only api GET, GraphQL queries, search, and view/list/diff/checks/status are allowed.")
+    return args
 
 
 def github_read(turn: Path, arguments: dict) -> str:
     if not isinstance(arguments, dict):
         raise ValueError("GitHub read arguments must be an object.")
-    operation, number, repo = (arguments.get(key) for key in ("operation", "number", "repo"))
-    if not isinstance(operation, str) or operation not in GITHUB_READ_COMMANDS:
-        raise ValueError("Unknown GitHub read operation.")
-    if type(number) is not int or number < 1:
-        raise ValueError("GitHub number must be a positive integer.")
-    if "repo" in arguments and (
-        not isinstance(repo, str) or not GITHUB_REPO.fullmatch(repo) or repo.split("/")[1] in (".", "..")
-    ):
-        raise ValueError("GitHub repository must be owner/repo.")
-
+    args = _read_only_gh_args(arguments.get("args"))
     target = json.loads((turn / "target.json").read_text(encoding="utf-8"))
-    root = Path(target["root"])
-    repo_flag = ("--repo", repo) if repo else ()
-    result = _gh(root, *GITHUB_READ_COMMANDS[operation], str(number), *repo_flag)
-    output = _gh_output(result, checks=operation == "pr_checks")
-    if operation == "pr_comments":
-        # Use the same CLI repository selection for the fixed inline comment endpoint.
-        identity = json.loads(_gh_output(_gh(
-            root, "repo", "view", "--json", "nameWithOwner,url", *((repo,) if repo else ()),
-        )))
-        host = urlsplit(identity["url"]).hostname
-        inline = _gh_output(_gh(
-            root, "api", "--method", "GET", "--hostname", host, "--paginate",
-            f"repos/{identity['nameWithOwner']}/pulls/{number}/comments",
-            "--jq", ".[] | {author: .user.login, body, path, line, original_line, url: .html_url}",
-        ))
-        output = json.dumps({**json.loads(output), "inline": [json.loads(line) for line in inline.split("\n") if line]})
-    if operation == "pr_diff":
-        # Preserve source lines and blob IDs in the actual patch.
-        return output
-    data = json.loads(output)
-    commits = [
-        target.get("base"), target.get("head"), target.get("previous_head"),
-        (target.get("base_interaction") or {}).get("old_base"),
-    ]
-    if operation == "pr_comments":
-        for review in data["reviews"]:
-            commit = review.get("commit")
-            if commit and commit.get("oid"):
-                commits.append(commit["oid"])
-                commit["oid"] = short_commit_ref(commit["oid"])
-        records = [*data["comments"], *data["reviews"], *data["inline"]]
-    else:
-        records = data if isinstance(data, list) else [data]
-    for record in records:
-        for field in ("body", "title", "name", "workflow"):
-            if isinstance(record.get(field), str):
-                record[field] = display_commit_mentions(record[field], *commits)
-    output = json.dumps(data, ensure_ascii=False)
-    if operation == "pr_checks" and result.returncode == 8:
-        return "Checks pending.\n" + output
+    result = _gh(Path(target["root"]), *args)
+    if result.returncode == 4 or "HTTP 401" in result.stderr:
+        raise ValueError("GitHub authentication is required. Check gh auth status on the host.")
+    output = result.stdout if result.returncode == 0 else f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+    if len(output) > GITHUB_OUTPUT_LIMIT:
+        omitted = len(output) - GITHUB_OUTPUT_LIMIT
+        output = output[:GITHUB_OUTPUT_LIMIT] + f"\n[{omitted} characters omitted; narrow the query with --jq, --limit or a path to read the rest]"
     return output
 
 

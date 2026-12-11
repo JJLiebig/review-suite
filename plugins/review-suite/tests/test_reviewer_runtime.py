@@ -69,7 +69,7 @@ def test_published_tools_describe_the_records_for_each_turn(tmp_path):
     request = {"method": "tools/list"}
     read_tool, file_tool = respond(tmp_path, request)["tools"]
     assert read_tool["name"] == "github_read"
-    assert read_tool["inputSchema"]["required"] == ["operation", "number"]
+    assert read_tool["inputSchema"]["required"] == ["args"]
     assert file_tool["name"] == "file"
     description = file_tool["description"]
     assert "Submit one complete array of every actionable P0–P3 finding" in description
@@ -92,86 +92,38 @@ def test_published_tools_describe_the_records_for_each_turn(tmp_path):
         assert example in resolve_tool["description"]
 
 
-def test_github_reads_use_fixed_argv_and_leave_no_submission(tmp_path, monkeypatch):
-    head, reviewed, node_id = "a" * 40, "b" * 40, "c" * 40
-    target = tmp_path / "target.json"
-    target.write_text(json.dumps({"root": str(tmp_path), "head": head}))
+def test_github_read_allows_reads_and_refuses_writes(tmp_path, monkeypatch):
+    (tmp_path / "target.json").write_text(json.dumps({"root": str(tmp_path), "head": "a" * 40}))
     calls = []
-    outputs = iter([
-        (0, json.dumps({"number": 42, "body": f"commit {head}"}), ""),
-        (0, f"diff --git a/file b/file\n+value = '{head}'", ""),
-        (0, json.dumps({
-            "comments": [{"body": f"discussion of {reviewed}", "id": node_id}],
-            "reviews": [{"body": f"review of {reviewed}", "commit": {"oid": reviewed}}],
-        }), ""),
-        (0, '{"nameWithOwner":"Other/Repo","url":"https://github.com/Other/Repo"}', ""),
-        (0, json.dumps({"body": f"inline\u2028comment at {head}", "path": "file", "line": 2}) + "\n", ""),
-        (8, '[{"bucket":"pending"}]', ""), (1, '[{"bucket":"fail"}]', ""),
-        (0, '{"number":42}', ""), (0, '[{"body":"issue comment"}]', ""),
-        (4, "", "sensitive stderr must stay private"),
-    ])
 
     def run(argv, **kwargs):
         calls.append(argv)
-        assert kwargs["cwd"] == tmp_path
-        assert kwargs["stdin"] == subprocess.DEVNULL
         assert kwargs["env"]["GH_PROMPT_DISABLED"] == "1"
         assert "GH_REPO" not in kwargs["env"]
-        return subprocess.CompletedProcess(argv, *next(outputs))
+        return subprocess.CompletedProcess(argv, 0, "ok", "")
 
-    def read(**arguments):
+    def read(*args):
         return respond(tmp_path, {
-            "method": "tools/call",
-            "params": {"name": "github_read", "arguments": {"number": 42, **arguments}},
+            "method": "tools/call", "params": {"name": "github_read", "arguments": {"args": list(args)}},
         })
 
     monkeypatch.setattr(findings_tool.subprocess, "run", run)
     monkeypatch.setenv("GH_REPO", "Wrong/Checkout")
-    for arguments in [
-        {"operation": "pr_edit"}, {"operation": []}, {"operation": "pr", "number": True},
-        {"operation": "pr", "number": 0}, {"operation": "pr", "number": "--help"},
-        {"operation": "pr", "repo": "https://github.com/Other/Repo"},
-        {"operation": "pr", "repo": "Other/.."}, {"operation": "pr", "repo": "--arg/repo"},
+    for args in [
+        ("pr", "merge", "42"), ("issue", "comment", "1", "--body", "x"), ("api", "-X", "POST", "repos/o/r/issues"),
+        ("api", "--method=DELETE", "repos/o/r"), ("api", "graphql", "-f", "query=mutation { x }"),
+        ("auth", "status", "--show-token"), ("secret", "list"), ("pr", "view", "42", "--web"),
+        ("api", "repos/o/r/issues", "--input", "body.json"),
     ]:
-        assert read(**arguments)["isError"]
+        assert read(*args)["isError"], args
     assert calls == []
+    for args in [
+        ("pr", "view", "42", "--comments"), ("run", "view", "7", "--log"), ("search", "issues", "flaky"),
+        ("api", "repos/o/r/pulls/42/comments"), ("api", "graphql", "-f", "query=query { viewer { login } }"),
+    ]:
+        assert not read(*args).get("isError"), args
+    assert calls[3] == ["gh", "api", "--method", "GET", "repos/o/r/pulls/42/comments"]
     assert [path.name for path in tmp_path.iterdir()] == ["target.json"]
-
-    def output(operation, **arguments):
-        result = read(operation=operation, **arguments)
-        assert not result.get("isError")
-        return result["content"][0]["text"]
-
-    assert json.loads(output("pr", argv=["pr", "edit"])) == {"number": 42, "body": "commit aaaaaaa"}
-    assert output("pr_diff", repo="Other/Repo") == f"diff --git a/file b/file\n+value = '{head}'"
-    comments = json.loads(output("pr_comments", repo="Other/Repo"))
-    assert comments["comments"][0] == {"body": "discussion of bbbbbbb", "id": node_id}
-    assert comments["reviews"][0] == {"body": "review of bbbbbbb", "commit": {"oid": "bbbbbbb"}}
-    assert comments["inline"][0]["body"] == "inline\u2028comment at aaaaaaa"
-    assert "pending" in output("pr_checks")
-    assert json.loads(output("pr_checks"))[0]["bucket"] == "fail"
-    assert json.loads(output("issue"))["number"] == 42
-    assert json.loads(output("issue_comments"))[0]["body"] == "issue comment"
-    error = read(operation="pr")
-    assert error["isError"]
-    assert "authentication is required" in error["content"][0]["text"]
-    assert "sensitive stderr" not in error["content"][0]["text"]
-    assert calls == [
-        ["gh", "pr", "view", "--json", "number,title,state,body,url,author,baseRefName,headRefName", "42"],
-        ["gh", "pr", "diff", "--color", "never", "42", "--repo", "Other/Repo"],
-        ["gh", "pr", "view", "--json", "comments,reviews", "42", "--repo", "Other/Repo"],
-        ["gh", "repo", "view", "--json", "nameWithOwner,url", "Other/Repo"],
-        ["gh", "api", "--method", "GET", "--hostname", "github.com", "--paginate",
-         "repos/Other/Repo/pulls/42/comments", "--jq",
-         ".[] | {author: .user.login, body, path, line, original_line, url: .html_url}"],
-        ["gh", "pr", "checks", "--json", "name,workflow,state,bucket,link", "42"],
-        ["gh", "pr", "checks", "--json", "name,workflow,state,bucket,link", "42"],
-        ["gh", "issue", "view", "--json", "number,title,state,body,url,author,labels", "42"],
-        ["gh", "issue", "view", "--json", "comments", "--jq", ".comments", "42"],
-        ["gh", "pr", "view", "--json", "number,title,state,body,url,author,baseRefName,headRefName", "42"],
-    ]
-    assert [path.name for path in tmp_path.iterdir()] == ["target.json"]
-
 
 def test_confirmation_validates_against_bound_session(tmp_path):
     context = {
