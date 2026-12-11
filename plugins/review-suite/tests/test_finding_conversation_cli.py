@@ -92,8 +92,11 @@ def flow(monkeypatch, tmp_path, capsys):
         turns.append(kwargs)
         for read_status in during_turn:
             read_status()
+        response = resolves[kwargs["session_id"]]
+        if isinstance(response, Exception):
+            raise response
         return {
-            "submissions": resolves[kwargs["session_id"]],
+            "submissions": response,
             "turn_dir": kwargs["slot_dir"] / f"confirmation-{len(turns)}",
             "usage": {"output_tokens": 7},
             "cost_usd": 0.02,
@@ -540,3 +543,52 @@ def test_legacy_fast_cycle_can_restart_in_base_mode_with_the_same_brief(flow):
     assert successor["mode"]["effective"] == "base"
     assert successor["review_brief"] == state["review_brief"]
     assert flow["state"]()["superseded_by"]["review"] == successor_id
+
+
+def test_capped_reply_can_close_at_a_confirmed_head_after_rebase(flow):
+    cli = flow["cli"]
+    repo = flow["repo"]
+    low = {**FINDING, "severity": "P2"}
+    flow["responses"].append([[low], []])
+    flow["start"]()
+    _git(repo, "switch", "main")
+    _commit_file(repo, "base.txt", "updated base", "base change")
+    _git(repo, "switch", "change")
+    _git(repo, "rebase", "main")
+    fix = _commit_file(repo, "app.txt", "fixed", "fix after rebase")
+    cli("findings", "reply", json.dumps([[1, "fixed", fix, "Corrected"]]))
+    flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "addressed"]], "file": [low]}
+    assert cli()["status"] == "awaiting_reply"
+    assert (
+        cli("findings", "reply", '[[2,"rejected","Intentional"]]')["status"] == "ready"
+    )
+    result = cli()
+    assert result["done"] and result["accepted_head"] == fix
+
+
+def test_paid_confirmation_without_receipt_is_accounted_for_without_a_verdict(flow):
+    cli = flow["cli"]
+    flow["responses"].append([[FINDING], []])
+    flow["start"]()
+    cli("findings", "reply", '[[1,"rejected","Outside the scenario"]]')
+    flow["resolves"]["round-1-alpha"] = reviewer_runtime.ReviewerTurnError(
+        "Missing resolve receipt",
+        {
+            "turn_dir": "turn-without-receipt",
+            "usage": {"output_tokens": 7},
+            "cost_usd": 0.02,
+        },
+    )
+    with pytest.warns(UserWarning, match="Missing resolve receipt"):
+        assert cli()["status"] == "fast_cap"
+    state = flow["state"]()
+    assert [event["kind"] for event in state["comments"]["items"][0]["thread"]] == [
+        "rejected"
+    ]
+    record = review_suite_local.load_round(
+        flow["state_dir"] / "orchestrator" / "review-rounds", "round-1"
+    )
+    (turn,) = record["confirmation_turns"]
+    assert turn["review_status"] == "failed"
+    assert turn["usage"] == {"output_tokens": 7}
+    assert turn["cost_usd"] == 0.02

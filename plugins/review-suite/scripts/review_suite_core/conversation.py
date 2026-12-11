@@ -135,8 +135,8 @@ def update_stage(state, record, *, head=None, equivalent_head=None):
         head = head or state["identity"]["head"]
         previously_reviewed = (
             equivalent_head
-            or record.get("equivalent_reviewed_head")
             or record.get("conversation_head")
+            or record.get("equivalent_reviewed_head")
             or record["reviewed_head"]
         )
         replied = [item for item in items if item["status"] == "replied"]
@@ -191,21 +191,37 @@ def resume_sessions(state, root, record, *, state_dir, head, equivalent_head=Non
             f"<review_ledger>\n{comments.render_ledger_for_prompt(ledger)}\n</review_ledger>"
         )
         started = monotonic()
-        result = reviewer_runtime.run_reviewer_turn(
-            **session_args(root, run),
-            **scope,
-            reasoning_effort=run["reasoning_effort"],
-            service_tier=run.get("service_tier"),
-            prompt=prompt,
-            confirmation=context,
-            allow_unsafe_windows_wsl_fallback=bool(
-                (state.get("runtime") or {}).get("allow_unsafe_windows_wsl_fallback")
-            ),
-        )
+        try:
+            result = reviewer_runtime.run_reviewer_turn(
+                **session_args(root, run),
+                **scope,
+                reasoning_effort=run["reasoning_effort"],
+                service_tier=run.get("service_tier"),
+                prompt=prompt,
+                confirmation=context,
+                allow_unsafe_windows_wsl_fallback=bool(
+                    (state.get("runtime") or {}).get(
+                        "allow_unsafe_windows_wsl_fallback"
+                    )
+                ),
+            )
+            submissions = result["submissions"]
+        except reviewer_runtime.ReviewerTurnError as exc:
+            result = exc.result
+            submissions = None
+            warn(
+                f"Reviewer slot {run['slot']} could not confirm its findings: {exc}",
+                stacklevel=2,
+            )
         usage = result.get("usage") or {}
         cost_usd = result.get("cost_usd")
+        if submissions is None and (
+            not result.get("turn_dir") or not (usage or cost_usd is not None)
+        ):
+            return context, None, None
         turn = {
             "confirmation_id": Path(result["turn_dir"]).name,
+            "review_status": "completed" if submissions is not None else "failed",
             "confirmation_round": state["conversation_rounds"],
             "session_id": run["session_id"],
             "slot": run["slot"],
@@ -218,33 +234,37 @@ def resume_sessions(state, root, record, *, state_dir, head, equivalent_head=Non
             "usage": usage,
             "cost_usd": compute_cost_usd(run, usage) if cost_usd is None else cost_usd,
         }
-        return context, result["submissions"], turn
+        return context, submissions, turn
 
     selected = [
         run for run in payload["runs"] if (run["slot"], run["session_id"]) in pending
     ]
     if len(selected) != len(pending):
         raise ValueError("Reviewer session is missing; restart this review")
-    receipts = []
+    outcomes = []
     with ThreadPoolExecutor() as pool:
         pending_turns = [(run, pool.submit(resume, run)) for run in selected]
         for run, turn in pending_turns:
             try:
-                receipts.append(turn.result())
-            except (reviewer_runtime.ReviewerTurnError, OSError, TimeoutExpired) as exc:
+                outcomes.append(turn.result())
+            except (OSError, TimeoutExpired) as exc:
                 warn(
                     f"Reviewer slot {run['slot']} could not confirm its findings: {exc}",
                     stacklevel=2,
                 )
-    if receipts:
-        payload.setdefault("confirmation_turns", []).extend(
-            turn for _, _, turn in receipts
-        )
+    recorded_turns = [turn for _, _, turn in outcomes if turn is not None]
+    if recorded_turns:
+        payload.setdefault("confirmation_turns", []).extend(recorded_turns)
         write_round(Path(record["round_state_dir"]), payload)
         apply_review_cost_delta_best_effort(
             state_dir=state_dir, review_cwd=root, record=payload
         )
-    for context, submissions, _turn in receipts:
+    receipts = [
+        (context, submissions)
+        for context, submissions, _ in outcomes
+        if submissions is not None
+    ]
+    for context, submissions in receipts:
         attribution = {key: value for key, value in context.items() if key != "ledger"}
         comments.apply_confirm_verdicts(ledger, submissions["resolve"], **attribution)
         comments.add_round_comments(
