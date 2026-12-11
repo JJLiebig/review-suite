@@ -110,42 +110,45 @@ def reply(state, replies, *, root, head, equivalent_head=None):
     record = current_round(state)
     # Validate tuple shape and coverage before inspecting any supplied SHAs.
     ledger = deepcopy(state["comments"])
-    comments.apply_worker_replies(ledger, replies, round_id=record["round_id"])
-    items = {item["id"]: item for item in ledger["items"]}
-    for row in replies:
-        item = items[row[0]]
-        if row[1] == "fixed":
-            sha = resolve_ref(root, row[2] + "^{commit}")
-            start = (
-                equivalent_head
-                or record.get("conversation_heads", {}).get(item["reviewer_slot"])
-                or item["reviewed_head"]
-            )
-            if not (
-                is_ancestor(root, start, sha)
-                and is_ancestor(root, sha, head)
-                and has_committed_diff(root, start, sha)
-                and has_committed_diff(root, start, head)
-            ):
-                raise ValueError(
-                    f"Finding #{item['id']} requires a committed fix on the review branch"
-                )
-            item["thread"][-1]["sha"] = sha
+    answered = comments.apply_worker_replies(ledger, replies, round_id=record["round_id"])
+    fixed = [item for item in answered if item["thread"][-1]["kind"] == "fixed"]
+    if head not in (state["identity"]["head"], equivalent_head) and not fixed:
+        raise ValueError("A changed head requires a committed fix reply")
+    for item in fixed:
+        event = item["thread"][-1]
+        invalid_fix = f"Finding #{item['id']} requires a committed fix on the review branch"
+        try:
+            sha = resolve_ref(root, event["sha"] + "^{commit}")
+        except ValueError:
+            raise ValueError(invalid_fix) from None
+        start = (
+            equivalent_head
+            or record.get("conversation_heads", {}).get(item["reviewer_slot"])
+            or item["reviewed_head"]
+        )
+        if not (
+            sha.startswith(event["sha"].lower())
+            and is_ancestor(root, start, sha)
+            and is_ancestor(root, sha, head)
+            and has_committed_diff(root, start, sha)
+            and has_committed_diff(root, start, head)
+        ):
+            raise ValueError(invalid_fix)
+        event["sha"] = sha
     state["comments"] = ledger
     if cap_reached(state):
-        dispose_capped_replies(record, ledger, replies, head, equivalent_head)
+        dispose_capped_replies(record, answered, head, equivalent_head)
     update_stage(state, record)
 
 
-def dispose_capped_replies(record, ledger, replies, head, equivalent_head):
+def dispose_capped_replies(record, answered, head, equivalent_head):
     previously_reviewed = (
         equivalent_head
         or record.get("conversation_head")
         or record.get("equivalent_reviewed_head")
         or record["reviewed_head"]
     )
-    ids = {row[0] for row in replies}
-    replied = [item for item in ledger["items"] if item["id"] in ids and item["status"] == "replied"]
+    replied = [item for item in answered if item["status"] == "replied"]
     if head != previously_reviewed and not any(item["thread"][-1].get("sha") == head for item in replied):
         return
     for item in replied:
@@ -169,21 +172,22 @@ def update_stage(state, record):
         state["stage"] = "ready"
 
 
-def allocate_confirmations(state, record):
-    pending = {
-        (item["reviewer_slot"], item["reviewer_session_id"])
-        for item in round_items(state, record)
-        if item["status"] == "replied"
-    }
-    selected = [
-        run for run in read_round(record)["runs"] if (run["slot"], run["session_id"]) in pending
-    ]
-    if len(selected) != len(pending):
+def allocate_confirmations(record, items):
+    pending = {}
+    for item in items:
+        key = (item["reviewer_slot"], item["reviewer_session_id"])
+        pending.setdefault(key, []).append(item["id"])
+    attempts = []
+    for run in read_round(record)["runs"]:
+        key = (run["slot"], run["session_id"])
+        if ids := pending.pop(key, None):
+            attempts.append({
+                "slot": key[0], "session_id": key[1], "confirmation_id": uuid4().hex,
+                "finding_ids": ids,
+            })
+    if pending:
         raise ValueError("Reviewer session is missing; restart this review")
-    record["pending_confirmations"] = [
-        {"slot": run["slot"], "session_id": run["session_id"], "confirmation_id": uuid4().hex}
-        for run in selected
-    ]
+    record["pending_confirmations"] = attempts
 
 
 def confirmation_accounting(run, result, attempt, previous_turns):
@@ -235,7 +239,11 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
         own_items = comments.comments_for_session(
             ledger, round_id=round_id, reviewer_slot=run["slot"], reviewer_session_id=run["session_id"],
         )
-        ids = [item["id"] for item in own_items if item["status"] == "replied"]
+        ids = attempt.get("finding_ids")
+        if ids is None:
+            # Attempts claimed by older versions included every replied item in the session.
+            ids = [item["id"] for item in own_items if item["status"] == "replied"]
+        selected = {"items": [item for item in own_items if item["id"] in ids]}
         start = (
             equivalent_head
             or record.get("conversation_heads", {}).get(run["slot"])
@@ -247,7 +255,7 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
             "File new findings only for regressions introduced by those fixes. "
             f"Resolve exactly these finding IDs: {ids}. Submit one verdict per ID; no other IDs.\n\n"
             f"<review_brief>\n{state.get('review_brief') or ''}\n</review_brief>\n"
-            f"<review_ledger>\n{comments.render_ledger_for_prompt({'items': own_items})}\n</review_ledger>"
+            f"<review_ledger>\n{comments.render_ledger_for_prompt(selected)}\n</review_ledger>"
         )
         allow_fallback = bool((state.get("runtime") or {}).get("allow_unsafe_windows_wsl_fallback"))
         try:
@@ -263,7 +271,7 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
                         "reasoning_effort": run["reasoning_effort"],
                         "service_tier": run.get("service_tier"),
                         "prompt": prompt,
-                        "confirmation": {"ledger": ledger, **attribution},
+                        "confirmation": {"ledger": selected, **attribution},
                         "allow_unsafe_windows_wsl_fallback": allow_fallback,
                     }, default=str),
                 )
@@ -309,13 +317,13 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
             "usage": usage,
             "cost_usd": cost_usd,
         }
-        return attribution, submissions, receipt
+        return attribution, ids, submissions, receipt
 
     with ThreadPoolExecutor() as pool:
         outcomes = list(pool.map(resume, record["pending_confirmations"]))
     head_matches = head_is_current()
     recorded_turns = {turn["confirmation_id"]: turn for turn in payload.get("confirmation_turns", [])}
-    for attribution, submissions, turn in outcomes:
+    for attribution, ids, submissions, turn in outcomes:
         # The round is written before the cycle. Never revive an attempt whose
         # receipt was already rejected (including a checkout change).
         recorded = recorded_turns.get(turn["confirmation_id"])
@@ -325,7 +333,8 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
         if submissions is not None:
             updated = deepcopy(state["comments"])
             try:
-                comments.apply_confirm_verdicts(updated, submissions["resolve"], **attribution)
+                selected = {"items": [item for item in updated["items"] if item["id"] in ids]}
+                comments.apply_confirm_verdicts(selected, submissions["resolve"], **attribution)
                 comments.add_round_comments(
                     updated,
                     submissions.get("file", []),
