@@ -109,8 +109,8 @@ def apply_worker_replies(ledger: Ledger, replies: list, *, round_id: str) -> Non
     The caller verifies that each fixed SHA identifies a committed code fix.
     """
     items = _round_items(ledger, round_id)
-    if any(item["status"] in ("replied", "deadlock") for item in items):
-        raise ValueError("Resolve outstanding reviewer replies or deadlocks first")
+    if any(item["status"] == "deadlock" for item in items):
+        raise ValueError("Resolve outstanding deadlocks first")
     updates = []
     for item, args in _match_all([i for i in items if i["status"] in PENDING], replies):
         match args:
@@ -125,10 +125,11 @@ def apply_worker_replies(ledger: Ledger, replies: list, *, round_id: str) -> Non
                 event = _event("worker", "rejected", text=_text(reason, "reason"))
             case _:
                 raise ValueError("Expected [id, fixed, sha, how] or [id, rejected, reason]")
-        updates.append((item, event))
-    for item, event in updates:
+        status = "deadlock" if item["status"] == "not_addressed" and event["kind"] == "rejected" else "replied"
+        updates.append((item, event, status))
+    for item, event, status in updates:
         item["thread"].append(event)
-        item["status"] = "replied"
+        item["status"] = status
 
 
 def apply_confirm_verdicts(
@@ -225,10 +226,14 @@ def _label(item: Comment) -> str:
 
 def render_findings_list(ledger: Ledger, *, round_id: str) -> str:
     return "\n".join(
-        _label(item) + (
-            f"\n  Reviewer: {item['thread'][-1]['text']}"
-            if item["status"] == "not_addressed" else ""
-        )
+        "\n".join([
+            _label(item),
+            *(
+                f"  Reviewer: {event['text']}" if event["kind"] == "maintain"
+                else f"  Caller requires a fix: {event['text']}"
+                for event in item["thread"] if event["kind"] in ("maintain", "decide_accept")
+            ),
+        ])
         for item in _round_items(ledger, round_id) if item["status"] in PENDING
     )
 

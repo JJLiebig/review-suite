@@ -147,6 +147,9 @@ def test_deadlock_and_caller_decisions_are_durable():
     with pytest.raises(ValueError):
         comments.apply_caller_decision(ledger, 1, "accept", reason="changed mind", by="user")
     assert comments.has_open_p1(ledger)
+    pending = comments.render_findings_list(ledger, round_id=ROUND)
+    assert "Reviewer: reachable" in pending
+    assert "Caller requires a fix: verified failure" in pending
     with pytest.raises(ValueError, match="caller decision"):
         reply(ledger, [[2, "rejected", "same objection"]])
     reply(ledger, [[2, "fixed", FIX[:4], "corrected"]])
@@ -191,6 +194,23 @@ def test_deslop_blocking_fix_must_resume_instead_of_starting_fresh():
     assert comments.has_open_p1(ledger)
     resolve(ledger, [[1, "addressed"]])
     assert not comments.has_open_p1(ledger)
+
+
+def test_rejection_after_maintained_fix_deadlocks_without_another_reviewer_turn():
+    ledger = comments.new_ledger()
+    file(ledger, "P2")
+    file(ledger, "P2", slot="beta", session="session-b")
+    reply(ledger, [[1, "fixed", FIX, "first fix"], [2, "fixed", FIX, "first fix"]])
+    resolve(ledger, [[1, "maintain", "still fails"]])
+    resolve(ledger, [[2, "maintain", "still fails"]], slot="beta", session="session-b")
+    reply(ledger, [[1, "rejected", "outside scope"], [2, "fixed", FIX, "second fix"]])
+    assert comments.status_counts(ledger)["deadlock"] == 1
+    assert comments.status_counts(ledger)["replied"] == 1
+    comments.apply_caller_decision(ledger, 1, "accept", reason="in scope", by="user")
+    reply(ledger, [[1, "fixed", FIX, "fixed as requested"]])
+    resolve(ledger, [[1, "addressed"]])
+    resolve(ledger, [[2, "addressed"]], slot="beta", session="session-b")
+    assert not comments.active_sessions(ledger, round_id=ROUND)
 
 
 def test_markdown_keeps_multiline_finding_and_reply_inside_their_items():
