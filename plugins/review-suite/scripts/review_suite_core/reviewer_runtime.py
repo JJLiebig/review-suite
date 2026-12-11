@@ -25,6 +25,7 @@ from .opencode_driver import (
 from .opencode_runtime import OPENCODE_REVIEW_SYSTEM_PROMPT, opencode_reasoning_variant, opencode_review_env
 from .patch_identity import git
 from .review_backend import split_review_backend_model
+from .workflow_state import merge_base, resolve_ref
 
 
 class ReviewerTurnError(RuntimeError):
@@ -198,7 +199,24 @@ def run_reviewer_turn(
     ):
         raise ValueError("Confirmation requires the matching reviewer session")
     turn = slot / (turn_id or uuid4()).hex
+    head = resolve_ref(root, commit_end or commit or (confirmation or {}).get("reviewed_head") or "HEAD")
+    if commit:
+        _, *parents = git(root, "rev-list", "--parents", "-n", "1", head).decode("ascii").split()
+        snapshot_base = parents[0] if parents else None
+    elif base:
+        snapshot_base = resolve_ref(root, base) if commit_end else merge_base(root, base, head)
+    else:
+        snapshot_base = None
     turn.mkdir(mode=0o700, parents=True)
+    snapshot = {"root": str(root), "head": head, "base": snapshot_base}
+    if interaction_diffs:
+        flagged_diff = interaction_diffs["Flagged base diff"]
+        separator = flagged_diff.index("--")
+        snapshot["base_interaction"] = {
+            "old_base": flagged_diff[separator - 2],
+            "paths": flagged_diff[separator + 1:],
+        }
+    (turn / "target.json").write_text(json.dumps(snapshot), encoding="utf-8")
     if confirmation is not None:
         (turn / "confirmation.json").write_text(json.dumps(confirmation), encoding="utf-8")
     command, env, patch = _launch(

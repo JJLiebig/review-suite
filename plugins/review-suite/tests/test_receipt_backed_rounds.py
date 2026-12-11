@@ -14,6 +14,7 @@ import review_suite_arena as arena
 import review_suite_local as local
 from review_suite_core import reviewer_runtime
 from review_suite_core.findings_tool import respond
+from test_review_orchestrator_cli import _commit_file, _init_repo
 
 
 @pytest.mark.parametrize(("graded", "omit_receipt", "delta"), [
@@ -21,16 +22,18 @@ from review_suite_core.findings_tool import respond
 ])
 def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, omit_receipt, delta):
     repository = tmp_path / "repo"
-    repository.mkdir()
+    _init_repo(repository)
+    base = _commit_file(repository, "src.py", "before\n", "base")
+    head = _commit_file(repository, "src.py", "one\ntwo\nthree\n", "reviewed")
     state_dir = tmp_path / "state"
     variants = [{"id": key, "model": "gpt-6.2-sol", "reasoning_effort": "low",
                  "state": "active"} for key in ("one", "two")]
     roster = {"settings": {}, "variants": variants}
-    scope = {"base": "branch-base", "merge_base": "merge-sha", "reviewed_head": "head-sha"}
+    scope = {"base": "branch-base", "merge_base": base, "reviewed_head": head}
     if delta:
         scope["patch_delta"] = {"reviewed_base": "prior-base", "reviewed_head": "prior-head"}
     expected_launches = 1 if delta else 2
-    finding = {"severity": "P1", "path": "src.py", "line": 42, "text": "Wrong input is accepted."}
+    finding = {"severity": "P1", "path": "src.py", "line": 3, "text": "Wrong input is accepted."}
     started = []
     launches = []
     monkeypatch.setattr(local, "_base_review_scope", lambda **_: (scope, "base"))
@@ -51,7 +54,7 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
     })
 
     def launch_provider(backend, model, effort, root, turn, target, *args):
-        assert (target.base, target.commit_end) == ("merge-sha", "head-sha")
+        assert (target.base, target.commit_end) == (base, head)
         return ["fake-provider", str(turn)], None, None
 
     def fake_provider(command, *, input, **kwargs):
@@ -191,6 +194,10 @@ def test_arena_reroll_cannot_mix_receipts_from_different_patches(tmp_path, monke
 
 
 def test_interrupted_worker_recovers_native_session_and_validated_filing(tmp_path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    head = _commit_file(repo, "example.py", "one\n", "reviewed")
+    (tmp_path / "target.json").write_text(json.dumps({"root": str(repo), "head": head, "base": None}))
     (tmp_path / "stdout.json").write_text(
         '{"type":"thread.started","thread_id":"native"}\n{"type":"unfinished'
     )

@@ -9,6 +9,7 @@ import pytest
 from review_deslop import build_prompt as build_deslop_prompt
 from review_suite_core import lens_runtime, reviewer_runtime
 from review_suite_core.findings_tool import respond
+from test_review_orchestrator_cli import _commit_file, _git, _init_repo
 
 
 def _call(turn, name, records):
@@ -22,14 +23,36 @@ def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
     first, other = tmp_path / "first", tmp_path / "other"
     first.mkdir()
     other.mkdir()
+    root = tmp_path / "repo"
+    _init_repo(root)
+    _commit_file(root, "deleted.txt", "one\ntwo\n", "base")
+    base = _commit_file(root, "src/a", "one\ntwo\nthree\nfour\n", "base file")
+    _git(root, "rm", "deleted.txt")
+    head = _commit_file(root, "src/a", "one\ntwo\nthree", "reviewed")
+    _commit_file(root, "src/a", "one\ntwo\nthree\nfour\n", "later head")
+    (first / "target.json").write_text(json.dumps({"root": str(root), "head": head, "base": base}))
 
-    assert _call(first, "file", [{"severity": "P1", "path": "a", "line": 0, "text": "bad"}])["isError"]
-    assert not (first / "file.json").exists()
-    finding = [{"severity": "P1", "path": "a", "line": 1, "text": "bad"}]
-    assert not _call(first, "file", finding).get("isError")
+    finding = {"severity": "P1", "path": str(root / "src/a"), "line": 3, "text": "Finding"}
+    deleted = {**finding, "path": "./deleted.txt", "line": 2}
+    errors = (
+        ({"line": 0}, "positive integer"),
+        ({"line": 4}, "valid lines are 1–3"),
+        ({"path": "../outside"}, "inside the reviewed repository"),
+        ({"path": "src"}, "has no file"),
+    )
+    for change, expected in errors:
+        response = _call(first, "file", [deleted, {**finding, **change}])
+        assert response["isError"]
+        message = response["content"][0]["text"]
+        assert expected in message
+        assert "call file again with the full array" in message
+        assert not (first / "file.json").exists()
+    assert not _call(first, "file", [deleted, finding]).get("isError")
     assert _call(first, "file", [])["isError"]
     assert not _call(other, "file", []).get("isError")
-    assert json.loads((first / "file.json").read_text()) == finding
+    assert json.loads((first / "file.json").read_text()) == [
+        {**deleted, "path": "deleted.txt"}, {**finding, "path": "src/a"},
+    ]
     assert json.loads((other / "file.json").read_text()) == []
     assert _call(first, "resolve", [])["isError"]
 
@@ -78,10 +101,16 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
     tmp_path, monkeypatch, session, submit, reported, expected,
 ):
     root = (tmp_path / ".worktrees" / "repo").resolve()
-    root.mkdir(parents=True)
+    root.parent.mkdir()
+    _init_repo(root)
+    head = _commit_file(root, "src.py", "line\n", "reviewed")
     slot = tmp_path / "slot"
+    original_run = subprocess.run
+    finding = {"severity": "P2", "path": "src.py", "line": 1, "text": "Finding"}
 
     def run(command, **kwargs):
+        if command[0] == "git":
+            return original_run(command, **kwargs)
         assert command[-1] == "-"
         if session:
             assert command[-3:] == ["resume", session, "-"]
@@ -112,10 +141,14 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
         assert "Preserve authentication, authorization" in simplification
         assert "Trace each realistic trigger" in correctness
         assert "This is a simplification review." in kwargs["input"]
-        assert "P0, P1, P2, or P3" in kwargs["input"]
-        assert "positive integer" in kwargs["input"]
+        if session and submit:
+            assert "mcp__findings__resolve" in kwargs["input"]
+            assert not _call(turn, "resolve", []).get("isError")
+        else:
+            assert "P0, P1, P2, or P3" in kwargs["input"]
+            assert "positive integer" in kwargs["input"]
         if submit:
-            _call(turn, "file", [])
+            assert not _call(turn, "file", [finding]).get("isError")
         output = "\n".join(map(json.dumps, [
             {"type": "thread.started", "thread_id": reported},
             {"type": "item.completed", "item": {"type": "agent_message", "text": "clean"}},
@@ -130,13 +163,17 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
     kwargs = dict(
         slot_dir=slot, review_root=root, model="gpt-6.2-sol", reasoning_effort="low",
         prompt=build_deslop_prompt(base="main"), session_id=session,
+        confirmation={
+            "ledger": {"items": []}, "round_id": "round", "reviewer_slot": "slot",
+            "reviewer_session_id": session, "reviewed_head": head,
+        } if session and submit else None,
     )
     if expected:
         with pytest.raises(RuntimeError, match=expected):
             reviewer_runtime.run_reviewer_turn(**kwargs)
     else:
         result = reviewer_runtime.run_reviewer_turn(**kwargs)
-        assert result["submissions"] == {"file": []}
+        assert result["submissions"] == {"file": [finding], **({"resolve": []} if session else {})}
         assert result["session_id"] == "native"
         assert result["usage"] == {"output_tokens": 4}
         assert result["turn_dir"].is_dir()
@@ -167,6 +204,7 @@ def test_opencode_failure_preserves_structured_capacity_and_existing_filing(tmp_
     root, slot = tmp_path / "repo", tmp_path / "slot"
     root.mkdir()
     monkeypatch.setattr(reviewer_runtime, "_launch", lambda *args: (["opencode"], None, None))
+    monkeypatch.setattr(reviewer_runtime, "resolve_ref", lambda *args: "head")
 
     def run(command, **kwargs):
         turn = next(slot.iterdir())
@@ -209,6 +247,8 @@ def test_claude_subscription_preflight_reports_unavailability(tmp_path, monkeypa
     root = tmp_path / "repo"
     root.mkdir()
     monkeypatch.setattr(reviewer_runtime, "_write_target_patch", lambda *args: None)
+    monkeypatch.setattr(reviewer_runtime, "resolve_ref", lambda *args: "head")
+    monkeypatch.setattr(reviewer_runtime, "merge_base", lambda *args: "base")
     monkeypatch.setattr(reviewer_runtime, "has_claude_subscription", lambda *args: False)
     with pytest.raises(reviewer_runtime.ReviewerTurnError, match="subscription login is required") as exc:
         reviewer_runtime.run_reviewer_turn(
@@ -222,6 +262,7 @@ def test_missing_provider_executable_is_an_adapter_error(tmp_path, monkeypatch):
     root = tmp_path / "repo"
     root.mkdir()
     monkeypatch.setattr(reviewer_runtime, "_launch", lambda *args: (["opencode"], None, None))
+    monkeypatch.setattr(reviewer_runtime, "resolve_ref", lambda *args: "head")
 
     def missing(*args, **kwargs):
         raise FileNotFoundError("opencode")
@@ -239,19 +280,20 @@ def test_missing_provider_executable_is_an_adapter_error(tmp_path, monkeypatch):
 def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     backend, tmp_path, monkeypatch,
 ):
-    from test_review_orchestrator_cli import _commit_file, _init_repo
     from review_suite_core.patch_identity import interaction_diffs
 
     root, slot = tmp_path / "repo", tmp_path / "slot"
     _init_repo(root)
+    _commit_file(root, "deleted.txt", "removed contract\n", "original contract")
     old = _commit_file(root, "shared.txt", "old contract\n", "base")
     _commit_file(root, "unrelated.txt", "unrelated base hunk\n", "unrelated")
+    _git(root, "rm", "deleted.txt")
     base = _commit_file(root, "shared.txt", "new contract\n", "change contract")
     _commit_file(root, "unrelated-pr.txt", "unrelated PR hunk\n", "unrelated PR")
     head = _commit_file(root, "shared.txt", "new consumer\n", "consumer")
     diffs = interaction_diffs(
         {"repo": str(root), "reviewed_base": old, "accepted_base": base, "accepted_head": head},
-        {"reason": "shared_paths", "paths": ["shared.txt"]},
+        {"reason": "shared_paths", "paths": ["shared.txt", "deleted.txt"]},
     )
     original_run = subprocess.run
     calls = []
@@ -274,7 +316,7 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
             assert "--restricted" in command
             event = {"subtype": "success", "session_id": "native", "result": "clean",
                      "modelUsage": {"claude-sonnet-5-5": {}}}
-        assert not _call(turn, "file", []).get("isError")
+        assert not _call(turn, "file", findings).get("isError")
         kwargs["stdout"].write((json.dumps(event) + "\n").encode())
         return subprocess.CompletedProcess(command, 0)
 
@@ -287,10 +329,14 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     monkeypatch.setattr(reviewer_runtime, "_usage_from_export", lambda *args, **kwargs: ({}, None))
     monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
     models = {"claude": "claude::claude-sonnet-5-5", "opencode": "opencode::opencode-go/glm-5.4"}
+    findings = [
+        {"severity": "P1", "path": "shared.txt", "line": 1, "text": "Consumer violates contract"},
+        {"severity": "P1", "path": "deleted.txt", "line": 1, "text": "Consumer still needs this contract"},
+    ]
     result = reviewer_runtime.run_reviewer_turn(
         slot_dir=slot, review_root=root, model=models[backend], reasoning_effort="low",
         prompt="Inspect the scoped interaction.", base=base, commit_end=head,
         interaction_diffs=diffs,
     )
-    assert result["submissions"] == {"file": []}
+    assert result["submissions"] == {"file": findings}
     assert len(calls) == 1
