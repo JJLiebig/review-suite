@@ -223,7 +223,8 @@ def test_bare_id_runs_clean_base_deslop_and_signoff_in_one_call(flow, monkeypatc
     flow["responses"].extend([[[], []], [[]], [[]]])
     output = flow["cli"](raw=True)
     prerequisite, command = output.splitlines()
-    assert prerequisite == "Push the reviewed commit and create or update the PR."
+    assert "Push the reviewed commit and create or update the PR." in prerequisite
+    assert "--github-result" in prerequisite
     assert command.endswith(f"--id {REVIEW_ID} --github-review")
     assert [step["step_name"] for step in flow["rounds"]] == ["base-signoff", "deslop", "final-signoff"]
 
@@ -418,6 +419,20 @@ def test_deadlock_exposes_caller_command_and_records_decision(flow, choice):
     else:
         assert not result["done"]
         assert len(flow["turns"]) == 1
+
+
+def test_deadlock_keeps_the_reviewer_reason_when_a_worker_rejects_after_a_fix(flow):
+    cli = flow["cli"]
+    flow["responses"].append([[{**FINDING, "severity": "P2"}], []])
+    flow["start"]("base")
+    fix = _commit_file(flow["repo"], "app.txt", "first fix", "fix")
+    flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "maintain", "The old call still exists."]]}
+    assert cli("reply", json.dumps([[1, "fixed", fix, "Updated a caller"]]))["status"] == "awaiting_reply"
+
+    output = cli("reply", '[[1,"rejected","The old call is unreachable."]]', raw=True)
+    assert "Worker rejected: The old call is unreachable." in output
+    assert "Reviewer: The old call still exists." in output
+    assert len(flow["turns"]) == 1
 
 
 def test_fast_cap_requires_escalation_for_blocking_fixes_and_retains_mixed_rejections(
@@ -716,6 +731,56 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome
     assert binding["base"] == _git(repo, "rev-parse", "main")
     assert binding["patch"] == state["review_patch"]["patch"]
     assert "Review result:" not in flow["rounds"][-1]["prompt"]
+
+
+def test_interrupted_base_checks_use_fast_escalation_after_two_failed_receipts(flow, monkeypatch):
+    cli = flow["cli"]
+    repo = flow["repo"]
+    flow["responses"].extend([[[], []], [None], [None]])
+    flow["start"]()
+    _git(repo, "switch", "main")
+    _git(repo, "mv", "base.txt", "renamed-base.txt")
+    _git(repo, "commit", "-m", "rename shared contract")
+    _git(repo, "switch", "change")
+    _git(repo, "rebase", "main")
+    run = review_suite_arena.run_receipt_review_step
+
+    def interrupted(**kwargs):
+        run(**kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_suite_arena, "run_receipt_review_step", interrupted)
+        for _ in range(2):
+            with pytest.raises(KeyboardInterrupt):
+                cli("--check-base-interaction")
+
+    output = cli("--check-base-interaction", raw=True)
+    assert "--restart-mode base" in output == cli(raw=True)
+    assert len(flow["rounds"]) == 3
+
+
+def test_base_interaction_convergence_decision_routes_to_restart(flow):
+    cli = flow["cli"]
+    repo = flow["repo"]
+    flow["responses"].extend([[[FINDING], []], [[FINDING], []], [[], []], [[]], [[FINDING]]])
+    flow["start"]("base")
+    for finding_id in (1, 2):
+        fix = _commit_file(repo, "app.txt", f"fix {finding_id}", "fix")
+        cli("reply", json.dumps([[finding_id, "fixed", fix, "Corrected the result"]]))
+
+    _git(repo, "switch", "main")
+    _git(repo, "mv", "base.txt", "renamed-base.txt")
+    _git(repo, "commit", "-m", "rename shared contract")
+    _git(repo, "switch", "change")
+    _git(repo, "rebase", "main")
+    cli("--check-base-interaction")
+    fix = _commit_file(repo, "app.txt", "base interaction fix", "fix")
+    assert cli("reply", json.dumps([[3, "fixed", fix, "Corrected the base interaction"]]))["status"] == "convergence_pause"
+
+    output = cli("--convergence-decision", "replan", raw=True)
+    assert "--restart-brief" in output == cli(raw=True)
+    assert len(flow["rounds"]) == 5
 
 
 def test_start_routes_an_interrupted_base_check_to_recovery(flow, monkeypatch):

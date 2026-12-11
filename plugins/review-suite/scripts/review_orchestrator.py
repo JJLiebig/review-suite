@@ -2784,7 +2784,8 @@ def _render_worker(state, *, state_dir):
     head = _identity_head(state)
     summary = review_ladder_summary(state, current_head=head)
     check_base = state.get("base_interaction_pending") or summary.get("base_interaction", {}).get("check")
-    if check_base and stage not in conversation.STAGES and not fast_retry_capped(state):
+    base_check_stage = stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF, STAGE_DECISION_PENDING}
+    if check_base and base_check_stage and not fast_retry_capped(state):
         write_text(_review_command(state["public_id"], "--check-base-interaction", state_dir=state_dir))
         return 0
     if summary["done"] and head and _current_cycle_identity_if_compatible(state):
@@ -2808,7 +2809,7 @@ def _render_worker(state, *, state_dir):
         write_text(_review_command(state["public_id"], "--convergence-decision", "|".join(choice.lower() for choice in choices), state_dir=state_dir))
     else:
         if action.get("after") == "PR create/update":
-            write_text("Push the reviewed commit and create or update the PR.")
+            write_text("Push the reviewed commit and create or update the PR. Record the outcome with --github-result after review.")
         if action.get("next"):
             write_text("Inspect the stored reviewer output with --show-findings before grading.")
         if note := action.get("note"):

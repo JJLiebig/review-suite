@@ -393,7 +393,13 @@ def fast_retry_capped(state: dict[str, Any]) -> bool:
     if stage in {"created", "retry-requested"}:
         return action.get("kind") != "arena-blocked"
     pending = state.get("base_interaction_pending")
-    if stage != "decision-pending" or not pending:
+    if not pending:
+        return False
+    if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
+        # A blocked round can be recovered before the cycle records its
+        # decision stage. The check clears its ID after collecting the receipt.
+        return not pending.get("round_id")
+    if stage != "decision-pending":
         return False
     # During a retry the previous decision still names the failed first round.
     # Only use it when the retry has cleared the blocked round's id.

@@ -253,7 +253,7 @@ def render_findings_list(
     def render(item: Comment) -> str:
         if item["status"] == "deadlock":
             objection = next(event["text"] for event in reversed(item["thread"]) if event["kind"] == "rejected")
-            reason = item["thread"][-1]["text"]
+            reason = next(event["text"] for event in reversed(item["thread"]) if event["kind"] == "maintain")
             return (
                 f"#{item['id']} deadlock — caller decides\n  {_label(item)}"
                 f"\n  Worker rejected: {objection}\n  Reviewer: {reason}"
