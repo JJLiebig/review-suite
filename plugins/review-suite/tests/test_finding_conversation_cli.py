@@ -597,12 +597,17 @@ def test_paid_confirmation_without_receipt_is_accounted_for_without_a_verdict(fl
 def test_deslop_confirmed_fix_keeps_one_session_then_final_signoff_can_restart(flow):
     cli = flow["cli"]
     flow["responses"].extend([[[], []], [[FINDING]], [[FINDING]], [[]]])
-    flow["start"]("base", skip_deslop=False)
+    cli(
+        "--cd", str(flow["repo"]), "--base", "main", "--mode", "base", "--no-arena",
+        "--model", "gpt-5.6-sol", "--reasoning", "medium",
+    )
     assert "conformance" not in json.loads(cli("--show-status", "--json"))
 
     assert cli()["conformance"] == "MATERIALLY_DRIFTED"
     deslop = flow["rounds"][-1]
-    assert deslop["reviewer_count"] == 1
+    assert (deslop["reviewer_count"], deslop["model"], deslop["reasoning_effort"]) == (
+        1, "gpt-5.6-sol", "medium",
+    )
     assert "P0/P1 only for material drift" in deslop["review_prompt"]
     fix = _commit_file(flow["repo"], "app.txt", "simpler", "deslop fix")
     cli("findings", "reply", json.dumps([[1, "fixed", fix, "Remove duplicate work"]]))

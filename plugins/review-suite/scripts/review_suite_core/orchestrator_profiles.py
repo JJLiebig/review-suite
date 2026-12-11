@@ -373,6 +373,12 @@ def _normalize_step(
     model, effort, default_service_tier = _model_from_step(
         raw_step, stable_defaults=stable_defaults, field=field
     )
+    tier = _service_tier(raw_step, default=default_service_tier, field=field)
+    if kind == "deslop":
+        from .config import LensModelConfig, override_model_config
+
+        normalized = override_model_config(LensModelConfig(model, effort, tier), {})
+        model, effort, tier = normalized.model, normalized.reasoning_effort, normalized.service_tier
     task_class = "deep_review" if name == f"deep-signoff{name_suffix}" else "base_review"
     return OrchestratorProfileStep(
         kind=kind,
@@ -382,7 +388,7 @@ def _normalize_step(
         count=_positive_int(raw_step.get("count"), field=f"{field}.count"),
         model=model,
         reasoning_effort=effort,
-        service_tier=_service_tier(raw_step, default=default_service_tier, field=field),
+        service_tier=tier,
     )
 
 

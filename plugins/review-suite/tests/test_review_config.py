@@ -46,6 +46,18 @@ def test_final_signoff_job_override(tmp_path: Path, mode: str) -> None:
     assert steps[0].reasoning_effort == "medium"
 
 
+def test_deslop_drops_inherited_codex_tier_for_claude(tmp_path: Path) -> None:
+    (tmp_path / "settings.toml").write_text(
+        '[base]\nservice_tier = "fast"\n'
+        '[jobs.deslop]\nmodel = "claude::claude-opus-5-5"\n',
+        encoding="utf-8",
+    )
+    steps = load_orchestrator_profiles(load_config(tmp_path))["stable"]["base"].steps
+    step = next(step for step in steps if step.kind == "deslop")
+    assert step.model == "claude::claude-opus-5-5"
+    assert step.service_tier is None
+
+
 def test_legacy_migration_preserves_non_model_settings_only(tmp_path: Path) -> None:
     legacy = {
         "lens": {

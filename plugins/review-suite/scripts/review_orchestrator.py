@@ -1673,7 +1673,8 @@ def _requested_model_override(args: argparse.Namespace) -> dict[str, str]:
 
 
 def _config_with_model_override(
-    config: dict[str, Any], override: dict[str, str], *, include_final_signoff: bool = True
+    config: dict[str, Any], override: dict[str, str], *,
+    include_final_signoff: bool = True, include_deslop: bool = True,
 ) -> dict[str, Any]:
     model = str(override.get("model") or "").strip()
     reasoning = str(override.get("reasoning") or "").strip()
@@ -1686,8 +1687,11 @@ def _config_with_model_override(
         ("signoff_base_model", "base"),
         ("signoff_deep_model", "deep"),
         ("final_signoff_model", None),
+        ("deslop_model", None),
     ):
-        if ref == "final_signoff_model" and not include_final_signoff:
+        if (ref == "final_signoff_model" and not include_final_signoff) or (
+            ref == "deslop_model" and not include_deslop
+        ):
             continue
         existing_model, existing_effort, existing_tier = parse_model_label(
             defaults.get(ref), field=ref
@@ -1747,7 +1751,8 @@ def _create_or_resume_cycle(
     merge_base_head = merge_base(review_root, base, head)
     model_override = _requested_model_override(args)
     config = _config_with_model_override(
-        load_config(state_dir), model_override, include_final_signoff=mode != "fast"
+        load_config(state_dir), model_override, include_final_signoff=mode != "fast",
+        include_deslop=mode != "fast" and not args.skip_deslop,
     )
     arena_disabled = bool(args.no_arena) or _repo_has_no_arena(review_root)
     config = _config_without_arena(config, disabled=arena_disabled)
@@ -1897,7 +1902,8 @@ def _create_successor_cycle(
     )
     model_override = dict(state.get("model_override") or {})
     config = _config_with_model_override(
-        load_config(state_dir), model_override, include_final_signoff=target_mode != "fast"
+        load_config(state_dir), model_override, include_final_signoff=target_mode != "fast",
+        include_deslop=target_mode != "fast" and not state.get("skip_deslop"),
     )
     arena_disabled = state.get("arena_disabled") == "cli" or _repo_has_no_arena(
         review_root
@@ -2924,7 +2930,7 @@ def _check_base_interaction(
                 state = record_acceptance(state, accepted)
                 config = _config_with_model_override(
                     load_config(state_dir), dict(state.get("model_override") or {}),
-                    include_final_signoff=False,
+                    include_final_signoff=False, include_deslop=False,
                 )
                 resolution = resolve_orchestrator_profile(
                     config, mode="base", selection=_configured_selection(config)
