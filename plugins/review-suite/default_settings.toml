@@ -6,7 +6,7 @@ model = "gpt-6.2-sol"
 reasoning = "medium"
 
 [deep]
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 reasoning = "high"
 
 # Optional per-job overrides inherit omitted fields from base/deep:
@@ -15,15 +15,15 @@ reasoning = "high"
 # Jobs: plan, deslop, base_signoff, deep_signoff, final_signoff. service_tier may also be set (fast/flex).
 
 [jobs.plan]
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 reasoning = "high"
 
 [jobs.deslop]
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 reasoning = "high"
 
 [jobs.final_signoff]
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 reasoning = "xhigh"
 
 [pr_comment]

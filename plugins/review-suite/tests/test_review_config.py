@@ -27,7 +27,7 @@ def test_final_signoff_model_is_independent_of_correctness_models(tmp_path: Path
     assert [(step.model, step.reasoning_effort) for step in signoffs] == [
         ("gpt-5.6-sol", "medium"),
         ("gpt-6-astra", "xhigh"),
-        ("gpt-6.2-astra", "xhigh"),
+        ("gpt-6.3-astra", "xhigh"),
     ]
 
 

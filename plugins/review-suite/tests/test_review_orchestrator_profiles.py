@@ -56,7 +56,7 @@ def test_default_stable_profiles_cover_all_modes(tmp_path: Path) -> None:
     for mode in ("base", "deep"):
         final = profiles["stable"][mode].steps[-1]
         assert (final.name, final.count, final.model, final.reasoning_effort) == (
-            "final-signoff", 1, "gpt-6.2-astra", "xhigh"
+            "final-signoff", 1, "gpt-6.3-astra", "xhigh"
         )
     assert [_step_summary(step) for step in profiles["stable"]["fast"].steps] == [
         ("review", "base-signoff", 2)

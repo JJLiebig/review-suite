@@ -34,5 +34,5 @@ sign-off or GitHub fixes do not restart the pass.
 
 Base and deep correctness reviews use their configured models. Plan review and cleanup inherit from `base` unless overridden per job. Both base
 and deep have a single final sign-off configured by `[jobs.final_signoff]`
-(default: `gpt-6.2-astra` at `xhigh`).
+(default: `gpt-6.3-astra` at `xhigh`).
 See [model settings](../README.md#settings) and the [Arena maintainer guide](arena.md).

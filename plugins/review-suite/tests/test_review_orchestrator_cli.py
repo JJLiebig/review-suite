@@ -520,7 +520,7 @@ def test_model_override_accepts_codex_model_and_reasoning_only(tmp_path: Path) -
     defaults = resolved["orchestrator"]["stable_defaults"]
     assert defaults["signoff_base_model"] == "gpt-6-sol-high"
     assert defaults["signoff_deep_model"] == "gpt-6-astra-high"
-    assert defaults["final_signoff_model"] == "gpt-6.2-astra-high"
+    assert defaults["final_signoff_model"] == "gpt-6.3-astra-high"
 
 
 def test_requested_model_override_rejects_malformed_opencode() -> None:
