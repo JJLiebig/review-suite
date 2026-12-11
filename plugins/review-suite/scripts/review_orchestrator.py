@@ -1867,13 +1867,16 @@ def _current_restart_identity(
             "cannot restart review cycle with a dirty worktree; commit or stash changes, then rerun"
         )
     head = current_head(review_root)
-    expected_head = str(identity.get("head") or "").strip()
+    # Failed base checks retain the original reviewed identity. Escalate at
+    # the exact rebased head/base the exhausted interaction checks attempted.
+    binding = (state.get("base_interaction_pending") or {}).get("binding") if fast_retry_capped(state) else None
+    expected_head = binding["head"] if binding else str(identity.get("head") or "").strip()
     if require_exact and head != expected_head:
         raise ValueError(
             "cannot restart review cycle after HEAD changed; start a new review instead"
         )
     merge_base_head = merge_base(review_root, base, head)
-    expected_merge_base = str(identity.get("merge_base") or "").strip()
+    expected_merge_base = binding["base"] if binding else str(identity.get("merge_base") or "").strip()
     if require_exact and merge_base_head != expected_merge_base:
         raise ValueError(
             "cannot restart review cycle after merge-base changed; start a new review instead"
@@ -2702,9 +2705,9 @@ def _action_payload(
     )
     if arena_recovery:
         return arena_recovery
+    if fast_retry_capped(state):
+        return _fast_cap_action(public_id, state_dir=state_dir)
     if stage == STAGE_DECISION_PENDING:
-        if state.get("base_interaction_pending") and conversation.cap_reached(state):
-            return _fast_cap_action(public_id, state_dir=state_dir)
         blocked_action = _blocked_decision_action(
             state, state_dir=state_dir, public_id=public_id
         )
@@ -2726,8 +2729,6 @@ def _action_payload(
             "cmd": _review_command(public_id, state_dir=state_dir),
             "note": "Commit the GitHub review fixes, then continue this review.",
         }
-    if fast_retry_capped(state):
-        return _fast_cap_action(public_id, state_dir=state_dir)
     if stage == STAGE_CREATED:
         action = {"cmd": _review_command(public_id, state_dir=state_dir)}
         return action

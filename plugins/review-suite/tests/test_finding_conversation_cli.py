@@ -42,6 +42,7 @@ def flow(monkeypatch, tmp_path, capsys):
     closed = []
     during_turn = []
     before_collection = []
+    after_start = []
     arena = {"enabled": False}
 
     def run_step(**kwargs):
@@ -55,6 +56,8 @@ def flow(monkeypatch, tmp_path, capsys):
             reviewed_head=scope["reviewed_head"],
         )
         kwargs["on_round_started"](info)
+        for check in after_start:
+            check()
         runs = []
         response = responses.pop(0)
         for slot, findings in zip(("alpha", "bravo"), response, strict=False):
@@ -67,6 +70,7 @@ def flow(monkeypatch, tmp_path, capsys):
                     session_id=f"{round_id}-{slot}",
                     review_status="failed" if findings is None else "completed",
                     blocked=findings is None,
+                    grade_blocked=findings is None,
                     submissions={} if findings is None else {"file": findings},
                     model=kwargs["model"],
                     reasoning_effort=kwargs["reasoning_effort"],
@@ -178,6 +182,7 @@ def flow(monkeypatch, tmp_path, capsys):
         "closed": closed,
         "during_turn": during_turn,
         "before_collection": before_collection,
+        "after_start": after_start,
         "branch_status": branch_status,
         "arena": arena,
         "state_dir": state_dir,
@@ -482,12 +487,12 @@ def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
     assert flow["closed"] == ["round-1-bravo"]
 
 
-@pytest.mark.parametrize("has_finding", [False, True])
-def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, has_finding):
+@pytest.mark.parametrize("outcome", ["clean", "finding", "retry_clean", "retry_blocked"])
+def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome):
     cli = flow["cli"]
     repo = flow["repo"]
-    filings = [FINDING] if has_finding else []
-    flow["responses"].extend([[[], []], [filings]])
+    filings = [FINDING] if outcome == "finding" else []
+    flow["responses"].extend([[[], []], [None] if outcome.startswith("retry") else [filings]])
     assert flow["start"]()["done"]
     _git(repo, "switch", "main")
     # Keep the patch equivalent by structuring the base change as a path rename
@@ -497,7 +502,58 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, has_fin
     _git(repo, "switch", "change")
     _git(repo, "rebase", "main")
     result = cli("--check-base-interaction")
-    if has_finding:
+    if outcome.startswith("retry"):
+        assert result["next_action"] == "continue"
+        assert "--restart-mode" not in result["Action"]["cmd"]
+        recorded = json.loads(cli("--show-status", "--json"))
+        assert recorded["next_action"] == "continue"
+        assert json.loads(flow["branch_status"]())["next_action"] == "continue"
+
+        def check_pending_retry():
+            recorded = json.loads(cli("--show-status", "--json"))
+            assert recorded["status"] != "fast_cap"
+            assert recorded["next_action"] == "continue"
+            branch = json.loads(flow["branch_status"]())
+            assert branch.get("status") != "fast_cap"
+            assert branch["next_action"] == "continue"
+            # Check both action renderers without disturbing the outer CLI's emitter.
+            for recorded in (False, True):
+                assert "--restart-mode" not in review._action_payload(
+                    flow["state"](), state_dir=flow["state_dir"], recorded=recorded,
+                )["cmd"]
+            assert "--restart-mode base" not in flow["branch_status"](as_json=False)
+
+        flow["after_start"].append(check_pending_retry)
+        flow["before_collection"].append(check_pending_retry)
+        flow["responses"].append([None] if outcome == "retry_blocked" else [[]])
+        result = cli()
+        flow["after_start"].clear()
+        flow["before_collection"].clear()
+        assert len(flow["rounds"]) == 3
+        if outcome == "retry_blocked":
+            for status in (result, cli(), cli("--show-status")):
+                assert (status["status"], status["next_action"], status["done"]) == (
+                    "fast_cap", "restart_mode", False,
+                )
+                assert "--restart-mode base" in status["Action"]["cmd"]
+            assert not flow["state"]()["base_interaction_pending"].get("round_id")
+            recorded = json.loads(cli("--show-status", "--json"))
+            assert (recorded["status"], recorded["next_action"]) == ("fast_cap", "restart_mode")
+            assert_branch_status(flow, recorded)
+            assert "--restart-mode base" in flow["branch_status"](as_json=False)
+            assert len(flow["rounds"]) == 3
+            assert not flow["state"]().get("base_interaction_receipt")
+            flow["responses"].append([[]])
+            successor = cli("--restart-mode", "base", "--reason", "Fast interaction retries exhausted")["review"]
+            assert successor != REVIEW_ID
+            assert flow["state"]()["superseded_by"]["review"] == successor
+            replacement = load_cycle_by_public_id(flow["state_dir"], successor)
+            assert replacement["restart"]["supersedes"] == REVIEW_ID
+            assert replacement["mode"]["effective"] == "base"
+            assert replacement["identity"]["head"] == _git(repo, "rev-parse", "HEAD")
+            assert replacement["identity"]["merge_base"] == _git(repo, "rev-parse", "main")
+            return
+    if outcome == "finding":
         assert result["status"] == "awaiting_reply"
         cli(
             "findings",
@@ -509,9 +565,11 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, has_fin
     state = flow["state"]()
     assert result["accepted_head"] == _git(repo, "rev-parse", "HEAD")
     assert state["base_interaction_receipt"]["status"] == "checked"
-    assert state["base_interaction_receipt"]["binding"]["head"] == _git(
-        repo, "rev-parse", "HEAD"
-    )
+    binding = state["base_interaction_receipt"]["binding"]
+    assert binding == flow["rounds"][-1]["review_scope"]["base_interaction"]
+    assert binding["head"] == _git(repo, "rev-parse", "HEAD")
+    assert binding["base"] == _git(repo, "rev-parse", "main")
+    assert binding["patch"] == state["review_patch"]["patch"]
     assert "Review result:" not in flow["rounds"][-1]["prompt"]
 
 

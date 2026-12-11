@@ -386,10 +386,23 @@ def cap_reached(state: dict[str, Any]) -> bool:
 
 
 def fast_retry_capped(state: dict[str, Any]) -> bool:
-    return (
-        state.get("stage") in {"created", "retry-requested"}
-        and (state.get("pending_action") or {}).get("kind") != "arena-blocked"
-        and cap_reached(state)
+    if not cap_reached(state):
+        return False
+    stage = state.get("stage")
+    action = state.get("pending_action") or {}
+    if stage in {"created", "retry-requested"}:
+        return action.get("kind") != "arena-blocked"
+    pending = state.get("base_interaction_pending")
+    if stage != "decision-pending" or not pending:
+        return False
+    # During a retry the previous decision still names the failed first round.
+    # Only use it when the retry has cleared the blocked round's id.
+    round_id = pending.get("round_id") or action.get("round_id")
+    return any(
+        record.get("round_id") == round_id
+        and record.get("lane") == "base-interaction"
+        and record.get("review_blocked")
+        for record in state.get("rounds", [])
     )
 
 

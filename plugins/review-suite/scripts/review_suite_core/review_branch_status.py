@@ -363,7 +363,9 @@ def _orchestrator_action(
                 "cmd": _review_command(replacement),
                 "note": f"Review {public_id} was superseded by {replacement}.",
             }
-    if stage == "decision-pending":
+    if stage == "fast_cap" or fast_retry_capped(state):
+        action = {"cmd": _review_command(public_id, extra=("--restart-mode", "base", "--reason", "REASON"))}
+    elif stage == "decision-pending":
         grade = _arena_grade_command(state, state_dir=state_dir)
         if grade:
             action = {
@@ -375,8 +377,6 @@ def _orchestrator_action(
             action = {"cmd": _review_command(public_id)}
     elif stage == "confirming":
         action = {"note": "Wait for the reviewer confirmations. Continue this id if interrupted."}
-    elif stage == "fast_cap" or fast_retry_capped(state):
-        action = {"cmd": _review_command(public_id, extra=("--restart-mode", "base", "--reason", "REASON"))}
     elif stage in {"awaiting_reply", "deadlock"}:
         action = {"cmd": format_command([sys.executable, _script_path("review.py"), "findings", "list", "--id", public_id])}
     elif stage in {"review-green", "local-green-handoff"}:
