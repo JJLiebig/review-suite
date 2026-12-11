@@ -787,3 +787,79 @@ def test_interrupted_confirmation_waits_for_live_sibling_and_launches_only_unsta
     assert [turn["session_id"] for turn in flow["turns"]] == ["round-1-bravo"]
     assert flow["state"]()["conversation_rounds"] == 2
     assert [item["status"] for item in flow["state"]()["comments"]["items"]] == ["withdrawn", "withdrawn"]
+
+
+@pytest.mark.parametrize("interrupt_rejection_save", [False, True])
+def test_rejected_head_confirmation_cannot_be_recovered_as_green(flow, monkeypatch, interrupt_rejection_save):
+    cli = flow["cli"]
+    low = {**FINDING, "severity": "P2"}
+    flow["responses"].append([[low], []])
+    flow["start"]()
+    fixed = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
+    cli("findings", "reply", json.dumps([[1, "fixed", fixed, "Corrected"]]))
+    flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "addressed"]]}
+    flow["during_turn"].append(
+        lambda: _commit_file(flow["repo"], "app.txt", "changed while reviewing", "different")
+    )
+
+    if interrupt_rejection_save:
+        def interrupted(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(review, "_save_and_mirror", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                cli()
+        assert flow["state"]()["stage"] == "confirming"
+    else:
+        assert "Review branch changed" in cli(code=2)
+    record = flow["state"]()["rounds"][0]
+    (receipt,) = review.conversation.read_round(record)["confirmation_turns"]
+    assert receipt["review_status"] == "failed"
+    assert receipt["cost_usd"] == 0.02
+
+    _git(flow["repo"], "reset", "--hard", fixed)
+    result = cli()
+    assert result["status"] == "fast_cap" and not result["done"]
+    assert flow["state"]()["comments"]["items"][0]["status"] == "replied"
+    assert len(flow["turns"]) == 1
+    assert flow["state"]()["conversation_rounds"] == 2
+
+
+def test_dead_confirmation_recovers_paid_usage_without_masking_sibling(flow, monkeypatch):
+    from review_costs import _run_seconds
+
+    cli = flow["cli"]
+    low = {**FINDING, "severity": "P2"}
+    flow["responses"].append([[low], [low]])
+    flow["start"]()
+    cli("findings", "reply", '[[1,"rejected","Intentional"],[2,"rejected","Intentional"]]')
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review.conversation, "resume_sessions", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            cli()
+    record = flow["state"]()["rounds"][0]
+    attempt = record["pending_confirmations"][1]
+    turn = Path(review.conversation.read_round(record)["runs"][1]["reviewer_slot_dir"]) / attempt["confirmation_id"]
+    turn.with_suffix(".pid").write_text("-1")
+    turn.mkdir()
+    (turn / "stdout.json").write_text("\n".join(map(json.dumps, [
+        {"type": "thread.started", "thread_id": "round-1-bravo"},
+        {"type": "turn.completed", "usage": {"output_tokens": 9}},
+    ])))
+    flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "withdraw"]]}
+
+    with pytest.warns(UserWarning, match="could not confirm"):
+        assert cli()["status"] == "fast_cap"
+    payload = review.conversation.read_round(flow["state"]()["rounds"][0])
+    first, second = payload["confirmation_turns"]
+    assert first["review_status"] == "completed"
+    assert second["review_status"] == "failed"
+    assert second["usage"] == {"output_tokens": 9}
+    assert _run_seconds(payload, [first, second]) >= 0
+    assert [item["status"] for item in flow["state"]()["comments"]["items"]] == ["withdrawn", "replied"]
+    assert [attempt["session_id"] for attempt in flow["turns"]] == ["round-1-alpha"]

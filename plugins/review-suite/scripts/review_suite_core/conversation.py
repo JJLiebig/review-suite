@@ -189,7 +189,7 @@ def allocate_confirmations(state, record):
     ]
 
 
-def resume_sessions(state, root, record, *, state_dir, head, equivalent_head=None):
+def resume_sessions(state, root, record, *, state_dir, head, head_is_current, equivalent_head=None):
     ledger = state["comments"]
     round_id = record["round_id"]
     payload = read_round(record)
@@ -266,7 +266,7 @@ def resume_sessions(state, root, record, *, state_dir, head, equivalent_head=Non
             "service_tier": run.get("service_tier"),
             "reviewed_head": head,
             "finished_at": utc_now_iso(),
-            "elapsed_seconds": result.get("elapsed_seconds"),
+            "elapsed_seconds": result.get("elapsed_seconds") or 0.0,
             "usage": usage,
             "cost_usd": compute_cost_usd(run, usage) if cost_usd is None else cost_usd,
         }
@@ -274,8 +274,15 @@ def resume_sessions(state, root, record, *, state_dir, head, equivalent_head=Non
 
     with ThreadPoolExecutor() as pool:
         outcomes = list(pool.map(resume, record["pending_confirmations"]))
+    head_matches = head_is_current()
     recorded_turns = {turn["confirmation_id"]: turn for turn in payload.get("confirmation_turns", [])}
     for attribution, submissions, turn in outcomes:
+        # The round is written before the cycle. Never revive an attempt whose
+        # receipt was already rejected (including a checkout change).
+        recorded = recorded_turns.get(turn["confirmation_id"])
+        if not head_matches or (recorded and recorded["review_status"] == "failed"):
+            submissions = None
+            turn["review_status"] = "failed"
         if submissions is not None:
             updated = deepcopy(state["comments"])
             try:
@@ -293,9 +300,11 @@ def resume_sessions(state, root, record, *, state_dir, head, equivalent_head=Non
                 state["comments"] = updated
                 record.setdefault("conversation_heads", {})[attribution["reviewer_slot"]] = head
                 record["conversation_head"] = head
-        recorded_turns.setdefault(turn["confirmation_id"], turn)
+        stored = recorded_turns.setdefault(turn["confirmation_id"], turn)
+        stored["review_status"] = turn["review_status"]
     payload["confirmation_turns"] = list(recorded_turns.values())
     write_round(Path(record["round_state_dir"]), payload)
     apply_review_cost_delta_best_effort(state_dir=state_dir, review_cwd=root, record=payload)
     record.pop("pending_confirmations")
     update_stage(state, record)
+    return head_matches

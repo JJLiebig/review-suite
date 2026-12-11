@@ -2309,14 +2309,19 @@ def _advance_conversation(state, *, state_dir):
                 state["stage"] = "confirming"
                 state = save_cycle(state_dir, state)
                 record = conversation.current_round(state)
-            conversation.resume_sessions(
-                state, root, record, state_dir=state_dir, head=live["head"], equivalent_head=record.get("equivalent_reviewed_head"),
-            )
+            def head_is_current():
+                refresh_git_reads()
+                return _current_cycle_identity_if_compatible(state) == live
+
+            if not conversation.resume_sessions(
+                state, root, record, state_dir=state_dir, head=live["head"],
+                equivalent_head=record.get("equivalent_reviewed_head"),
+                head_is_current=head_is_current,
+            ):
+                _save_and_mirror(state_dir, state)
+                raise ValueError("Review branch changed while reviewers were running")
             if record.get("equivalent_reviewed_head") == live["head"]:
                 record["conversation_head"] = record["reviewed_head"]
-            refresh_git_reads()
-            if _current_cycle_identity_if_compatible(state) != live:
-                raise ValueError("Review branch changed while reviewers were running")
     elif conversation.cap_reached(state):
         conversation.update_stage(state, record)
     if not fresh and not comments.active_sessions(state["comments"], round_id=record["round_id"]):
