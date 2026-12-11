@@ -122,6 +122,7 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         config = {"findings": {
             "command": server[0], "args": server[1:], "required": True,
             "default_tools_approval_mode": "approve",
+            "env_vars": ["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "APPDATA", "GH_HOST"],
         }}
         common_dir = Path(os.fsdecode(git(
             root, "rev-parse", "--path-format=absolute", "--git-common-dir",
@@ -168,7 +169,7 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
             "--settings", json.dumps(settings), "--add-dir", str(patch_dir),
             "--strict-mcp-config", "--mcp-config", json.dumps(config),
             "--tools", "Read,Glob,Grep", "--allowedTools",
-            "Read,Glob,Grep,mcp__findings__file,mcp__findings__resolve",
+            "Read,Glob,Grep,mcp__findings__file,mcp__findings__resolve,mcp__findings__github_read",
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--append-system-prompt", CLAUDE_REVIEW_SYSTEM_PROMPT,
         ]
@@ -179,10 +180,19 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         command = _opencode_run_command("opencode", target, patch)
         if session_id:
             command += ["--session", session_id]
-        env = isolate_opencode_reviewer_env(opencode_review_env(model), turn.parent)
+        host_env = opencode_review_env(model)
+        gh_config = host_env.get("GH_CONFIG_DIR")
+        if not gh_config:
+            config_home = host_env.get("XDG_CONFIG_HOME")
+            app_data = host_env.get("APPDATA") if sys.platform == "win32" else None
+            gh_config = str(
+                Path(config_home) / "gh" if config_home else
+                Path(app_data) / "GitHub CLI" if app_data else Path.home() / ".config" / "gh"
+            )
+        env = isolate_opencode_reviewer_env(host_env, turn.parent)
         config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
         config.pop("agent")
-        actions = ["read", "glob", "grep", "findings_file", "findings_resolve"]
+        actions = ["read", "glob", "grep", "findings_file", "findings_resolve", "findings_github_read"]
         permissions = [{"action": "*", "resource": "*", "effect": "deny"}]
         permissions += [{"action": action, "resource": "*", "effect": "allow"} for action in actions]
         permissions += [
@@ -192,7 +202,10 @@ def _launch(backend, model, effort, root, turn, target, session_id, service_tier
         config["agents"] = {"review-suite": {
             "mode": "primary", "system": OPENCODE_REVIEW_SYSTEM_PROMPT, "permissions": permissions,
         }}
-        config["mcp"] = {"servers": {"findings": {"type": "local", "command": server, "codemode": False}}}
+        config["mcp"] = {"servers": {"findings": {
+            "type": "local", "command": server, "codemode": False,
+            "environment": {"GH_CONFIG_DIR": gh_config},
+        }}}
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
     return command, env, patch
 

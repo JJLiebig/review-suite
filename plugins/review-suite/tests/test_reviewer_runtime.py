@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from review_deslop import build_prompt as build_deslop_prompt
-from review_suite_core import lens_runtime, reviewer_runtime
+from review_suite_core import findings_tool, lens_runtime, reviewer_runtime
 from review_suite_core.findings_tool import respond
 from test_review_orchestrator_cli import _commit_file, _git, _init_repo
 
@@ -59,7 +59,9 @@ def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
 
 def test_published_tools_describe_the_records_for_each_turn(tmp_path):
     request = {"method": "tools/list"}
-    [file_tool] = respond(tmp_path, request)["tools"]
+    read_tool, file_tool = respond(tmp_path, request)["tools"]
+    assert read_tool["name"] == "github_read"
+    assert read_tool["inputSchema"]["required"] == ["operation", "number"]
     assert file_tool["name"] == "file"
     schema = file_tool["inputSchema"]
     assert schema["required"] == ["records"]
@@ -69,11 +71,86 @@ def test_published_tools_describe_the_records_for_each_turn(tmp_path):
     assert record_schema["properties"]["line"]["minimum"] == 1
 
     (tmp_path / "confirmation.json").touch()
-    _, resolve_tool = respond(tmp_path, request)["tools"]
+    _, _, resolve_tool = respond(tmp_path, request)["tools"]
     assert resolve_tool["name"] == "resolve"
     assert resolve_tool["inputSchema"]["properties"]["records"]["items"]["type"] == "array"
     for example in ('[[7, "addressed"]]', '[[7, "withdraw"]]', '[[7, "maintain", "reason"]]'):
         assert example in resolve_tool["description"]
+
+
+def test_github_reads_use_fixed_argv_and_leave_no_submission(tmp_path, monkeypatch):
+    target = tmp_path / "target.json"
+    target.write_text(json.dumps({"root": str(tmp_path)}))
+    calls = []
+    outputs = iter([
+        (0, '{"number":42}', ""), (0, "diff --git a/file b/file", ""),
+        (0, '{"comments":[{"body":"discussion"}],"reviews":[]}', ""),
+        (0, '{"nameWithOwner":"Other/Repo","url":"https://github.com/Other/Repo"}', ""),
+        (0, '{"body":"inline\u2028comment","path":"file","line":2}\n', ""),
+        (8, '[{"bucket":"pending"}]', ""), (1, '[{"bucket":"fail"}]', ""),
+        (0, '{"number":42}', ""), (0, '[{"body":"issue comment"}]', ""),
+        (4, "", "sensitive stderr must stay private"),
+    ])
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        assert kwargs["cwd"] == tmp_path
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        assert kwargs["env"]["GH_PROMPT_DISABLED"] == "1"
+        assert "GH_REPO" not in kwargs["env"]
+        return subprocess.CompletedProcess(argv, *next(outputs))
+
+    def read(**arguments):
+        return respond(tmp_path, {
+            "method": "tools/call",
+            "params": {"name": "github_read", "arguments": {"number": 42, **arguments}},
+        })
+
+    monkeypatch.setattr(findings_tool.subprocess, "run", run)
+    monkeypatch.setenv("GH_REPO", "Wrong/Checkout")
+    for arguments in [
+        {"operation": "pr_edit"}, {"operation": []}, {"operation": "pr", "number": True},
+        {"operation": "pr", "number": 0}, {"operation": "pr", "number": "--help"},
+        {"operation": "pr", "repo": "https://github.com/Other/Repo"},
+        {"operation": "pr", "repo": "Other/.."}, {"operation": "pr", "repo": "--arg/repo"},
+    ]:
+        assert read(**arguments)["isError"]
+    assert calls == []
+    assert [path.name for path in tmp_path.iterdir()] == ["target.json"]
+
+    def output(operation, **arguments):
+        result = read(operation=operation, **arguments)
+        assert not result.get("isError")
+        return result["content"][0]["text"]
+
+    assert json.loads(output("pr", argv=["pr", "edit"]))["number"] == 42
+    assert output("pr_diff", repo="Other/Repo").startswith("diff --git")
+    comments = json.loads(output("pr_comments", repo="Other/Repo"))
+    assert comments["comments"][0]["body"] == "discussion"
+    assert comments["inline"][0]["body"] == "inline\u2028comment"
+    assert "pending" in output("pr_checks")
+    assert json.loads(output("pr_checks"))[0]["bucket"] == "fail"
+    assert json.loads(output("issue"))["number"] == 42
+    assert json.loads(output("issue_comments"))[0]["body"] == "issue comment"
+    error = read(operation="pr")
+    assert error["isError"]
+    assert "authentication is required" in error["content"][0]["text"]
+    assert "sensitive stderr" not in error["content"][0]["text"]
+    assert calls == [
+        ["gh", "pr", "view", "--json", "number,title,state,body,url,author,baseRefName,headRefName", "42"],
+        ["gh", "pr", "diff", "--color", "never", "42", "--repo", "Other/Repo"],
+        ["gh", "pr", "view", "--json", "comments,reviews", "42", "--repo", "Other/Repo"],
+        ["gh", "repo", "view", "--json", "nameWithOwner,url", "Other/Repo"],
+        ["gh", "api", "--method", "GET", "--hostname", "github.com", "--paginate",
+         "repos/Other/Repo/pulls/42/comments", "--jq",
+         ".[] | {author: .user.login, body, path, line, original_line, url: .html_url}"],
+        ["gh", "pr", "checks", "--json", "name,workflow,state,bucket,link", "42"],
+        ["gh", "pr", "checks", "--json", "name,workflow,state,bucket,link", "42"],
+        ["gh", "issue", "view", "--json", "number,title,state,body,url,author,labels", "42"],
+        ["gh", "issue", "view", "--json", "comments", "--jq", ".comments", "42"],
+        ["gh", "pr", "view", "--json", "number,title,state,body,url,author,baseRefName,headRefName", "42"],
+    ]
+    assert [path.name for path in tmp_path.iterdir()] == ["target.json"]
 
 
 def test_confirmation_validates_against_bound_session(tmp_path):
@@ -145,6 +222,7 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             "command": sys.executable,
             "args": [str(Path(reviewer_runtime.__file__).with_name("findings_tool.py")), str(turn)],
             "required": True, "default_tools_approval_mode": "approve",
+            "env_vars": ["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "APPDATA", "GH_HOST"],
         }}}
         instructions = tomllib.loads(next(
             arg for arg in command if arg.startswith("developer_instructions=")

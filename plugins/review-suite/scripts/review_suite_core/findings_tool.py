@@ -1,10 +1,13 @@
-"""Turn-scoped stdio MCP server for reviewer submissions."""
+"""Turn-scoped stdio MCP server for reviewer submissions and GitHub reads."""
 
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -36,6 +39,86 @@ RESOLVE_RECORD_SCHEMA = {
     "minItems": 2,
     "maxItems": 3,
 }
+GITHUB_READ_COMMANDS = {
+    "pr": ("pr", "view", "--json", "number,title,state,body,url,author,baseRefName,headRefName"),
+    "pr_diff": ("pr", "diff", "--color", "never"),
+    "pr_comments": ("pr", "view", "--json", "comments,reviews"),
+    "pr_checks": ("pr", "checks", "--json", "name,workflow,state,bucket,link"),
+    "issue": ("issue", "view", "--json", "number,title,state,body,url,author,labels"),
+    "issue_comments": ("issue", "view", "--json", "comments", "--jq", ".comments"),
+}
+GITHUB_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+")
+GITHUB_READ_TOOL = {
+    "name": "github_read",
+    "description": "Read a GitHub PR, diff, discussion and inline comments, checks, or an issue and its comments.",
+    "inputSchema": {
+        "type": "object",
+        "required": ["operation", "number"],
+        "properties": {
+            "operation": {"type": "string", "enum": list(GITHUB_READ_COMMANDS)},
+            "number": {"type": "integer", "minimum": 1},
+            "repo": {"type": "string", "description": "Optional owner/repo. Defaults to the reviewed checkout."},
+        },
+    },
+}
+
+
+def _gh(root: Path, *args: str) -> subprocess.CompletedProcess:
+    env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "GH_PAGER": "cat"}
+    env.pop("GH_DEBUG", None)
+    env.pop("DEBUG", None)
+    env.pop("GH_REPO", None)
+    try:
+        return subprocess.run(
+            ["gh", *args], cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=60, check=False,
+        )
+    except FileNotFoundError:
+        raise ValueError("GitHub reads require the gh CLI on the host.") from None
+    except subprocess.TimeoutExpired:
+        raise ValueError("GitHub read timed out.") from None
+
+
+def _gh_output(result: subprocess.CompletedProcess, *, checks: bool = False) -> str:
+    if result.returncode == 0 or (checks and result.returncode in (1, 8) and result.stdout.strip()):
+        return result.stdout
+    if result.returncode == 4 or "HTTP 401" in result.stderr:
+        raise ValueError("GitHub authentication is required. Check gh auth status on the host.")
+    raise ValueError("GitHub read failed. Check the repository, number, and host gh access.")
+
+
+def github_read(turn: Path, arguments: dict) -> str:
+    if not isinstance(arguments, dict):
+        raise ValueError("GitHub read arguments must be an object.")
+    operation, number, repo = (arguments.get(key) for key in ("operation", "number", "repo"))
+    if not isinstance(operation, str) or operation not in GITHUB_READ_COMMANDS:
+        raise ValueError("Unknown GitHub read operation.")
+    if type(number) is not int or number < 1:
+        raise ValueError("GitHub number must be a positive integer.")
+    if "repo" in arguments and (
+        not isinstance(repo, str) or not GITHUB_REPO.fullmatch(repo) or repo.split("/")[1] in (".", "..")
+    ):
+        raise ValueError("GitHub repository must be owner/repo.")
+
+    root = Path(json.loads((turn / "target.json").read_text(encoding="utf-8"))["root"])
+    repo_flag = ("--repo", repo) if repo else ()
+    result = _gh(root, *GITHUB_READ_COMMANDS[operation], str(number), *repo_flag)
+    output = _gh_output(result, checks=operation == "pr_checks")
+    if operation == "pr_comments":
+        # Use the same CLI repository selection for the fixed inline comment endpoint.
+        identity = json.loads(_gh_output(_gh(
+            root, "repo", "view", "--json", "nameWithOwner,url", *((repo,) if repo else ()),
+        )))
+        host = urlsplit(identity["url"]).hostname
+        inline = _gh_output(_gh(
+            root, "api", "--method", "GET", "--hostname", host, "--paginate",
+            f"repos/{identity['nameWithOwner']}/pulls/{number}/comments",
+            "--jq", ".[] | {author: .user.login, body, path, line, original_line, url: .html_url}",
+        ))
+        return json.dumps({**json.loads(output), "inline": [json.loads(line) for line in inline.split("\n") if line]})
+    if operation == "pr_checks" and result.returncode == 8:
+        return "Checks pending.\n" + output
+    return output
 
 
 def _blob_at(root: Path, revision: str, path: str) -> str | None:
@@ -127,7 +210,7 @@ def respond(turn: Path, request: dict) -> dict:
         tools = [("file", "File one array of findings. Pass [] in records if clean.", FILE_RECORD_SCHEMA)]
         if context.exists():
             tools.append(("resolve", RESOLVE_RECORDS_DESCRIPTION, RESOLVE_RECORD_SCHEMA))
-        return {"tools": [
+        submission_tools = [
             {
                 "name": name, "description": description,
                 "inputSchema": {
@@ -136,11 +219,16 @@ def respond(turn: Path, request: dict) -> dict:
                 },
             }
             for name, description, record_schema in tools
-        ]}
+        ]
+        return {"tools": [GITHUB_READ_TOOL, *submission_tools]}
     if method == "tools/call":
         try:
-            confirmation = json.loads(context.read_text(encoding="utf-8")) if context.exists() else None
-            result = submit(turn, params["name"], params["arguments"]["records"], confirmation)
+            name, arguments = params["name"], params["arguments"]
+            if name == "github_read":
+                result = github_read(turn, arguments)
+            else:
+                confirmation = json.loads(context.read_text(encoding="utf-8")) if context.exists() else None
+                result = submit(turn, name, arguments["records"], confirmation)
             return {"content": [{"type": "text", "text": result}]}
         except (KeyError, ValueError) as exc:
             return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
