@@ -315,7 +315,7 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     codex_home = tmp_path / "codex-config"
     codex_home.mkdir()
     global_rules = "# Global rules\n\nUse the smallest repair.\n"
-    (codex_home / "AGENTS.md").write_text(global_rules, encoding="utf-8")
+    (codex_home / "AGENTS.md").write_bytes(global_rules.encode("utf-8"))
     monkeypatch.setattr(reviewer_runtime, "_codex_user_config_path", lambda: codex_home / "config.toml")
 
     def run(command, **kwargs):
