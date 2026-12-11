@@ -234,12 +234,12 @@ def _job_model(config: dict[str, Any], job: str) -> dict[str, Any]:
 
 def _resolved_config(config: dict[str, Any]) -> dict[str, Any]:
     # Keep the existing workflow representation internal; model policy lives above it.
-    for job in ("plan", "deslop"):
-        _job_model(config, job)
+    _job_model(config, "plan")
     defaults = config["orchestrator"]["stable_defaults"]
     for ref, job in {
         "signoff_base_model": "base_signoff",
         "signoff_deep_model": "deep_signoff",
+        "deslop_model": "deslop",
         "final_signoff_model": "final_signoff",
     }.items():
         model = _job_model(config, job)

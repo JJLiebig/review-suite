@@ -69,3 +69,5 @@ When a supported restart links cycles, the predecessor includes
 `supersedes: {"review": "<predecessor id>"}`. These optional fields expose the
 recorded links without changing either cycle's verdict, history or readiness.
 Consumers can read each linked id to follow a chain; status reads never advance it.
+
+The `deslop_comments` object reports the same counts for deslop findings. An unresolved P0/P1 deslop finding reports `conformance: "MATERIALLY_DRIFTED"`. A completed clean or resolved deslop pass reports `conformance: "CONFORMS"`.

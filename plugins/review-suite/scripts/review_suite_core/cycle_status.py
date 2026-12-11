@@ -8,7 +8,8 @@ from pathlib import Path
 
 from typing import Any
 
-from .comments import status_counts
+from .comments import has_open_p1, status_counts
+from .orchestrator_profiles import step_label
 from .round_store import load_round, unique_round_state_dirs
 from .cycle_store import UnknownReviewIdError, load_cycle_by_public_id
 from .state_locations import read_state_dir
@@ -27,8 +28,6 @@ CONVERGENCE_DEFAULTS = {
 }
 GITHUB_RESULT_CLEAN = "clean"
 GITHUB_RESULT_WAIVED = "waived"
-DESLOP_STATUS_DONE = "done"
-DESLOP_STATUS_CLOSED = "closed"
 VALIDATION_READY_STATUSES = {"passed", "waived"}
 HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER = "head_changed_after_review"
 HEAD_CHANGED_AFTER_GREEN_REVIEW_NOTE = (
@@ -116,14 +115,6 @@ def validation_blockers(
     return blockers
 
 
-def _deslop_closed_or_untracked(state: dict[str, Any]) -> bool:
-    deslop = dict(state.get("deslop") or {})
-    return (
-        not bool(deslop.get("tracked"))
-        or str(deslop.get("status") or "").strip() == DESLOP_STATUS_CLOSED
-    )
-
-
 def review_ladder_summary(
     state: dict[str, Any], *, current_head: str | None = None, recorded: bool = False,
 ) -> dict[str, Any]:
@@ -173,7 +164,6 @@ def review_ladder_summary(
             base_interaction = bound_interaction(state, accepted, recorded=recorded)
             ready = (
                 (not github_required or github_ready)
-                and _deslop_closed_or_untracked(state)
                 and not validation_blockers(state, current_head=validation_head)
                 and not base_interaction["check"]
             )
@@ -230,12 +220,12 @@ def review_ladder_summary(
         return summary
 
     github_required = _github_review_required(state)
-    if not github_required and _deslop_closed_or_untracked(state):
+    if not github_required:
         summary.update({"done": True, "review_ladder": "complete", "accepted_head": comparison_head})
         return summary
 
     github_ready = _github_review_matches_head(state, comparison_head)
-    if github_ready and not validation_blockers(state, current_head=validation_head) and _deslop_closed_or_untracked(state):
+    if github_ready and not validation_blockers(state, current_head=validation_head):
         summary.update({"done": True, "review_ladder": "complete", "accepted_head": comparison_head})
     return summary
 
@@ -278,8 +268,6 @@ def green_review_head_change_summary(
         STAGE_REVIEW_GREEN,
         STAGE_LOCAL_GREEN_HANDOFF,
     }:
-        return None
-    if not _deslop_closed_or_untracked(state):
         return None
 
     reviewed_head = str(base_summary.get("reviewed_head") or "").strip()
@@ -493,6 +481,9 @@ def _public_status_payload(payload: dict[str, object]) -> dict[str, object]:
         "recommendation",
         "reason",
         "progress",
+        "current",
+        "conformance",
+        "deslop_comments",
         "convergence",
         "base_interaction",
     ):
@@ -776,11 +767,11 @@ def _current_label(state: dict[str, Any]) -> str | None:
         kind = str(pending.get("kind") or "").strip()
         step = str(pending.get("step") or pending.get("lane") or "").strip()
         if kind and step:
-            return f"{kind}:{step}"
+            return f"{kind}:{step_label(step)}"
         return kind or None
     current = dict(dict(state.get("review_progress") or {}).get("current_step") or {})
     if current:
-        return str(current.get("name") or current.get("step") or "").strip() or None
+        return step_label(str(current.get("name") or current.get("step") or "").strip()) or None
     return None
 
 
@@ -820,11 +811,7 @@ def cycle_status_fields(state: dict[str, Any], *, state_dir: Path) -> dict[str, 
         "progress": _progress_label(state),
         "current": _current_label(state),
     }
-    deslop = state.get("deslop") or {}
     fields.update(
-        deslop=deslop.get("status"),
-        conformance=deslop.get("conformance"),
-        closure_dismissal_reason=deslop.get("dismissal_reason"),
         validation=_validation_summary(state),
         convergence=_public_convergence(state),
     )
@@ -832,7 +819,29 @@ def cycle_status_fields(state: dict[str, Any], *, state_dir: Path) -> dict[str, 
     if github_status != "unknown":
         fields["github_review"] = github_status
     payload.update({key: value for key, value in fields.items() if value})
+    payload.update(deslop_status(state))
     return payload
+
+
+def deslop_status(state: dict[str, Any]) -> dict[str, Any]:
+    ledger = {"items": [
+        item for item in (state.get("comments") or {}).get("items", [])
+        if item["step"] == "deslop"
+    ]}
+    completed = any(
+        item["name"] == "deslop"
+        for item in (state.get("review_progress") or {}).get("completed_steps", [])
+    )
+    fields = {}
+    if completed or ledger["items"]:
+        counts = status_counts(ledger)
+        counts.pop("superseded", None)
+        fields["deslop_comments"] = counts
+    if has_open_p1(ledger):
+        fields["conformance"] = "MATERIALLY_DRIFTED"
+    elif completed:
+        fields["conformance"] = "CONFORMS"
+    return fields
 
 
 def public_cycle_status(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
@@ -880,12 +889,6 @@ def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str
     if summary["review_ladder"] == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER:
         return "continue"
 
-    deslop = state.get("deslop") or {}
-    if deslop.get("tracked"):
-        if deslop.get("status") == DESLOP_STATUS_DONE:
-            return "continue" if deslop.get("conformance") == "MATERIALLY_DRIFTED" else "deslop_done"
-        if deslop.get("status") in {"tracked", "failed"}:
-            return "continue"
     if state.get("stage") not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         return "continue"
 

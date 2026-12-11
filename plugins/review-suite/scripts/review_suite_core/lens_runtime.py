@@ -41,6 +41,10 @@ ISOLATED_RUNTIME_USER_CONFIG_ROOTS = (
 )
 TECHNICAL_REVIEW_CHARTER_TOOLS = {"review-suite"}
 TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS = (
+    "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n\n"
+    "For a simplification review, propose concrete cuts within the brief, including removing entire mechanisms. "
+    "Explain what can go, what replaces it if needed, and how required behavior is preserved.\n\n"
+    "For a correctness review, follow the rules below. "
     "Review only for concrete technical merge-readiness risks caused or exposed by the target diff. "
     "Trace each realistic trigger from the entry point or caller in the stated deployment. "
     "Use the repository's data entry map when available. Cite evidence and the violated requirement, contract, or invariant. "
@@ -50,7 +54,6 @@ TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS = (
     "Reachable material contract, money, security, and data-integrity failures still block. "
     "Suggest the smallest repair that restores the contract. If it needs broader design work, name the tradeoff for the owner to decide. "
     "Flag checks that reject valid realistic input or duplicate an upstream guarantee. "
-    "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries. "
     "Missing tests alone are not a finding. Show the reachable regression."
 )
 

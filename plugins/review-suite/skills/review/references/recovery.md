@@ -12,4 +12,4 @@ Use the installed launcher and existing review id.
 - After a caller-approved replan or reslice, record the decision with `--convergence-decision replan` or `--convergence-decision reslice`. Start the linked review with `review.py --id <id> --restart-brief "<new brief>" --reason "<why>"`. Use the same clean worktree, branch and base ref. The current HEAD and merge-base must equal or descend from the recorded commits.
 - To recover a cycle started under an older workflow, use `--restart-brief` or `--restart-mode` to start a linked successor. The old review id retains its output and points to the successor.
 - On `head_changed_after_review`, continue the same id to review the changed PR patch. Keep required checks current.
-- For cleanup the caller chooses to dismiss, use `review.py --id <id> --deslop-done --reason "<why>"` on the clean branch, HEAD and merge-base the cleanup reviewed.
+- For a deslop deadlock, the caller records `--decide <finding-id> accept|reject --reason "<why>"`. Continue the same review id. An accepted finding returns to the worker for a fix and confirmation by the original reviewer.

@@ -1,8 +1,10 @@
 import json
 import subprocess
+import tomllib
 
 import pytest
 
+from review_deslop import build_prompt as build_deslop_prompt
 from review_suite_core import reviewer_runtime
 from review_suite_core.findings_tool import respond
 
@@ -80,6 +82,15 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
         assert command[-3:] == ["resume", "native", "-"]
         assert command[command.index("-s") + 1] == "read-only"
         assert kwargs["cwd"] == root
+        instructions = tomllib.loads(next(
+            arg for arg in command if arg.startswith("developer_instructions=")
+        ))["developer_instructions"]
+        simplification, correctness = instructions.split("For a correctness review", 1)
+        assert "For a simplification review, propose concrete cuts" in simplification
+        assert "including removing entire mechanisms" in simplification
+        assert "Preserve authentication, authorization" in simplification
+        assert "Trace each realistic trigger" in correctness
+        assert "This is a simplification review." in kwargs["input"]
         assert "P0, P1, P2, or P3" in kwargs["input"]
         assert "positive integer" in kwargs["input"]
         turn = next(slot.iterdir())
@@ -98,7 +109,7 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
     monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
     kwargs = dict(
         slot_dir=slot, review_root=root, model="gpt-6.2-sol", reasoning_effort="low",
-        prompt="Review the fixture.", session_id="native",
+        prompt=build_deslop_prompt(base="main"), session_id="native",
     )
     if expected:
         with pytest.raises(RuntimeError, match=expected):

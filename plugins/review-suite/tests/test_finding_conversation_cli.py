@@ -144,14 +144,14 @@ def flow(monkeypatch, tmp_path, capsys):
         "arena": arena,
         "state_dir": state_dir,
         "state": lambda: load_cycle_by_public_id(state_dir, REVIEW_ID),
-        "start": lambda mode="fast": cli(
+        "start": lambda mode="fast", *, skip_deslop=True: cli(
             "--cd",
             str(repo),
             "--base",
             "main",
             "--mode",
             mode,
-            "--skip-deslop",
+            *(("--skip-deslop",) if skip_deslop else ()),
             "--no-arena",
         ),
     }
@@ -227,7 +227,7 @@ def test_deadlock_exposes_caller_command_and_records_decision(flow, choice):
         1,
     )
     error = cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
-    assert "Resolve blocking findings" in error
+    assert "Resolve deadlocked findings" in error
     listed = cli("findings", "list")
     assert all(
         text in listed
@@ -592,3 +592,61 @@ def test_paid_confirmation_without_receipt_is_accounted_for_without_a_verdict(fl
     assert turn["review_status"] == "failed"
     assert turn["usage"] == {"output_tokens": 7}
     assert turn["cost_usd"] == 0.02
+
+
+def test_deslop_confirmed_fix_keeps_one_session_then_final_signoff_can_restart(flow):
+    cli = flow["cli"]
+    flow["responses"].extend([[[], []], [[FINDING]], [[FINDING]], [[]]])
+    cli(
+        "--cd", str(flow["repo"]), "--base", "main", "--mode", "base", "--no-arena",
+        "--model", "gpt-5.6-sol", "--reasoning", "medium",
+    )
+    assert "conformance" not in json.loads(cli("--show-status", "--json"))
+
+    assert cli()["conformance"] == "MATERIALLY_DRIFTED"
+    deslop = flow["rounds"][-1]
+    assert (deslop["reviewer_count"], deslop["model"], deslop["reasoning_effort"]) == (
+        1, "gpt-5.6-sol", "medium",
+    )
+    assert "P0/P1 only for material drift" in deslop["review_prompt"]
+    fix = _commit_file(flow["repo"], "app.txt", "simpler", "deslop fix")
+    cli("findings", "reply", json.dumps([[1, "fixed", fix, "Remove duplicate work"]]))
+    flow["resolves"]["round-2-alpha"] = {"resolve": [[1, "addressed"]]}
+
+    assert cli()["conformance"] == "CONFORMS"
+    assert [turn["session_id"] for turn in flow["turns"]] == ["round-2-alpha"]
+    payload = json.loads(cli("--show-status", "--json"))
+    assert payload["deslop_comments"]["addressed"] == 1
+    assert "final sign-off" in payload["current"]
+    record = flow["state"]()["rounds"][1]
+    assert review.conversation.read_round(record)["confirmation_turns"][0]["cost_usd"] == 0.02
+
+    cli()
+    fix = _commit_file(flow["repo"], "app.txt", "corrected", "final sign-off fix")
+    cli("findings", "reply", json.dumps([[2, "fixed", fix, "Correct the result"]]))
+    cli()
+    assert [call["step_name"] for call in flow["rounds"]] == [
+        "base-signoff", "deslop", "final-signoff", "final-signoff",
+    ]
+    assert json.loads(cli("--show-status", "--json"))["next_action"] == "github_review"
+
+
+def test_deslop_p2_deadlock_requires_caller_and_retains_dispositions(flow):
+    cli = flow["cli"]
+    flow["responses"].extend([[[], []], [[
+        {**FINDING, "severity": "P2"}, {**FINDING, "severity": "P3"},
+    ]], [[]]])
+    flow["start"]("base", skip_deslop=False)
+    cli()
+    cli("findings", "reply", '[[1,"rejected","This mechanism is required"],[2,"rejected","Already minimal"]]')
+    flow["resolves"]["round-2-alpha"] = {
+        "resolve": [[1, "maintain", "Can cut the mechanism"], [2, "withdraw"]],
+    }
+    assert cli()["status"] == "deadlock"
+    error = cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
+    assert "Resolve deadlocked findings" in error
+    cli("--decide", "1", "reject", "--reason", "The deployment requires it")
+    assert cli()["conformance"] == "CONFORMS"
+    counts = json.loads(cli("--show-status", "--json"))["deslop_comments"]
+    assert counts["decided_reject"] == counts["withdrawn"] == 1
+    assert [turn["session_id"] for turn in flow["turns"]] == ["round-2-alpha"]

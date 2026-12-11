@@ -6,16 +6,16 @@ Shipped defaults, without personal overrides. Arena is optional and **disabled b
 
 ```text
 Review Fast:
-Review (2x gpt-6.2-sol medium) -> Done
+Base review (2x gpt-6.2-sol medium) -> Done
 
 Review Base:
-Optional Arena (43 variants / 13 loops) -> Review (2x gpt-6.2-sol medium) -> Cleanup once (gpt-6.2-astra high) -> Final signoff (1x gpt-6.2-astra xhigh) -> GitHub review -> Done
+Optional Arena (43 variants / 13 loops) -> Base review (2x gpt-6.2-sol medium) -> Deslop (1x gpt-6.2-astra high) -> Final sign-off (1x gpt-6.2-astra xhigh) -> GitHub review -> Done
 
 Review Deep:
-Review (2x gpt-6.2-sol medium) -> Optional Arena (58 variants / 13 loops) -> Review (2x gpt-6.2-astra high) -> Cleanup once (gpt-6.2-astra high) -> Final signoff (1x gpt-6.2-astra xhigh) -> GitHub review -> Done
+Base review (2x gpt-6.2-sol medium) -> Optional Arena (58 variants / 13 loops) -> Deep review (2x gpt-6.2-astra high) -> Deslop (1x gpt-6.2-astra high) -> Final sign-off (1x gpt-6.2-astra xhigh) -> GitHub review -> Done
 
 ```
 
-Reviewers report findings; fixes require relevant validation. Eligible docs/test-only or low-risk P2-or-lower fixes do not repeat review (see [review strategy](review-strategy.md)). In base/deep modes, cleanup runs once before final signoff and does not repeat after later fixes. Required validation must pass before completion. GitHub review uses its service-selected model.
+Reviewers file findings and workers reply after validating fixes. Accepted P0/P1 correctness fixes start a fresh round. Deslop always resumes its original reviewer, including after a P0/P1 fix. The caller resolves deadlocks. Required validation must pass before completion. GitHub review uses its service-selected model.
 
 Regenerate with `uv run --locked python scripts/generate-workflow.py`. CI runs the same command with `--check` to catch stale output.

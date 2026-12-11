@@ -23,10 +23,13 @@ OPENCODE_MODEL_REASONING_EFFORTS = {
 }
 OPENCODE_REVIEW_SYSTEM_PROMPT = (
     "Review the target change and verify each finding against code and applicable repository instructions. "
-    "For correctness, trace a realistic trigger from its entry point or caller in the stated deployment. "
+    "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n\n"
+    "For a simplification review, propose concrete cuts within the brief, including removing entire mechanisms. "
+    "Explain what can go, what replaces it if needed, and how required behavior is preserved.\n\n"
+    "For a correctness review, trace a realistic trigger from its entry point or caller in the stated deployment. "
     "Keep unsupported scenarios and ambiguous scope as non-blocking scope questions without severity. "
     "Reachable material contract, money, security, and data-integrity failures still block. "
-    "Suggest the smallest repair, or name the broader design tradeoff for the owner to decide. "
+    "Suggest the smallest repair, or name the broader design tradeoff for the owner to decide.\n\n"
     "Point to the smallest useful changed line range. Do not modify files. "
     "Write in the caller's language and follow the caller's review-output instructions, including any machine-readable lines."
 )
