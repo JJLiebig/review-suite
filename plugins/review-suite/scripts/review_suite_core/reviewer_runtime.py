@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 from .claude_driver import has_claude_subscription, parse_claude_result
 from .claude_runtime import CLAUDE_AUTH_ENV, CLAUDE_REVIEW_SYSTEM_PROMPT
 from .codex_runtime import effective_execution_cwd, windows_wsl_codex_child_env
+from .findings_tool import RESOLVE_RECORDS_DESCRIPTION
 from .lens_runtime import (
     TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS, _codex_command_prefix,
     _toml_literal, codex_review_stdin_text, findings_file_instruction,
@@ -205,9 +206,12 @@ def run_reviewer_turn(
     )
     prefix = {"codex": "mcp__findings__", "claude": "mcp__findings__", "opencode": "findings_"}[backend]
     if confirmation is None:
-        prompt += "\n\n" + findings_file_instruction(prefix + "file")
+        prompt += "\n\n" + findings_file_instruction(prefix + "file") + " Pass the array as `records`."
     else:
-        prompt += f"\n\nCall {prefix}resolve with all verdicts. Use {prefix}file only for new regressions."
+        prompt += (
+            f"\n\nCall `{prefix}resolve` once with all verdicts. {RESOLVE_RECORDS_DESCRIPTION} "
+            f"Use `{prefix}file` only for new regressions."
+        )
     if backend == "codex" and (base or commit or commit_end):
         prompt = codex_review_stdin_text(prompt=prompt, base=base, commit=commit, commit_end=commit_end)
     if patch is not None:
