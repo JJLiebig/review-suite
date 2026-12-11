@@ -141,7 +141,7 @@ def build_prompt(
         "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n"
     )
     return (
-        target_block + brief + cleanup + focus_block
+        "This is a simplification review.\n\n" + target_block + brief + cleanup + focus_block
         + "\nFile P0/P1 only for material drift from the frozen brief or required behavior. "
         "File useful simplification cuts that preserve required behavior as P2/P3."
     )
