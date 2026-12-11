@@ -26,6 +26,13 @@ MODEL_PRICING_PER_MILLION = {
         "cached_input": 0.10,
         "cache_write": 2.50,
     },
+    # Same rates as GPT-6.2 Astra.
+    "gpt-6.3-astra": {
+        "input": 8.00,
+        "output": 40.00,
+        "cached_input": 0.40,
+        "cache_write": 10.00,
+    },
     "gpt-6.2-astra": {
         "input": 8.00,
         "output": 40.00,

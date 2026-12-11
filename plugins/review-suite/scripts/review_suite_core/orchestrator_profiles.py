@@ -19,7 +19,7 @@ SUPPORTED_SELECTION_REASONS = (
     "explicit_stable",
     "auto_stable_profile",
 )
-SUPPORTED_STEP_KINDS = ("review", "arena")
+SUPPORTED_STEP_KINDS = ("review", "arena", "deslop")
 SUPPORTED_ARENA_LANES = ("review_base", "review_deep")
 SUPPORTED_ARENA_TASK_CLASSES = ("base_review", "deep_review")
 ARENA_LANES_BY_TASK_CLASS = {
@@ -42,8 +42,6 @@ class OrchestratorProfileStep:
     reporting_pool: bool = False
     variant_groups: tuple[tuple[str, ...], ...] = ()
     variant_ids: tuple[str, ...] = ()
-    rerun_on_findings: bool = False
-    max_review_rounds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +63,14 @@ class OrchestratorProfileResolution:
     @property
     def steps(self) -> tuple[OrchestratorProfileStep, ...]:
         return self.profile.steps
+
+
+def step_label(name: str) -> str:
+    return {
+        "base-signoff": "base review",
+        "deep-signoff": "deep review",
+        "final-signoff": "final sign-off",
+    }.get(name, name)
 
 
 def _non_empty_text(value: Any, *, field: str) -> str:
@@ -92,12 +98,6 @@ def _non_negative_int(value: Any, *, field: str) -> int:
     if number < 0:
         raise ValueError(f"{field} must be >= 0")
     return number
-
-
-def _optional_positive_int(value: Any, *, field: str) -> int | None:
-    if value is None:
-        return None
-    return _positive_int(value, field=field)
 
 
 def _optional_bool(value: Any, *, field: str) -> bool:
@@ -373,16 +373,12 @@ def _normalize_step(
     model, effort, default_service_tier = _model_from_step(
         raw_step, stable_defaults=stable_defaults, field=field
     )
-    rerun_on_findings = _optional_bool(
-        raw_step.get("rerun_on_findings"), field=f"{field}.rerun_on_findings"
-    )
-    max_review_rounds = _optional_positive_int(
-        raw_step.get("max_review_rounds"), field=f"{field}.max_review_rounds"
-    )
-    if rerun_on_findings and max_review_rounds is not None:
-        raise ValueError(
-            f"{field} cannot combine rerun_on_findings with max_review_rounds"
-        )
+    tier = _service_tier(raw_step, default=default_service_tier, field=field)
+    if kind == "deslop":
+        from .config import LensModelConfig, override_model_config
+
+        normalized = override_model_config(LensModelConfig(model, effort, tier), {})
+        model, effort, tier = normalized.model, normalized.reasoning_effort, normalized.service_tier
     task_class = "deep_review" if name == f"deep-signoff{name_suffix}" else "base_review"
     return OrchestratorProfileStep(
         kind=kind,
@@ -392,9 +388,7 @@ def _normalize_step(
         count=_positive_int(raw_step.get("count"), field=f"{field}.count"),
         model=model,
         reasoning_effort=effort,
-        service_tier=_service_tier(raw_step, default=default_service_tier, field=field),
-        rerun_on_findings=rerun_on_findings,
-        max_review_rounds=max_review_rounds,
+        service_tier=tier,
     )
 
 

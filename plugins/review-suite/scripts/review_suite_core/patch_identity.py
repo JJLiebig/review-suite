@@ -17,6 +17,7 @@ from typing import Any, BinaryIO, Iterator
 
 from .cycle_status import PATCH_RECEIPT_VERSION as VERSION, _no_base_drift, bound_interaction as bound_interaction
 from .git_reads import cached_git_read
+from .comments import short_commit_ref
 from .workflow_state import merge_base
 
 PATHSPEC_BUDGET = 24_000  # Leave room for Git options under Windows' command-line limit.
@@ -482,7 +483,10 @@ def interaction(repo: Path, old_base: str, new_base: str, head: str) -> dict[str
     }
 
 
-def delta_prompt(old_base: str, old_head: str, new_base: str, new_head: str) -> str:
+def delta_prompt(
+    old_base: str, old_head: str, new_base: str, new_head: str, *, receipt_backed: bool = False
+) -> str:
+    old_base, old_head, new_base, new_head = map(short_commit_ref, (old_base, old_head, new_base, new_head))
     return (
         "Review only changes to the PR patch since its previous review. "
         f"Compare `git diff --binary {old_base} {old_head}` with "
@@ -491,7 +495,7 @@ def delta_prompt(old_base: str, old_head: str, new_base: str, new_head: str) -> 
         f"Check concrete interactions with base changes using `git diff {old_base} {new_base}`. "
         "Renames, moves, binaries, deletions and ambiguous alignment need a targeted check. "
         "Preserve prior findings. Report only material correctness defects with a reachable trigger. "
-        "End with `Review result: clean` or `Review result: findings`."
+        + ("" if receipt_backed else "End with `Review result: clean` or `Review result: findings`.")
     )
 
 
@@ -507,21 +511,14 @@ def _interaction_scope(accepted: dict[str, Any]) -> dict[str, Any]:
 def record_acceptance(state: dict[str, Any], accepted: dict[str, Any]) -> dict[str, Any]:
     if state.get("accepted_review") == accepted and "accepted_review_scope" in state:
         return state
-    github_head = (state.get("github_review") or {}).get("reviewed_head")
-    github_acceptance = (
-        acceptance(state, github_head)
-        if github_head and github_head not in {accepted["reviewed_head"], accepted["accepted_head"]}
-        else None
-    )
     return {
         **state,
         "accepted_review": accepted,
         "accepted_review_scope": _interaction_scope(accepted),
-        "accepted_review_github_head": github_head if github_acceptance else None,
     }
 
 
-def interaction_prompt(accepted: dict[str, Any], scope: dict[str, Any]) -> str:
+def interaction_diffs(accepted: dict[str, Any], scope: dict[str, Any]) -> dict[str, list[str]]:
     repo = Path(accepted["repo"])
     old, base, head = (
         accepted["reviewed_base"],
@@ -538,17 +535,29 @@ def interaction_prompt(accepted: dict[str, Any], scope: dict[str, Any]) -> str:
             if p
         ]
     )
-    base_command = json.dumps(["git", "diff", "--no-ext-diff", "--no-textconv", old, base, "--", *base_paths])
-    pr_command = json.dumps(["git", "diff", "--no-ext-diff", "--no-textconv", base, head, "--", *paths]) if paths else "No shared-path hunks; trace affected PR call sites."
+    argv = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv"]
+    diffs = {"Flagged base diff": [*argv, old, base, "--", *base_paths]}
+    if paths:
+        diffs["Shared-path PR hunks"] = [*argv, base, head, "--", *paths]
+    return diffs
+
+
+def interaction_prompt(
+    binding: dict[str, Any], scope: dict[str, Any], diffs: dict[str, list[str]]
+) -> str:
+    commands = []
+    for label, args in diffs.items():
+        separator = args.index("--")
+        display_args = [*args[:separator - 2], *map(short_commit_ref, args[separator - 2:separator]), *args[separator:]]
+        commands.append(f"{label} command: {json.dumps(['git', *display_args])}")
     return (
         "Review only interactions between the flagged base changes and the PR code that uses or touches them. "
         "Never review the full PR. Inspect affected call sites and dependencies as needed, and only their "
         "relevant changed hunks. For structural changes trace callers of removed, moved or changed contracts. "
         "Read these diffs in bounded sections, focusing on the flagged contracts and their callers. "
-        "Execute the supplied Git argument vectors directly without a shell; never interpolate repository paths into shell commands. "
+        "Read the scoped attachments when available. Otherwise, execute the supplied Git argument vectors directly without a shell. "
         "Report only material correctness defects with a reachable trigger. "
-        f"Current head: {head}; base: {base}. Flag reason: {scope['reason']}.\n"
-        f"Flagged base diff command: {base_command}\n"
-        f"Shared-path PR hunks command: {pr_command}\n"
-        "End with `Review result: clean` or `Review result: findings`."
+        f"Current head: {short_commit_ref(binding['head'])}; base: {short_commit_ref(binding['base'])}. "
+        f"Flag reason: {scope['reason']}.\n"
+        + "\n".join(commands)
     )

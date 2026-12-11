@@ -22,6 +22,7 @@ from review_suite_runtime_bootstrap import (
 bootstrap_runtime(__file__)
 sys.dont_write_bytecode = _previous_dont_write_bytecode
 
+from review_suite_core.orchestrator_profiles import step_label
 from review_suite_core import (
     AxiArgumentParser,
     DEFAULT_PROGRESS_INTERVAL_SECONDS,
@@ -29,6 +30,7 @@ from review_suite_core import (
     emit_error,
     emit_toon,
     format_command,
+    merge_base,
     record_review_anchor,
     resolve_repo_root,
     utc_now_iso,
@@ -37,6 +39,7 @@ from review_suite_core import (
 )
 from review_suite_core.config import default_state_dir
 from review_suite_core.orchestrator_store import orchestrator_store_lock
+from review_suite_core.patch_identity import delta_prompt
 from review_suite_core.arena_lifecycle import (
     resolve_roster_lifecycle,
     retirement_state_dir,
@@ -74,6 +77,8 @@ from review_suite_local import (
     normalize_review_cwd_value,
     iter_round_payloads,
     print_deep_review_wait_note,
+    print_review_progress,
+    review_progress_enabled,
     promote,
     public_round_payload,
     public_round_result,
@@ -796,7 +801,7 @@ def _output_isatty() -> bool:
 
 
 def _print_round_banner(*, task_name: str, round_id: str) -> None:
-    print(f"[review-suite] round {task_name} {round_id}", file=sys.stderr, flush=True)
+    print_review_progress(f"[review-suite] round {task_name} {round_id}")
 
 
 def _orchestrator_banner_task_name(
@@ -807,7 +812,7 @@ def _orchestrator_banner_task_name(
 ) -> str:
     name = str(step_name or "").strip()
     if step_position and step_total and step_position > 0 and step_total > 0 and name:
-        return f"review {step_position}/{step_total} {name}"
+        return f"review {step_position}/{step_total} {step_label(name)}"
     return "review"
 
 
@@ -1008,7 +1013,8 @@ def _completed_orchestrator_review_result(
         completed["orchestrator_step_total"] = step_total
     write_round(round_state_dir, completed)
     result = public_round_result(completed)
-    _print_findings(completed)
+    if review_progress_enabled():
+        _print_findings(completed)
     apply_review_cost_delta_best_effort(
         state_dir=state_dir, review_cwd=review_cwd, record=completed
     )
@@ -1065,7 +1071,7 @@ def _orchestrator_review_request(
         review_cwd=review_cwd,
         base=base,
         commit_values=None,
-        instruction_builder=instruction_builder,
+        instruction_builder=lambda label: instruction_builder(label, receipt_backed=True),
         custom_instructions=custom_instructions or "",
     )
     if not request.prompt.strip():
@@ -1096,19 +1102,28 @@ def run_orchestrator_review_step(
     step_total: int | None = None,
     on_round_started: Callable[[dict[str, object]], None] | None = None,
     custom_instructions: str | None = None,
+    review_prompt: str | None = None,
 ) -> dict[str, object]:
     if reviewer_count <= 0:
         raise ValueError("reviewer_count must be > 0")
     base = str(review_scope.get("base") or "").strip()
     if not base:
         raise ValueError("review_scope.base is required")
-    request = _orchestrator_review_request(
-        task_class=task_class,
-        review_cwd=review_cwd,
-        base=base,
-        custom_instructions=custom_instructions,
-    )
-    return _run_orchestrator_manual_review_step(
+    if delta := review_scope.get("patch_delta"):
+        reviewer_count = 1
+        prompt = delta_prompt(
+            delta["reviewed_base"], delta["reviewed_head"],
+            review_scope["merge_base"], review_scope["reviewed_head"], receipt_backed=True,
+        ) + "\n" + (custom_instructions or "")
+    else:
+        request = _orchestrator_review_request(
+            task_class=task_class, review_cwd=review_cwd, base=base,
+            custom_instructions=custom_instructions,
+        )
+        review_scope, prompt = request.review_scope, request.prompt
+        if review_prompt is not None:
+            prompt = "\n\n".join(part for part in (review_prompt, custom_instructions) if part)
+    return run_receipt_review_step(
         lane=lane,
         task_class=task_class,
         step_name=step_name,
@@ -1119,12 +1134,13 @@ def run_orchestrator_review_step(
         review_cwd=review_cwd,
         state_dir=state_dir,
         sqlite_path=sqlite_path,
-        review_scope=request.review_scope,
-        prompt=request.prompt,
+        review_scope=review_scope,
+        prompt=prompt,
         task_id=task_id,
         progress_interval_seconds=progress_interval_seconds,
         allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
         grading_required=grading_required,
+        receipt_backed=True,
         step_position=step_position,
         step_total=step_total,
         on_round_started=on_round_started,
@@ -1196,6 +1212,7 @@ def run_orchestrated_arena_round(
     payload["reporting_pool"] = reporting_pool
     payload["arena_round"] = True
     payload["grading_required"] = True
+    payload["receipt_backed"] = True
     payload.setdefault("sampled_at", utc_now_iso())
     payload["review_cwd_normalized"] = normalize_review_cwd_value(review_cwd)
     payload["review_cwd"] = str(review_cwd)
@@ -1264,7 +1281,7 @@ def run_orchestrator_arena_step(**kwargs) -> dict[str, object]:
     return run_orchestrated_arena_round(**kwargs)
 
 
-def _run_orchestrator_manual_review_step(
+def run_receipt_review_step(
     *,
     lane: str,
     task_class: str,
@@ -1282,6 +1299,7 @@ def _run_orchestrator_manual_review_step(
     progress_interval_seconds: int,
     allow_unsafe_windows_wsl_fallback: bool,
     grading_required: bool = False,
+    receipt_backed: bool = True,
     step_position: int | None = None,
     step_total: int | None = None,
     on_round_started: Callable[[dict[str, object]], None] | None = None,
@@ -1321,6 +1339,7 @@ def _run_orchestrator_manual_review_step(
         "public_task": lane,
         "orchestrator_step": step_name,
         "grading_required": bool(grading_required),
+        "receipt_backed": receipt_backed,
         "sampled_at": utc_now_iso(),
         "review_cwd_normalized": normalize_review_cwd_value(review_cwd),
         "review_cwd": str(review_cwd),
@@ -1453,45 +1472,6 @@ def resume_orchestrator_review_step(
             else None
         ),
     )
-
-
-def run_orchestrator_followup_review_step(
-    *,
-    task_class: str,
-    model: str,
-    reasoning_effort: str,
-    service_tier: str | None,
-    review_cwd: Path,
-    state_dir: Path,
-    sqlite_path: Path,
-    review_scope: dict[str, object],
-    prompt: str,
-    task_id: str | None,
-    progress_interval_seconds: int,
-    allow_unsafe_windows_wsl_fallback: bool,
-    on_round_started: Callable[[dict[str, object]], None] | None = None,
-) -> dict[str, object]:
-    result = _run_orchestrator_manual_review_step(
-        task_class=task_class,
-        lane="review-followup",
-        step_name="followup",
-        reviewer_count=1,
-        model=model,
-        reasoning_effort=reasoning_effort,
-        service_tier=service_tier,
-        review_cwd=review_cwd,
-        state_dir=state_dir,
-        sqlite_path=sqlite_path,
-        review_scope=review_scope,
-        prompt=prompt,
-        task_id=task_id,
-        progress_interval_seconds=progress_interval_seconds,
-        allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
-        grading_required=False,
-        on_round_started=on_round_started,
-    )
-    result["kind"] = "followup"
-    return result
 
 
 def _record_anchor_warning(exc: Exception) -> None:
@@ -1968,7 +1948,14 @@ def cmd_reroll_slot(args: argparse.Namespace) -> int:
     )
     review_scope = copy.deepcopy(original.get("review_scope") or {})
     if args.base:
-        review_scope["base"] = args.base
+        if original.get("receipt_backed"):
+            # The round's other reviews bind the same comparison as the replacement.
+            if args.base not in {review_scope.get("base"), review_scope.get("requested_base")}:
+                if merge_base(review_cwd, args.base, review_scope["reviewed_head"]) != review_scope["merge_base"]:
+                    raise ValueError("Reroll requires the original patch. Start a new round to review a different base.")
+                review_scope["base"] = args.base
+        else:
+            review_scope["base"] = args.base
     payload["review_scope"] = review_scope
     payload["requested_prompt"] = str(original.get("requested_prompt") or "")
     payload["review_cwd"] = str(review_cwd)
@@ -1989,6 +1976,7 @@ def cmd_reroll_slot(args: argparse.Namespace) -> int:
         "orchestrator_step_total",
         "arena_round",
         "grading_required",
+        "receipt_backed",
         "roster_path",
         "rubric_path",
         "rating_pool_id",
@@ -2336,9 +2324,6 @@ def _cost_row_payload(row) -> dict[str, object]:
         "tokens": row.tokens,
         "cost_usd": row.cost_usd,
     }
-    followup_sessions = row.lane_sessions.get("review_followup", 0)
-    if followup_sessions:
-        payload["fu_sessions"] = followup_sessions
     return payload
 
 

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .axi_output import emit_toon
+from .comments import display_commit_mentions, short_commit_ref
 from .codex_runtime import (
     use_unsafe_windows_wsl_fallback,
     validate_codex_runtime,
@@ -41,20 +42,22 @@ ISOLATED_RUNTIME_USER_CONFIG_ROOTS = (
 )
 TECHNICAL_REVIEW_CHARTER_TOOLS = {"review-suite"}
 TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS = (
+    "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n\n"
+    "For a simplification review, propose concrete cuts within the brief, including removing entire mechanisms. "
+    "Explain what can go, what replaces it if needed, and how required behavior is preserved.\n\n"
+    "For a correctness review, follow the rules below. "
     "Review only for concrete technical merge-readiness risks caused or exposed by the target diff. "
-    "Do not invent product requirements, broad guardrails, fallback or compatibility promises, or live browser/editor behavior "
-    "unless required by the task, docs, tests, API contracts, security boundaries, or existing code invariants.\n\n"
-    "Every finding must state its trigger path: how realistic input or state reaches the affected code in normal operation, starting at the data entry point or caller. "
-    "Omit concerns without a reachable path, or list them under `Scope questions / suggestions (non-findings)` without severity. "
-    "If repository instructions reference a data entry or architecture map, use it to determine where data enters. "
-    "Flag over-validation when a check, limit or strict parse rejects valid realistic input or re-checks a guarantee the producer, contract or type system already provides; suggest removing or loosening it. "
-    "Never flag authentication, authorization, idempotency, data-integrity constraints, output encoding or other security boundaries for removal. "
-    "For AI calls, model outputs, prompts, summaries, classifications, or generated content, do not demand extra safety filters, "
-    "validation layers, confidence gates, fallback rewrites, human-review flows, prompt restrictions, or output guardrails merely "
-    "because AI is involved.\n\n"
-    "Flag only concrete render, accessibility, data-integrity, security, injection, contract, regression, or operational failure modes "
-    "introduced by this diff. Missing-validation findings must name the changed path, the specific narrow evidence needed, and the "
-    "concrete reachable regression; missing tests alone are not a finding."
+    "Trace each realistic trigger from the entry point or caller in the stated deployment. "
+    "Use the repository's data entry map when available. Explain expected and actual behavior, "
+    "cite code or test evidence, and identify the violated requirement or invariant. Cite the instruction "
+    "and line range for repository rules. "
+    "Keep concerns that depend on unstated scope or unsupported behavior under non-blocking scope questions, without severity. "
+    "Respect explicit product intent. Do not invent compatibility, fallback, or validation requirements. "
+    "Do not demand extra safeguards merely because AI is involved. "
+    "Block on concrete, reachable material failures of the approved contract in the stated deployment. "
+    "Suggest the smallest repair that restores the contract. If it needs broader design work, name the tradeoff for the owner to decide. "
+    "Flag checks that reject valid realistic input or duplicate an upstream guarantee. "
+    "Skip style-only comments. Report missing coverage only for a concrete reachable regression."
 )
 
 
@@ -175,6 +178,7 @@ def _codex_command_prefix(
     reasoning_effort: str,
     service_tier: str | None,
     title: str | None = None,
+    sandbox_mode: str | None = "read-only",
 ) -> list[str]:
     codex_executable = shutil.which("codex") or shutil.which("codex.cmd") or "codex"
     validate_codex_runtime(
@@ -191,9 +195,9 @@ def _codex_command_prefix(
         "--ignore-user-config",
         "-C",
         str(review_root),
-        "-s",
-        "read-only",
     ]
+    if sandbox_mode:
+        command.extend(["-s", sandbox_mode])
     if subcommand == "exec-review":
         command.append("review")
     command.extend(_isolated_runtime_user_config_args())
@@ -269,17 +273,18 @@ def codex_review_stdin_text(
     commit: str | None = None,
     commit_end: str | None = None,
 ) -> str | None:
-    review_prompt = prompt.strip()
     base_ref = str(base or "").strip()
     commit_ref = str(commit or "").strip()
     commit_end_ref = str(commit_end or "").strip()
+    review_prompt = display_commit_mentions(prompt.strip(), base_ref, commit_ref, commit_end_ref)
     if not review_prompt and not commit_end_ref:
         return None
     if commit_end_ref:
         if not base_ref or commit_ref:
             raise ValueError("commit-range review prompt requires base and commit_end")
         target = (
-            f"Review target: review commit range `{base_ref}..{commit_end_ref}`. "
+            f"Review target: review commit range `{short_commit_ref(base_ref, abbreviated=True)}"
+            f"..{short_commit_ref(commit_end_ref, abbreviated=True)}`. "
             "Use local git commands to inspect that bounded range; no inline diff is provided."
         )
     elif bool(base_ref) == bool(commit_ref):
@@ -288,12 +293,12 @@ def codex_review_stdin_text(
         )
     elif base_ref:
         target = (
-            f"Review target: compare the current checkout against base ref `{base_ref}`. "
+            f"Review target: compare the current checkout against base ref `{short_commit_ref(base_ref)}`. "
             "Use local git commands to inspect the diff; no inline diff is provided."
         )
     else:
         target = (
-            f"Review target: review the changes introduced by commit `{commit_ref}`. "
+            f"Review target: review the changes introduced by commit `{short_commit_ref(commit_ref, abbreviated=True)}`. "
             "Use local git commands to inspect the commit; no inline diff is provided."
         )
     message = f"You are running a focused code review. Do not modify files.\n{target}\n"

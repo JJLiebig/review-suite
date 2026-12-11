@@ -8,8 +8,7 @@ from pathlib import Path
 
 from .lens_runtime import (
     CodexReviewLaunch,
-    codex_review_prompt_instructions,
-    should_apply_technical_review_charter,
+    TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS,
 )
 from .workflow_state import validated_linear_review_range
 
@@ -22,21 +21,10 @@ OPENCODE_MODEL_REASONING_EFFORTS = {
     "opencode-go/glm-5.4": ("low", "high", "max"),
 }
 OPENCODE_REVIEW_SYSTEM_PROMPT = (
-    "Act as a code reviewer for a proposed change made by another engineer. "
-    "Report only discrete, actionable defects introduced or exposed by the target change that materially affect correctness, "
-    "security, performance, integration behavior, accessibility, or maintainability. Do not report pre-existing problems, "
-    "style nits, speculative breakage, intentional product changes, or concerns that depend on unstated assumptions. "
-    "Before reporting a finding, inspect enough surrounding code and repository instructions to verify the affected path and concrete failure scenario. "
-    "Report material findings supported by evidence; prioritize impact and validity over finding count. Keep each finding concise and matter-of-fact. "
-    "Every finding must state its trigger path: how realistic input or state reaches the affected code in normal operation, starting at the data entry point or caller. "
-    "Omit concerns without a reachable path, or list them under `Scope questions / suggestions (non-findings)` without severity. "
-    "If repository instructions reference a data entry or architecture map, use it to determine where data enters. "
-    "Flag over-validation when a check, limit or strict parse rejects valid realistic input or re-checks a guarantee the producer, contract or type system already provides; suggest removing or loosening it. "
-    "Never flag authentication, authorization, idempotency, data-integrity constraints, output encoding or other security boundaries for removal. "
-    "Missing-test findings must identify a reachable regression; missing tests alone are not a finding. "
-    "Prefer the smallest changed line range that identifies the defect. Do not modify files. "
-    "Write in the language of the caller's instructions and never translate machine-readable result lines. "
-    "Follow the caller's review-output contract exactly; it overrides any default formatting preference in this prompt."
+    "Review the target change and verify each finding against code and applicable repository instructions. "
+    f"{TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS}\n\n"
+    "Point to the smallest useful changed line range. Do not modify files. "
+    "Write in the caller's language and follow the caller's review-output instructions, including any machine-readable lines."
 )
 
 
@@ -156,9 +144,32 @@ def opencode_review_env(model: str = "") -> dict[str, str]:
     return env
 
 
+def isolate_opencode_reviewer_env(env: dict[str, str], slot: Path) -> dict[str, str]:
+    home = Path.home()
+    # Preserve OpenCode's native auth and session store when replacing its discovery roots.
+    for variable, default in (
+        ("XDG_DATA_HOME", home / ".local" / "share"),
+        ("XDG_CACHE_HOME", home / ".cache"),
+        ("XDG_STATE_HOME", home / ".local" / "state"),
+    ):
+        env[variable] = env.get(variable) or str(default)
+    isolated_home = slot / "home"
+    isolated_home.mkdir(mode=0o700, exist_ok=True)
+    env.update(HOME=str(isolated_home), XDG_CONFIG_HOME=str(isolated_home / ".config"))
+    if sys.platform == "win32":
+        env["USERPROFILE"] = str(isolated_home)
+    for variable in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CLI_CONFIG_CONTENT", "OPENCODE_TEST_HOME"):
+        env.pop(variable, None)
+    env.update(
+        OPENCODE_DISABLE_PROJECT_CONFIG="true",
+        OPENCODE_CONFIG_PROJECT_DISABLE="true",
+        OPENCODE_DISABLE_CLAUDE_CODE="true",
+    )
+    return env
+
+
 def _opencode_review_prompt(
     *,
-    tool_name: str,
     prompt: str,
     base: str | None,
     commit: str | None,
@@ -180,12 +191,7 @@ def _opencode_review_prompt(
     else:
         target = f"review the changes introduced by commit `{commit_ref}`"
 
-    prompt_text = prompt.strip()
-    review_prompt = (
-        codex_review_prompt_instructions(prompt_text)
-        if should_apply_technical_review_charter(tool_name)
-        else prompt_text
-    )
+    review_prompt = prompt.strip()
     message = (
         "You are running a focused code review. Do not modify files.\n"
         f"Review target: {target}.\n"
@@ -216,6 +222,7 @@ def prepare_opencode_review_launch(
     output_prefix: str | None = None,
     allow_unsafe_windows_wsl_fallback: bool,
 ) -> CodexReviewLaunch:
+    del tool_name
     del output_prefix, allow_unsafe_windows_wsl_fallback
     if service_tier:
         raise ValueError("service_tier is only supported by the Codex review backend")
@@ -237,7 +244,6 @@ def prepare_opencode_review_launch(
         )
 
     stdin_text = _opencode_review_prompt(
-        tool_name=tool_name,
         prompt=prompt,
         base=base,
         commit=commit,

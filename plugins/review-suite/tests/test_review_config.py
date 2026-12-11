@@ -16,18 +16,46 @@ from review_suite_core.config import load_config
 from review_suite_core.orchestrator_profiles import load_orchestrator_profiles
 
 
-def test_deep_model_is_reserved_for_final_signoff(tmp_path: Path) -> None:
+def test_final_signoff_model_is_independent_of_correctness_models(tmp_path: Path) -> None:
     (tmp_path / "settings.toml").write_text(
         '[base]\nmodel = "gpt-5.6-sol"\nreasoning = "medium"\n'
         '[deep]\nmodel = "gpt-6-astra"\nreasoning = "xhigh"\n',
         encoding="utf-8",
     )
     steps = load_orchestrator_profiles(load_config(tmp_path))["stable"]["deep"].steps
-    signoffs = [step for step in steps if step.kind != "arena"]
+    signoffs = [step for step in steps if step.kind == "review"]
     assert [(step.model, step.reasoning_effort) for step in signoffs] == [
         ("gpt-5.6-sol", "medium"),
         ("gpt-6-astra", "xhigh"),
+        ("gpt-6.3-astra", "xhigh"),
     ]
+
+
+@pytest.mark.parametrize("mode", ["base", "deep"])
+def test_final_signoff_job_override(tmp_path: Path, mode: str) -> None:
+    (tmp_path / "settings.toml").write_text(
+        '[jobs.final_signoff]\nmodel = "gpt-5.6-sol"\n'
+        'reasoning = "high"\nservice_tier = "flex"\n',
+        encoding="utf-8",
+    )
+    steps = load_orchestrator_profiles(load_config(tmp_path))["stable"][mode].steps
+    step = steps[-1]
+    assert (step.name, step.count, step.model, step.reasoning_effort, step.service_tier) == (
+        "final-signoff", 1, "gpt-5.6-sol", "high", "flex"
+    )
+    assert steps[0].reasoning_effort == "medium"
+
+
+def test_deslop_drops_inherited_codex_tier_for_claude(tmp_path: Path) -> None:
+    (tmp_path / "settings.toml").write_text(
+        '[base]\nservice_tier = "fast"\n'
+        '[jobs.deslop]\nmodel = "claude::claude-opus-5-5"\n',
+        encoding="utf-8",
+    )
+    steps = load_orchestrator_profiles(load_config(tmp_path))["stable"]["base"].steps
+    step = next(step for step in steps if step.kind == "deslop")
+    assert step.model == "claude::claude-opus-5-5"
+    assert step.service_tier is None
 
 
 def test_legacy_migration_preserves_non_model_settings_only(tmp_path: Path) -> None:
@@ -99,7 +127,6 @@ def test_legacy_migration_preserves_non_model_settings_only(tmp_path: Path) -> N
     assert migrated["base"]["service_tier"] == "flex"
     fast = load_orchestrator_profiles(config)["stable"]["fast"].steps[0]
     assert fast.count == 1
-    assert fast.max_review_rounds == 2
     assert (tmp_path / "config.json").read_text() == original
     assert (tmp_path / "runs.jsonl").read_text() == "historical results"
     assert load_config(tmp_path) == config
@@ -123,7 +150,7 @@ def test_existing_settings_migrate_once_without_losing_overrides(tmp_path: Path)
     assert config["base"] == {
         "model": "gpt-5.6-sol", "reasoning": "high", "service_tier": "flex"
     }
-    step = load_orchestrator_profiles(config)["stable"]["base"].steps[-1]
+    step = load_orchestrator_profiles(config)["stable"]["base"].steps[0]
     assert (step.model, step.reasoning_effort, step.service_tier) == (
         "gpt-5.6-sol", "low", "flex"
     )

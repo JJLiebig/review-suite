@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from argparse import ArgumentError, ArgumentParser
 from collections.abc import Callable
 from copy import deepcopy
@@ -8,10 +9,16 @@ from pathlib import Path
 
 from typing import Any
 
+from .comments import has_open_p1, status_counts
+from .orchestrator_profiles import step_label
 from .round_store import load_round, unique_round_state_dirs
 from .cycle_store import UnknownReviewIdError, load_cycle_by_public_id
 from .state_locations import read_state_dir
 
+
+ORCHESTRATOR_STATE_SCHEMA_VERSION = 3
+LEGACY_RESTART_ARGS = ("--restart-brief", "MARKDOWN", "--reason", "REASON")
+LEGACY_RESTART_NOTE = "Restart this review under the current workflow with the review brief and your reason."
 
 STAGE_REVIEW_GREEN = "review-green"
 STAGE_LOCAL_GREEN_HANDOFF = "local-green-handoff"
@@ -26,8 +33,6 @@ CONVERGENCE_DEFAULTS = {
 }
 GITHUB_RESULT_CLEAN = "clean"
 GITHUB_RESULT_WAIVED = "waived"
-DESLOP_STATUS_DONE = "done"
-DESLOP_STATUS_CLOSED = "closed"
 VALIDATION_READY_STATUSES = {"passed", "waived"}
 HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER = "head_changed_after_review"
 HEAD_CHANGED_AFTER_GREEN_REVIEW_NOTE = (
@@ -41,11 +46,6 @@ PATCH_RECEIPT_VERSION = 1
 def _optional_text(value: Any) -> str | None:
     text = str(value or "").strip()
     return text or None
-
-
-def _base_drift_equivalent_head(state: dict[str, Any], head: str) -> str:
-    # Historical receipts always name the commit actually inspected.
-    return head
 
 
 def _review_ladder_heads(state: dict[str, Any]) -> list[str]:
@@ -65,26 +65,6 @@ def _review_ladder_head(state: dict[str, Any], *, current_head: str = "") -> str
             if head == current_head:
                 return head
     return heads[0] if heads else ""
-
-
-def _github_review_required(state: dict[str, Any]) -> bool:
-    github_status = str(
-        dict(state.get("github_review") or {}).get("status") or "unknown"
-    ).strip()
-    return not (_effective_mode(state) == "fast" and github_status == "unknown")
-
-
-def _github_review_matches_head(state: dict[str, Any], comparison_head: str) -> bool:
-    github_review = dict(state.get("github_review") or {})
-    if str(github_review.get("status") or "").strip() not in {
-        GITHUB_RESULT_CLEAN,
-        GITHUB_RESULT_WAIVED,
-    }:
-        return False
-    reviewed_head = _base_drift_equivalent_head(
-        state, str(github_review.get("reviewed_head") or "").strip()
-    )
-    return bool(reviewed_head and comparison_head and reviewed_head == comparison_head)
 
 
 def validation_blockers(
@@ -115,14 +95,6 @@ def validation_blockers(
     return blockers
 
 
-def _deslop_closed_or_untracked(state: dict[str, Any]) -> bool:
-    deslop = dict(state.get("deslop") or {})
-    return (
-        not bool(deslop.get("tracked"))
-        or str(deslop.get("status") or "").strip() == DESLOP_STATUS_CLOSED
-    )
-
-
 def review_ladder_summary(
     state: dict[str, Any], *, current_head: str | None = None, recorded: bool = False,
 ) -> dict[str, Any]:
@@ -142,46 +114,33 @@ def review_ladder_summary(
     if stage not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         return summary
 
+    if convergence_summary(state)["status"] != "ACTIVE":
+        return summary
+
     comparison_head = str(current_head or "").strip()
     if not recorded:
         from .patch_identity import acceptance
 
         accepted = acceptance(state, comparison_head) if comparison_head else None
-    validation_head = comparison_head if recorded else None
-    if accepted and convergence_summary(state).get("status") == "ACTIVE" and not state.get("active_findings"):
-        original = accepted["reviewed_head"]
-        # Patch acceptance binds local signoff independently of unfinished external gates.
-        # Keep every historical receipt on the commit that was actually inspected.
-        github_required = _github_review_required(state)
-        github_review = dict(state.get("github_review") or {})
-        github_terminal = github_review.get("status") in {
-            GITHUB_RESULT_CLEAN, GITHUB_RESULT_WAIVED,
-        }
-        github_head = str(github_review.get("reviewed_head") or "")
-        github_ready = github_terminal and bool(
-            accepted if github_head == comparison_head else (
-                recorded_acceptance(state, github_head) if recorded else acceptance(state, github_head)
-            )
+    validation_head = comparison_head or None
+    if accepted and (
+        comparison_head != accepted["reviewed_head"]
+        or accepted["accepted_base"] != accepted["reviewed_base"]
+    ):
+        base_interaction = bound_interaction(state, accepted, recorded=recorded)
+        if state.get("base_interaction_pending"):
+            base_interaction.update(check=True, status="outstanding")
+        ready = (
+            not validation_blockers(state, current_head=validation_head)
+            and not base_interaction["check"]
         )
-        if recorded and github_terminal and accepted == state.get("accepted_review"):
-            github_ready = github_ready or (
-                bool(github_head) and github_head == state.get("accepted_review_github_head")
-            )
-        equivalent_github = github_ready and not _github_review_matches_head(state, comparison_head)
-        if (comparison_head != original or equivalent_github) and (not github_terminal or github_ready):
-            base_interaction = bound_interaction(state, accepted, recorded=recorded)
-            ready = (
-                (not github_required or github_ready)
-                and _deslop_closed_or_untracked(state)
-                and not validation_blockers(state, current_head=validation_head)
-                and not base_interaction["check"]
-            )
-            return {**summary, "done": ready, "review_ladder": "complete" if ready else "pending",
-                    "reviewed_head": original, "current_head": comparison_head,
-                    "accepted_head": comparison_head, "acceptance": accepted,
-                    "required_checks": "current_head_required",
-                    "validation_head": dict(state.get("validation") or {}).get("head") or original,
-                    "base_interaction": base_interaction}
+        original = accepted["reviewed_head"]
+        return {**summary, "done": ready, "review_ladder": "complete" if ready else "pending",
+                "reviewed_head": original, "current_head": comparison_head,
+                "accepted_head": comparison_head, "acceptance": accepted,
+                "required_checks": "current_head_required",
+                "validation_head": dict(state.get("validation") or {}).get("head") or original,
+                "base_interaction": base_interaction}
     if comparison_head == original_head and state.get("review_patch") and not accepted:
         receipt = dict(state["review_patch"])
         if recorded:
@@ -208,33 +167,9 @@ def review_ladder_summary(
         )
         return summary
 
-    github_review = dict(state.get("github_review") or {})
-    github_status = str(github_review.get("status") or "").strip()
-    github_head = _base_drift_equivalent_head(
-        state, str(github_review.get("reviewed_head") or "").strip()
-    )
-    if (
-        github_status in {GITHUB_RESULT_CLEAN, GITHUB_RESULT_WAIVED}
-        and github_head
-        and comparison_head
-        and github_head != comparison_head
-    ):
-        summary.update(
-            {
-                "review_ladder": "invalidated",
-                "reviewed_head": github_head,
-                "current_head": comparison_head,
-            }
-        )
-        return summary
-
-    github_required = _github_review_required(state)
-    if not github_required and _deslop_closed_or_untracked(state):
-        summary.update({"done": True, "review_ladder": "complete", "accepted_head": comparison_head})
-        return summary
-
-    github_ready = _github_review_matches_head(state, comparison_head)
-    if github_ready and not validation_blockers(state, current_head=validation_head) and _deslop_closed_or_untracked(state):
+    if state.get("base_interaction_pending"):
+        summary["base_interaction"] = {"check": True, "status": "outstanding"}
+    elif _effective_mode(state) == "fast" or not validation_blockers(state, current_head=validation_head):
         summary.update({"done": True, "review_ladder": "complete", "accepted_head": comparison_head})
     return summary
 
@@ -278,8 +213,6 @@ def green_review_head_change_summary(
         STAGE_LOCAL_GREEN_HANDOFF,
     }:
         return None
-    if not _deslop_closed_or_untracked(state):
-        return None
 
     reviewed_head = str(base_summary.get("reviewed_head") or "").strip()
     current_head_value = str(
@@ -290,19 +223,6 @@ def green_review_head_change_summary(
         or not current_head_value
         or reviewed_head == current_head_value
     ):
-        return None
-
-    github_review = dict(state.get("github_review") or {})
-    github_status = str(github_review.get("status") or "unknown").strip() or "unknown"
-    github_reviewed_head = _base_drift_equivalent_head(
-        state, str(github_review.get("reviewed_head") or "").strip()
-    )
-    github_ready = (
-        github_status in {GITHUB_RESULT_CLEAN, GITHUB_RESULT_WAIVED}
-        and github_reviewed_head == reviewed_head
-    )
-    github_optional = _effective_mode(state) == "fast" and github_status == "unknown"
-    if not (github_ready or github_optional):
         return None
 
     changed_summary = {
@@ -382,11 +302,7 @@ def convergence_restart_decision(state: dict[str, Any]) -> str | None:
     if state.get("stage") != "convergence-decided" or convergence.get("status") != "DECIDED":
         return None
     decision = convergence.get("decision")
-    if decision == "RESLICE" or (
-        decision == "REPLAN"
-        and convergence.get("reason") == "budget_exhausted"
-        and state.get("active_findings")
-    ):
+    if decision in {"RESLICE", "REPLAN"}:
         return decision
     return None
 
@@ -394,6 +310,37 @@ def convergence_restart_decision(state: dict[str, Any]) -> str | None:
 def _effective_mode(state: dict[str, Any]) -> str:
     mode = dict(state.get("mode") or {})
     return str(mode.get("effective") or mode.get("requested") or "").strip()
+
+
+def cap_reached(state: dict[str, Any]) -> bool:
+    return _effective_mode(state) == "fast" and state.get("conversation_rounds", 0) >= 2
+
+
+def fast_retry_capped(state: dict[str, Any]) -> bool:
+    if not cap_reached(state):
+        return False
+    stage = state.get("stage")
+    action = state.get("pending_action") or {}
+    if stage in {"created", "retry-requested"}:
+        return action.get("kind") != "arena-blocked"
+    pending = state.get("base_interaction_pending")
+    if not pending:
+        return False
+    if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
+        # A blocked round can be recovered before the cycle records its
+        # decision stage. The check clears its ID after collecting the receipt.
+        return not pending.get("round_id")
+    if stage != "decision-pending":
+        return False
+    # During a retry the previous decision still names the failed first round.
+    # Only use it when the retry has cleared the blocked round's id.
+    round_id = pending.get("round_id") or action.get("round_id")
+    return any(
+        record.get("round_id") == round_id
+        and record.get("lane") == "base-interaction"
+        and record.get("review_blocked")
+        for record in state.get("rounds", [])
+    )
 
 
 def recorded_acceptance(
@@ -496,6 +443,10 @@ def _public_status_payload(payload: dict[str, object]) -> dict[str, object]:
         "recommendation",
         "reason",
         "progress",
+        "current",
+        "conformance",
+        "comments",
+        "deslop_comments",
         "convergence",
         "base_interaction",
     ):
@@ -554,7 +505,7 @@ def route_convergence(
 ) -> None:
     """Report a non-active convergence checkpoint as the cycle's status."""
     if convergence.get("status") == "DECISION_REQUIRED":
-        payload["status"] = "decision_required"
+        payload["status"] = "convergence_pause" if state.get("stage") == "convergence_pause" else "decision_required"
         payload["next_action"] = "caller_decision"
     else:
         payload["status"] = str(convergence.get("decision") or "decided").lower()
@@ -743,10 +694,29 @@ def review_status_details(
 
 
 def _short_sha(value: object) -> str:
-    text = str(value or "").strip()
-    if len(text) > 12:
-        return text[:12]
-    return text
+    return str(value or "").strip()[:7]
+
+
+_COMMIT_FIELDS = {
+    "accepted_base", "accepted_head", "current_head", "current_merge_base",
+    "head", "merge_base", "pending_round_current_head", "pending_round_reviewed_head",
+    "recorded_merge_base", "reviewed_base", "reviewed_head", "validation_head",
+}
+_FULL_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.IGNORECASE)
+
+
+def display_status(payload: dict[str, Any]) -> dict[str, Any]:
+    """Abbreviate commit fields at output, after all status and gate decisions."""
+    display = {}
+    for key, value in payload.items():
+        if isinstance(value, dict):
+            value = display_status(value)
+        elif isinstance(value, str) and (
+            key in _COMMIT_FIELDS or key == "base" and _FULL_OID.fullmatch(value)
+        ):
+            value = _short_sha(value)
+        display[key] = value
+    return display
 
 
 def _mode_label(state: dict[str, Any]) -> str | None:
@@ -779,11 +749,11 @@ def _current_label(state: dict[str, Any]) -> str | None:
         kind = str(pending.get("kind") or "").strip()
         step = str(pending.get("step") or pending.get("lane") or "").strip()
         if kind and step:
-            return f"{kind}:{step}"
+            return f"{kind}:{step_label(step)}"
         return kind or None
     current = dict(dict(state.get("review_progress") or {}).get("current_step") or {})
     if current:
-        return str(current.get("name") or current.get("step") or "").strip() or None
+        return step_label(str(current.get("name") or current.get("step") or "").strip()) or None
     return None
 
 
@@ -823,11 +793,7 @@ def cycle_status_fields(state: dict[str, Any], *, state_dir: Path) -> dict[str, 
         "progress": _progress_label(state),
         "current": _current_label(state),
     }
-    deslop = state.get("deslop") or {}
     fields.update(
-        deslop=deslop.get("status"),
-        conformance=deslop.get("conformance"),
-        closure_dismissal_reason=deslop.get("dismissal_reason"),
         validation=_validation_summary(state),
         convergence=_public_convergence(state),
     )
@@ -835,7 +801,29 @@ def cycle_status_fields(state: dict[str, Any], *, state_dir: Path) -> dict[str, 
     if github_status != "unknown":
         fields["github_review"] = github_status
     payload.update({key: value for key, value in fields.items() if value})
+    payload.update(conversation_status_fields(state))
     return payload
+
+
+def deslop_status(state: dict[str, Any]) -> dict[str, Any]:
+    ledger = {"items": [
+        item for item in (state.get("comments") or {}).get("items", [])
+        if item["step"] == "deslop"
+    ]}
+    completed = any(
+        item.get("name") == "deslop"
+        for item in (state.get("review_progress") or {}).get("completed_steps", [])
+    )
+    fields = {}
+    if completed or ledger["items"]:
+        counts = status_counts(ledger)
+        counts.pop("superseded", None)
+        fields["deslop_comments"] = counts
+    if has_open_p1(ledger):
+        fields["conformance"] = "MATERIALLY_DRIFTED"
+    elif completed:
+        fields["conformance"] = "CONFORMS"
+    return fields
 
 
 def public_cycle_status(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
@@ -853,12 +841,60 @@ def public_cycle_status(payload: dict[str, Any], state: dict[str, Any]) -> dict[
         if key in payload:
             public[key] = payload[key]
     convergence = convergence_summary(state)
-    if convergence["status"] != "ACTIVE":
+    if convergence["status"] != "ACTIVE" and not legacy_restart_required(state):
         route_convergence(public, convergence, state=state)
     return public
 
 
+CONVERSATION_ACTIONS = {
+    "awaiting_reply": "findings_reply",
+    "ready": "continue",
+    "confirming": "wait",
+    "deadlock": "caller_decision",
+    "fast_cap": "restart_mode",
+}
+
+
+def conversation_status(state: dict[str, Any]) -> str | None:
+    stage = "fast_cap" if fast_retry_capped(state) else state.get("stage")
+    return stage if stage in CONVERSATION_ACTIONS else None
+
+
+def conversation_status_fields(state: dict[str, Any]) -> dict[str, Any]:
+    fields = deslop_status(state)
+    if status := conversation_status(state):
+        fields["status"] = status
+    if "comments" in state:
+        counts = status_counts(state["comments"])
+        counts.pop("superseded", None)
+        fields["comments"] = counts
+    return fields
+
+
+def conversation_next_action(state: dict[str, Any]) -> str | None:
+    return CONVERSATION_ACTIONS.get(conversation_status(state))
+
+
+def uses_legacy_workflow(state: dict[str, Any]) -> bool:
+    return state.get("schema_version", ORCHESTRATOR_STATE_SCHEMA_VERSION) != ORCHESTRATOR_STATE_SCHEMA_VERSION
+
+
+def legacy_restart_required(state: dict[str, Any]) -> bool:
+    return (
+        uses_legacy_workflow(state)
+        and state.get("stage") not in {"aborted", "dismissed"}
+        and not review_ladder_summary(state, recorded=True)["done"]
+    )
+
+
 def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str:
+    if legacy_restart_required(state):
+        return "restart_brief"
+    if state.get("stage") in {"aborted", "dismissed"}:
+        return "continue" if (state.get("superseded_by") or {}).get("review") else "none"
+    conversation_action = conversation_next_action(state)
+    if conversation_action:
+        return conversation_action
     if summary["done"]:
         return "none"
     if summary["review_ladder"] == "invalidated":
@@ -866,28 +902,18 @@ def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str
     if summary["review_ladder"] == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER:
         return "continue"
 
-    deslop = state.get("deslop") or {}
-    if deslop.get("tracked"):
-        if deslop.get("status") == DESLOP_STATUS_DONE:
-            return "continue" if deslop.get("conformance") == "MATERIALLY_DRIFTED" else "deslop_done"
-        if deslop.get("status") in {"tracked", "failed"}:
-            return "continue"
     if state.get("stage") not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         return "continue"
 
-    github = state.get("github_review") or {}
-    github_status = github.get("status") or "unknown"
-    if github_status in {GITHUB_RESULT_CLEAN, GITHUB_RESULT_WAIVED} and github.get("reviewed_head"):
-        blockers = validation_blockers(state, current_head=summary.get("current_head", ""))
-        return "validation" if blockers else "none"
-    if _mode_label(state) == "fast" and github_status == "unknown":
-        return "none"
-    return "github_review"
+    if (summary.get("base_interaction") or {}).get("check"):
+        return "continue"
+    return "validation"
 
 
 def recorded_cycle_status(state: dict[str, Any], *, state_dir: Path) -> dict[str, Any]:
     summary = review_ladder_summary(state, recorded=True)
-    summary = green_review_head_change_summary(state, summary=summary, include_paths=False) or summary
+    if not legacy_restart_required(state):
+        summary = green_review_head_change_summary(state, summary=summary, include_paths=False) or summary
     payload = cycle_status_fields(state, state_dir=state_dir)
     payload.update(summary)
     payload["next_action"] = _recorded_next_action(state, summary)

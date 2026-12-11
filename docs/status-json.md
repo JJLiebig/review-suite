@@ -1,7 +1,8 @@
 # Status JSON
 
 `review.py --status --json --cd <worktree> [--base <base>]` reports the current
-review without advancing it. Existing routing fields keep their meanings. When
+review without advancing it. Branch status and text status display commit SHAs
+with seven characters. When
 a current review cycle exists, the response also includes:
 
 - `steps`: the planned ladder in order, with zero-based `index`, `name`, and
@@ -38,7 +39,8 @@ default branch status output remains unchanged.
 ## Status by id
 
 `review.py --id <id> --show-status --json` reads the recorded status for one
-review cycle from any directory. `head` is the full commit recorded by the
+review cycle from any directory. This machine interface returns full commit
+SHAs for exact comparisons. `head` is the full commit recorded by the
 cycle. `current_head` is the head used to report the recorded status, and
 `accepted_head` identifies the commit covered by acceptance when available.
 Consumers compare `accepted_head` to the current PR head before treating
@@ -50,8 +52,23 @@ carried forward to a new head and any base interaction checks. Use
 finished, or waiting on the caller. An unknown id exits with code 2 and prints
 `{"error": "unknown review cycle id: <id>", "status": "usage_error"}`.
 
-An unsuperseded decided `reslice` cycle (or a budget-exhausted `replan` with
-active findings) reports `done: false` and `next_action: "restart_brief"` in
+Local review reports `done: true` when the reviewed patch and applicable
+validation cover the accepted head. Use the validation reply when
+`next_action` is `validation`. A manually recorded GitHub result is review
+history. For `head_changed_after_review`, continue the same id to review
+the changed patch. Live branch status reports `commit_or_stash` when the
+worktree must be cleaned before that recheck.
+
+Finding conversations report `done: false` until the round closes.
+`awaiting_reply` means the worker has pending findings. Use the same id to
+continue from `ready`, or wait during `confirming`. A `deadlock` or
+`convergence_pause` needs a caller decision. `fast_cap` uses
+`next_action: "restart_mode"` when the remaining findings require base review.
+The `comments` object counts findings
+by status. Its keys are `open`, `replied`, `not_addressed`, `deadlock`,
+`addressed`, `withdrawn`, and `decided_reject`.
+
+An unsuperseded decided `reslice` or `replan` cycle reports `done: false` and `next_action: "restart_brief"` in
 both status modes. Use the linked-successor command shown in text status.
 For any supported `--restart-brief`, the current head and merge-base must
 equal or descend from the corresponding recorded commits.
@@ -61,3 +78,5 @@ When a supported restart links cycles, the predecessor includes
 `supersedes: {"review": "<predecessor id>"}`. These optional fields expose the
 recorded links without changing either cycle's verdict, history or readiness.
 Consumers can read each linked id to follow a chain; status reads never advance it.
+
+The `deslop_comments` object reports the same counts for deslop findings. An unresolved P0/P1 deslop finding reports `conformance: "MATERIALLY_DRIFTED"`. A completed clean or resolved deslop pass reports `conformance: "CONFORMS"`.

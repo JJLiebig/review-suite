@@ -13,12 +13,15 @@ Use a Python 3.14.7+ interpreter and resolve paths relative to this `SKILL.md`:
 | Local review or status | `plugins/review-suite/skills/review/SKILL.md` | `plugins/review-suite/scripts/review.py` |
 | Plan review | `plugins/review-suite/skills/review-plan/SKILL.md` | `plugins/review-suite/scripts/review_plan.py` |
 | One-off simplification | `plugins/review-suite/skills/review-deslop/SKILL.md` | `plugins/review-suite/scripts/review_deslop.py` |
-| GitHub review | `plugins/review-suite/skills/review-github/SKILL.md` | `plugins/review-suite/scripts/review.py` |
+| Manual GitHub review | `plugins/review-suite/skills/review-github/SKILL.md` | `plugins/review-suite/scripts/review.py` |
 
-Read the matching workflow before acting. In its commands, `<review-suite-plugin-root>`
-means the `plugins/review-suite/` directory inside this installed skill. Use the
-installed skill's files for every command, including status and follow-up actions.
-The marketplace cache path rules in those workflows apply only to marketplace
-installs. The calling agent can be any agent supported by the skills CLI. The
-default review backend and the plan, deslop, and follow-up paths require Codex
-CLI; selected local review models can use OpenCode when configured.
+Read the matching workflow and use the installed scripts. For ordinary local
+review, follow the two commands in the
+[review workflow](plugins/review-suite/skills/review/SKILL.md) and the next
+action printed by the launcher. `done: accepted <7-char sha>` is enough for
+worker handoff.
+
+In the workflows, `<review-suite-plugin-root>` is the installed
+`plugins/review-suite/` directory or marketplace plugin root. The default
+review backend, plan review and one-off deslop require Codex CLI. Local
+review supports configured OpenCode and Claude backends.

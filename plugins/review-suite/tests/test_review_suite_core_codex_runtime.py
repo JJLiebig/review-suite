@@ -2,6 +2,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -898,8 +899,14 @@ def test_windows_wsl_codex_child_env_appends_exact_safe_directory(
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
     monkeypatch.delenv("GIT_CONFIG_KEY_1", raising=False)
     review_root = Path("//wsl.localhost/Ubuntu/home/alice/code/repo/../repo")
+    resolved_root = Path("//wsl.localhost/Ubuntu/home/alice/code/repo")
 
-    env = windows_wsl_codex_child_env(review_root, True)
+    # The synthetic WSL share does not exist on hosted Windows runners.
+    with patch.object(
+        Path, "resolve", autospec=True, return_value=resolved_root
+    ) as resolve:
+        env = windows_wsl_codex_child_env(review_root, True)
+        resolve.assert_called_once_with(review_root)
 
     assert env is not None
     assert env["GIT_CONFIG_COUNT"] == "2"

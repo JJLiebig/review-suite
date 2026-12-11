@@ -1057,7 +1057,7 @@ def test_default_roster_includes_current_model_pricing() -> None:
     astra_layout = {
         variant["reasoning_effort"]: (variant["task_classes"], variant["state"])
         for variant in index.values()
-        if variant["model"] == "gpt-6-astra"
+        if variant["model"] == "gpt-6.3-astra"
     }
     assert astra_layout == {
         "low": (["base_review", "deep_review"], "active"),

@@ -1,23 +1,37 @@
 # Review recovery
 
-`main` moving never blocks work. Leave a ready branch alone until merge; merge `main` in or rebase only to fix a conflict. If the PR's own diff is unchanged, its review still counts. If it changed, review only what changed. Never restart a whole review because `main` moved. Keep required checks on every new head; check concrete base interactions, including structural changes.
+Use the existing review id. Here, `review.py` means
+`python "<review-suite-plugin-root>/scripts/review.py"`.
 
-When status flags `base_interaction.check`, run `review.py --id <id> --check-base-interaction [--cd <worktree>]`. This reviews only the flagged base changes and the PR code that uses or touches them, using the configured base-mode reviewer; rerunning resumes the check. A clean receipt clears only the current head/base/patch binding; findings use the normal fix flow. The owner can use `review.py --id <id> --accept-base-interaction --reason "<why>"` instead. Agents use this override only on their parent's say-so. Status JSON reports `outstanding`, `checked` with a receipt, or `overridden` with the reason.
-
-Use the installed launcher and existing review id. These commands preserve the existing review and validation gates.
-
-- If a follow-up reports that `CreateDesktopW error 5` prevented inspection, use the emitted `review.py --id <id>` retry after repairing the reviewer transport. This preserves the failed output and accepted findings, uses the cycle's model/reasoning override, and keeps cleanup, signoff and validation gates pending. Do not classify an uninspected attempt as clean.
-
-- To dismiss a materially drifted closure, use `review.py --id <id> --deslop-done --reason "<why the findings are dismissed>"`. This records the caller's reason without changing the reviewer verdict or findings. It requires a completed closure on the exact clean branch, HEAD, and merge-base; all other review and validation gates remain in force.
-- To replace an existing ladder with stricter review, use `review.py --id <id> --restart-mode deep --reason "<why>"` while the original repo/base/branch/head/merge-base still match and the worktree is clean; plain `--mode deep --cd <repo-root>` is not a restart.
-- To replace mistaken literal text in a frozen brief before accepting any findings, use `review.py --id <id> --restart-brief (Get-Content -Raw "<brief.md>") --reason "<why the old brief is invalid>"`. This creates a fresh same-mode successor on the same clean worktree, branch, and base ref. The current head and merge-base must equal or descend from their recorded commits. The original cycle and findings history remain stored; cleanup, review, and validation do not carry over.
-- After a budget-exhausted checkpoint with active findings, first record `review.py --id <id> --convergence-decision replan`. Then use `review.py --id <id> --restart-brief (Get-Content -Raw "<amended-brief.md>") --reason "<approved implementation replan>"`. Finish or stop any active follow-up first. The command creates one linked same-mode successor on the same clean worktree, branch, and base ref, provided the current HEAD and merge-base equal or descend from the recorded commits. The predecessor retains its budget reason, findings, accepted heads, and decisions. The successor starts review, cleanup, and validation afresh.
-- After recording `review.py --id <id> --convergence-decision reslice`, complete the approved split, then use `review.py --id <id> --restart-brief (Get-Content -Raw "<narrowed-brief.md>") --reason "<why the scope was narrowed>"`. Finish or stop any active follow-up first. The same clean worktree, branch, and base ref are required; the current head and merge-base must equal or descend from their recorded commits, so independently landed changes may be merged into the branch first. The predecessor keeps its RESLICE decision and evidence, and one linked same-mode successor starts review, cleanup, and validation afresh on the current commits.
-- For a caller-approved contract change, use `review.py --id <id> --restart-brief (Get-Content -Raw "<new-brief.md>") --contract-conflict <dimension> --reason "<approved change and why the old contract is obsolete>"`. Use it while accepted findings await a fix or follow-up, or when the review is idle between steps (`created`) after resolving accepted findings. Finish any running reviewer or follow-up wrapper and record any pending review or cleanup decision first. This also works after reporting the same conflict separately or recording REPLAN for it. The command records REPLAN once and creates a linked same-mode successor under the new brief, preserving the old brief, findings, decisions, and evidence. It requires the same clean worktree, branch, and base ref. The current head and merge-base must equal or descend from their recorded commits. Review, cleanup, and validation start afresh. Ordinary finding fixes continue on the existing id.
-- If the review under the approved revised brief has already started, run `review.py --id <old-id> --link-successor <new-id> --contract-conflict <dimension> --reason "<approved change and why the old contract is obsolete>"`. Use the same predecessor checkpoints as for a contract replan with `--restart-brief`. The successor must have a different brief and match the recorded worktree, base ref, branch, and mode. Its recorded head and merge-base must each equal or descend from the corresponding predecessor commit. A cycle with a replacement, an earlier predecessor, or an aborted status is ineligible. The command records REPLAN and `superseded_by` on the predecessor and retires it. A running successor can continue. Repeating the same link with the recorded conflict dimension succeeds without changing either cycle.
-- If an older launcher inferred findings from a changed HEAD despite a completed clean follow-up, inspect the stored output and interdiff first. At the resulting budget checkpoint (including recorded REPLAN), use `review.py --id <id> --decision clean --reason "<caller confirms mistaken inference, unchanged behavior/coverage, and relevant validation passed>"`. This is an explicit attestation: old records cannot distinguish inference from a deliberate caller decision. Recovery requires the latest stored clean follow-up, no later review or running reviewer, the same clean branch and merge-base, and a descendant changing only Python files under `tests/` or Markdown/reStructuredText under `docs/`. Actual findings, contract conflicts, and RESLICE cannot use this correction. The original decisions, accepted-head records, and convergence decisions remain stored; an appended correction records the reason, head pair, and stored-output digest. Only its mistaken entry stops counting toward convergence. Remaining review/cleanup/GitHub gates stay scheduled, and validation must be recorded for the current head. This is not a budget reset.
-- On `head_changed_after_review`, use the same id for a targeted review of the changed PR patch. Status preserves `reviewed_head` and exposes `accepted_head` when the current patch matches. For a standalone targeted check, use `review_followup.py --since <reviewed-head> --reviewed-base <recorded-merge-base> --note "<scope>"`. Required current-head checks remain separate.
-- For a read-only id check, run `review.py --id <id> --show-status`. Add `--json` for the same fields as `--status --json`, with `head` as the full commit the cycle reviews; an unknown id exits nonzero with a JSON `error`.
-- If the caller session was restarted after reviewer output was produced, run `review.py --id <id> --show-findings` to recover stored reviewer text without launching another review.
-
-- To reject the latest automatically classified finding after inspecting its stored output and the code, use `review.py --id <id> --decision clean --reason "<why the automatically classified finding is invalid>"`. This also works at the budget checkpoint created by that finding. It requires the exact clean branch, HEAD, and merge-base, a completed structured review, and no active reviewer or later consumed decision. It cannot replace an explicit caller findings decision or an earlier finding on the same head/tree. Source-less records from the current schema require the caller's explicit attestation that this was an automatic classification; they do not establish that all historical source-less decisions were automatic. The original output, decisions, accepted-head records, and convergence history remain stored; an appended caller disposition records the reason and output digest. Only the rejected automatic entry stops counting toward convergence. Prior findings, the once-only CONTINUE allowance, and remaining cleanup, review, validation, and GitHub gates remain in force. This is separate from correcting a mistaken changed-head inference above.
+- Resume an interrupted or blocked run with `review.py --id <id>` after
+  restoring the reviewer connection. Wait if a reviewer is still running.
+  For exceptional inspection, use `--id <id> --show-status` for recorded status
+  or `--status --cd <worktree>` for the live branch.
+- When a locally green review needs validation, use the emitted validation
+  reply for the current head. Local recovery ends at `done: accepted <head>`.
+- Follow any Arena reroll or grade action. Use `--id <id> --show-findings` if
+  grading requires saved output. Trace each finding before rating it. Mark
+  unnecessary scope `scope_bloat_loss` and immaterial triggers
+  `fringe_finding_loss`. Flag wrong results with
+  `--low-quality <slot-or-variant>=<reason>` (`false_positive`,
+  `hallucination`, `fringe`, `scope_bloat` or `other`). Rank best to worst
+  using the requested pool, with comma-separated ties.
+- The caller resolves a deadlock with
+  `review.py --id <id> --decide <finding-id> accept|reject --reason "<why>"`.
+  Acceptance returns the finding for a fix.
+- At the fast cap, use `--restart-mode base --reason "<why>"` if findings
+  still require review. Use `deep` for stricter review.
+- At convergence, the caller records `--convergence-decision continue`,
+  `replan` or `reslice`. Continue grants one extra round when offered.
+  After an approved replan or reslice, use
+  `--restart-brief "<new brief>" --reason "<why>"` for the linked successor.
+  Keep the same clean worktree, branch and base ref. HEAD and merge-base must
+  equal or descend from the recorded commits.
+- Recover an older cycle with the emitted `--restart-brief` or
+  `--restart-mode` action. The old id retains its output and successor link.
+- On `head_changed_after_review`, continue on the same id to review the
+  changed PR patch and concrete interactions with base. If a conflict forces
+  a rebase, review only changes to the PR patch. Keep checks current.
+- Start or reply to run a flagged base interaction. Reply to its numbered
+  findings as usual. A clean receipt covers the current head, base and patch.
+  The caller can record an override with `--accept-base-interaction --reason "<why>"`.

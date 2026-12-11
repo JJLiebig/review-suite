@@ -10,24 +10,30 @@ from review_suite_core import (
     effective_base_ref,
     emit_toon,
     format_command,
+    has_worktree_changes,
     inspect_workflow_status,
     resolve_repo_root,
 )
 from review_suite_core.config import default_state_dir
 from review_suite_core.cycle_status import (
+    LEGACY_RESTART_ARGS,
+    LEGACY_RESTART_NOTE,
     _load_output_round_payload,
     _public_status_payload,
-    _round_blocked,
-    _round_terminal_command,
     convergence_restart_decision,
+    conversation_next_action,
+    conversation_status_fields,
+    display_status,
+    fast_retry_capped,
     json_status_payload,
+    legacy_restart_required,
     review_status_details,
     route_convergence,
+    uses_legacy_workflow,
 )
 from review_suite_core.orchestrator_profiles import MODE_STRICTNESS_ORDER
 from review_suite_core.orchestrator_state import (
     HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER,
-    FIX_REVIEW_POLICY,
     convergence_summary,
     green_review_head_change_summary,
     review_ladder_summary,
@@ -40,7 +46,6 @@ from review_suite_local import (
 )
 
 ORCHESTRATOR_HIDDEN_STAGES = {"aborted", "dismissed"}
-ORCHESTRATOR_HEAD_CURRENT_STAGES = {"review-green", "local-green-handoff"}
 
 
 def _script_path(name: str) -> str:
@@ -112,6 +117,12 @@ def _review_command(public_id: str, *, extra: tuple[str, ...] = ()) -> str:
     )
 
 
+def _reply_command(public_id: str, payload: str, *options: str) -> str:
+    return format_command([
+        sys.executable, _script_path("review.py"), "reply", "--id", public_id, payload, *options,
+    ])
+
+
 def _orchestrator_validation_status_command(public_id: str, blockers: list[str]) -> str:
     args: list[str] = []
     for blocker in blockers:
@@ -129,7 +140,7 @@ def _orchestrator_validation_status_command(public_id: str, blockers: list[str])
             )
     if any(blocker.endswith(":waived_without_note") for blocker in blockers):
         args.extend(["--validation-note", "WAIVER_REASON"])
-    return _review_command(public_id, extra=tuple(args))
+    return _reply_command(public_id, "[]", *args)
 
 
 def _orchestrator_validation_blocker_action(
@@ -138,7 +149,7 @@ def _orchestrator_validation_blocker_action(
     return {
         "cmd": _orchestrator_validation_status_command(public_id, blockers),
         "blocked_by": blockers,
-        "note": 'GitHub result is recorded; replace status placeholders with passed, or waived and append --validation-note "reason", before PR-final or merge-ready.',
+        "note": 'Replace validation status placeholders with passed, or waived and append --validation-note "reason", before PR-final or merge-ready.',
     }
 
 
@@ -291,71 +302,9 @@ def _arena_grade_command(
     return format_command(command)
 
 
-def _auto_decision_command(state: dict[str, object], *, state_dir: Path) -> str | None:
-    pending = dict(state.get("pending_action") or {})
-    if str(pending.get("kind") or "") != "decision":
-        return None
-    round_id = str(pending.get("round_id") or "").strip()
-    if not round_id:
-        return None
-    if _pending_grade_payload(state, state_dir=state_dir) is not None:
-        return None
-    round_record = _round_by_id(state, round_id)
-    if not round_record:
-        return None
-    round_payload = _load_output_round_payload(state_dir, round_record)
-    if _round_blocked(round_record) or _round_blocked(round_payload):
-        return None
-    return _round_terminal_command(round_payload)
-
-
 def _orchestrator_mode_label(state: dict[str, object]) -> str:
     mode = dict(state.get("mode") or {})
     return str(mode.get("effective") or mode.get("requested") or "").strip()
-
-
-def _orchestrator_github_review_status(state: dict[str, object]) -> str:
-    return (
-        str(dict(state.get("github_review") or {}).get("status") or "unknown").strip()
-        or "unknown"
-    )
-
-
-def _orchestrator_terminal_review_head(state: dict[str, object]) -> str:
-    review_heads = dict(state.get("review_heads") or {})
-    for key in (
-        "last_reviewed_head",
-        "last_followup_head",
-        "last_fix_head",
-        "head",
-    ):
-        value = str(review_heads.get(key) or "").strip()
-        if value:
-            return value
-    return str(dict(state.get("identity") or {}).get("head") or "").strip()
-
-
-def _orchestrator_github_review_is_terminal(
-    state: dict[str, object], *, current_head: str | None = None
-) -> bool:
-    github_review = dict(state.get("github_review") or {})
-    if str(github_review.get("status") or "").strip() not in {"clean", "waived"}:
-        return False
-    reviewed_head = str(github_review.get("reviewed_head") or "").strip()
-    drift = dict(state.get("base_drift") or {})
-    if (
-        bool(drift.get("patch_equivalent"))
-        and reviewed_head == str(drift.get("reviewed_head") or "").strip()
-    ):
-        reviewed_head = (
-            str(drift.get("equivalent_reviewed_head") or "").strip() or reviewed_head
-        )
-    if not reviewed_head:
-        return False
-    comparison_head = str(
-        current_head or ""
-    ).strip() or _orchestrator_terminal_review_head(state)
-    return bool(comparison_head) and reviewed_head == comparison_head
 
 
 def _orchestrator_action(
@@ -364,8 +313,16 @@ def _orchestrator_action(
     *,
     state_dir: Path,
     current_head: str | None = None,
+    summary: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
     stage = str(state.get("stage") or "").strip()
+    if summary is None:
+        summary = review_ladder_summary(state, current_head=current_head)
+    if legacy_restart_required(state):
+        return {
+            "cmd": _review_command(public_id, extra=LEGACY_RESTART_ARGS),
+            "note": LEGACY_RESTART_NOTE,
+        }
     if convergence_restart_decision(state):
         return {
             "cmd": _review_command(public_id, extra=("--restart-brief", "MARKDOWN", "--reason", "REASON")),
@@ -381,7 +338,9 @@ def _orchestrator_action(
                 "cmd": _review_command(replacement),
                 "note": f"Review {public_id} was superseded by {replacement}.",
             }
-    if stage == "decision-pending":
+    if stage == "fast_cap" or fast_retry_capped(state):
+        action = {"cmd": _review_command(public_id, extra=("--restart-mode", "base", "--reason", "REASON"))}
+    elif stage == "decision-pending":
         grade = _arena_grade_command(state, state_dir=state_dir)
         if grade:
             action = {
@@ -390,120 +349,33 @@ def _orchestrator_action(
                 "next": _review_command(public_id),
             }
         else:
-            auto_decision = _auto_decision_command(state, state_dir=state_dir)
-            if auto_decision:
-                action: dict[str, object] = {
-                    "cmd": _review_command(public_id),
-                    "note": f"Structured {auto_decision} verdict is ready; rerun this review id to record it and continue.",
-                    "override": {
-                        "clean": _review_command(
-                            public_id, extra=("--decision", "clean")
-                        ),
-                        "findings": _review_command(
-                            public_id, extra=("--decision", "findings")
-                        ),
-                    },
-                }
-            else:
-                action = {
-                    "choices": {
-                        decision: _review_command(
-                            public_id, extra=("--decision", decision)
-                        )
-                        for decision in ("clean", "findings")
-                    },
-                    "note": "Classify the reviewer output, then record clean or findings.",
-                }
-    elif stage == "fix-pending":
-        note = FIX_REVIEW_POLICY
-        if str(state.get("review_brief") or "").strip():
-            note += (
-                " If a finding conflicts with the frozen contract, rerun this review "
-                "id with --contract-conflict <dimension> instead."
-            )
-        action = {
-            "choices": {
-                "fixes_validated": _review_command(
-                    public_id, extra=("--fixes-validated", "ELIGIBILITY_AND_VALIDATION")
-                ),
-                "repeat_review": _review_command(public_id),
-            },
-            "note": note,
-        }
+            action = {"cmd": _review_command(public_id)}
+    elif stage == "confirming":
+        action = {"note": "Wait for the reviewer confirmations. Continue this id if interrupted."}
+    elif stage == "awaiting_reply":
+        action = {"cmd": _reply_command(public_id, "JSON_ARRAY")}
+    elif stage == "deadlock":
+        item = next(item for item in state["comments"]["items"] if item["status"] == "deadlock")
+        action = {"cmd": _review_command(public_id, extra=("--decide", str(item["id"]), "accept|reject", "--reason", "REASON"))}
     elif stage in {"review-green", "local-green-handoff"}:
-        summary = review_ladder_summary(state, current_head=current_head)
-        if summary.get("review_ladder") == "invalidated":
-            if (
-                green_review_head_change_summary(
-                    state, current_head=current_head, summary=summary
-                )
-                is None
-            ):
-                return None
-            blockers = validation_blockers(state)
-            return (
-                _orchestrator_validation_blocker_action(public_id, blockers)
-                if blockers
-                else {"cmd": _review_command(public_id), "note": "Review only the changed PR patch on this id."}
-            )
-        if _orchestrator_github_review_is_terminal(state, current_head=current_head):
-            blockers = validation_blockers(state)
-            if not blockers:
-                return None
-            action = _orchestrator_validation_blocker_action(public_id, blockers)
-        elif (
-            _orchestrator_mode_label(state) == "fast"
-            and _orchestrator_github_review_status(state) == "unknown"
-        ):
+        if summary["done"]:
             return None
+        if summary["review_ladder"] == "invalidated":
+            return None
+        if summary["review_ladder"] == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER:
+            return {"cmd": _review_command(public_id), "note": "Review only the changed PR patch on this id."}
+        if (summary.get("base_interaction") or {}).get("check"):
+            action = {"cmd": _review_command(public_id)}
+        elif blockers := validation_blockers(state, current_head=current_head):
+            action = _orchestrator_validation_blocker_action(public_id, blockers)
         else:
-            action = {
-                "cmd": _review_command(public_id, extra=("--github-review",)),
-                "after": "PR create/update",
-            }
-            blockers = validation_blockers(state)
-            if blockers:
-                action["blocked_by"] = blockers
+            return None
     else:
         action = {"cmd": _review_command(public_id)}
     restart = _restart_deep_action(state, public_id)
     if restart:
         action["restart"] = restart
     return action
-
-
-def _orchestrator_review_head(state: dict[str, object]) -> str:
-    review_heads = dict(state.get("review_heads") or {})
-    for key in (
-        "last_followup_head",
-        "last_reviewed_head",
-        "last_fix_head",
-        "head",
-    ):
-        value = str(review_heads.get(key) or "").strip()
-        if value:
-            return value
-    return str(dict(state.get("identity") or {}).get("head") or "").strip()
-
-
-def _orchestrator_cycle_is_current(
-    state: dict[str, object], current_payload: dict[str, object]
-) -> bool:
-    if str(state.get("stage") or "") not in ORCHESTRATOR_HEAD_CURRENT_STAGES:
-        return True
-    current_head = str(current_payload.get("head") or "").strip()
-    if not current_head:
-        return True
-    summary = review_ladder_summary(state, current_head=current_head)
-    return (
-        summary.get("review_ladder") != "invalidated"
-        or green_review_head_change_summary(
-            state,
-            current_head=current_head,
-            summary=summary,
-        )
-        is not None
-    )
 
 
 def _orchestrator_status_override(
@@ -515,7 +387,8 @@ def _orchestrator_status_override(
 ) -> dict[str, object] | None:
     normalized_cwd = str(normalize_review_cwd_value(review_cwd) or "")
     branch = str(current_payload.get("branch") or "").strip()
-    candidates: list[dict[str, object]] = []
+    current_head = str(current_payload.get("head") or "").strip()
+    candidates = []
     for state in _orchestrator_cycles(state_dir):
         identity = dict(state.get("identity") or {})
         if str(identity.get("cwd") or "") != normalized_cwd:
@@ -527,25 +400,32 @@ def _orchestrator_status_override(
             continue
         if str(state.get("stage") or "") in ORCHESTRATOR_HIDDEN_STAGES:
             continue
-        if not _orchestrator_cycle_is_current(state, current_payload):
-            continue
         if not str(state.get("public_id") or "").strip():
             continue
-        candidates.append(state)
+        summary = review_ladder_summary(state, current_head=current_head)
+        if uses_legacy_workflow(state):
+            recorded = review_ladder_summary(state, recorded=True)
+            if recorded["done"] and (not summary["done"] or recorded["accepted_head"] != current_head):
+                continue
+        if (
+            summary["review_ladder"] == "invalidated"
+            and not legacy_restart_required(state)
+            and not green_review_head_change_summary(state, summary=summary, include_paths=False)
+        ):
+            continue
+        candidates.append((state, summary))
     if not candidates:
         return None
-    state = sorted(
-        candidates,
-        key=lambda item: (
-            float(item.get("_state_file_mtime") or 0.0),
-            str(
-                item.get("updated_at")
-                or item.get("created_at")
-                or item.get("public_id")
-                or ""
-            ),
-        ),
-    )[-1]
+
+    def priority(candidate):
+        state, summary = candidate
+        return (
+            summary["review_ladder"] != "invalidated",
+            float(state.get("_state_file_mtime") or 0.0),
+            str(state.get("updated_at") or state.get("created_at") or state["public_id"]),
+        )
+
+    state, summary = max(candidates, key=priority)
     public_id = str(state.get("public_id") or "").strip()
     payload: dict[str, object] = {
         "review": public_id,
@@ -555,49 +435,51 @@ def _orchestrator_status_override(
         "mode": _orchestrator_mode_label(state),
     }
     payload.update(review_status_details(state, state_dir=state_dir))
+    payload.update(conversation_status_fields(state))
     convergence = convergence_summary(state)
     if convergence.get("status") != "ACTIVE" or convergence.get(
         "accepted_findings_heads"
     ):
         payload["convergence"] = convergence
-    current_head = str(current_payload.get("head") or "").strip()
+    legacy_restart = legacy_restart_required(state)
+    if not legacy_restart:
+        summary = green_review_head_change_summary(state, summary=summary) or summary
     action = _orchestrator_action(
-        state, public_id, state_dir=state_dir, current_head=current_head
-    )
-    summary = review_ladder_summary(state, current_head=current_head)
-    summary = (
-        green_review_head_change_summary(
-            state, current_head=current_head, summary=summary
-        )
-        or summary
+        state, public_id, state_dir=state_dir, current_head=current_head, summary=summary,
     )
     payload.update(summary)
-    if convergence.get("status") != "ACTIVE":
+    if legacy_restart and has_worktree_changes(review_cwd):
+        payload["next_action"] = "commit_or_stash"
+        action = {"note": "Commit intended changes or stash unrelated changes before continuing this review."}
+    elif legacy_restart:
+        payload["next_action"] = "restart_brief"
+    elif convergence.get("status") != "ACTIVE":
         route_convergence(payload, convergence, state=state)
     elif summary.get("review_ladder") == "invalidated":
         payload["status"] = "stale"
         payload["next_action"] = "rerun_review"
     elif summary.get("review_ladder") == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER:
         payload["status"] = HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER
-        payload["next_action"] = (
-            "validation" if action is not None else "inspect_changed_since_review"
-        )
+        if has_worktree_changes(review_cwd):
+            payload["next_action"] = "commit_or_stash"
+            action = {"note": "Commit intended changes or stash unrelated changes before continuing this review."}
+        else:
+            payload["next_action"] = "continue"
     elif bool(summary.get("done")):
         payload["status"] = "done"
         payload["next_action"] = "none"
+    elif next_action := conversation_next_action(state):
+        payload["next_action"] = next_action
     elif action is not None:
         command = str(action.get("cmd") or "")
-        if "--github-review" in command:
-            payload["next_action"] = "github_review"
-        elif "--full-suite" in command or "--ci" in command:
+        if "--full-suite" in command or "--ci" in command:
             payload["next_action"] = "validation"
         else:
             payload["next_action"] = "continue"
     else:
         payload["next_action"] = "none"
-    if action is not None:
-        if summary.get("review_ladder") != "invalidated":
-            payload["Action"] = action
+    if action is not None and (summary.get("review_ladder") != "invalidated" or legacy_restart):
+        payload["Action"] = action
     progress = _orchestrator_progress_label(state)
     if progress:
         payload["progress"] = progress
@@ -608,42 +490,8 @@ def _status_action(
     payload: dict[str, object], *, review_cwd: Path, base: str, state_dir: Path
 ) -> dict[str, object] | None:
     recommendation = str(payload.get("recommendation") or "")
-    if recommendation == "review-followup":
-        since_head = str(payload.get("last_reviewed_head") or "").strip()
-        if not since_head:
-            return None
-        if bool(payload.get("worktree_dirty")):
-            return _with_action_context(
-                {
-                    "lane": "commit-or-stash",
-                    "note": (
-                        "Commit intended follow-up changes or stash unrelated dirty files, "
-                        "then rerun review.py --status to get the review-followup command."
-                    ),
-                },
-                review_cwd=review_cwd,
-            )
-        command = [
-            sys.executable,
-            _script_path("review_followup.py"),
-            "--base",
-            base,
-            "--since",
-            since_head,
-        ]
-        if payload.get("recorded_merge_base"):
-            command.extend(["--reviewed-base", str(payload["recorded_merge_base"])])
-        command.extend(
-            [
-                "--note-file",
-                ".review-suite/fix-note.md",
-            ]
-        )
-        action = {
-            "lane": "review-followup",
-            "cmd": format_command(command),
-        }
-        return _with_action_context(action, review_cwd=review_cwd)
+    if recommendation == "commit-or-stash":
+        return _with_action_context({"note": "Commit intended changes or stash unrelated changes before reviewing."}, review_cwd=review_cwd)
     recommended_lane = str(payload.get("recommended_lane") or "").strip()
     if recommendation in {"coherence-review", "full-review"} and recommended_lane in {
         "review_base",
@@ -707,7 +555,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if action is not None:
         payload["Action"] = action
     if bool(args.json):
-        print(json.dumps(json_status_payload(payload), sort_keys=True))
+        print(json.dumps(display_status(json_status_payload(payload)), sort_keys=True))
     else:
-        emit_toon(payload if bool(args.verbose) else _public_status_payload(payload))
+        emit_toon(display_status(payload if bool(args.verbose) else _public_status_payload(payload)))
     return 0

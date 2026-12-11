@@ -25,12 +25,11 @@ from review_suite_local import default_roster_path, eligible_variants, load_rost
 
 def _step_summary(
     step: OrchestratorProfileStep,
-) -> tuple[str, str, int | None, bool]:
+) -> tuple[str, str, int | None]:
     return (
         step.kind,
         step.name,
         step.count,
-        step.rerun_on_findings,
     )
 
 
@@ -43,19 +42,25 @@ def test_default_stable_profiles_cover_all_modes(tmp_path: Path) -> None:
     assert config["arena"]["enabled"] is False
     assert config["orchestrator"]["calibration"]["auto_promotion_enabled"] is False
     assert [_step_summary(step) for step in profiles["stable"]["base"].steps] == [
-        ("review", "base-signoff", 2, True),
+        ("review", "base-signoff", 2),
+        ("deslop", "deslop", 1),
+        ("review", "final-signoff", 1),
     ]
     assert [step.name for step in profiles["stable"]["deep"].steps] == [
         "base-signoff",
         "deep-signoff",
+        "deslop",
+        "final-signoff",
     ]
-    assert profiles["stable"]["base"].steps[-1].rerun_on_findings is True
-    assert profiles["stable"]["deep"].steps[0].rerun_on_findings is True
-    assert profiles["stable"]["deep"].steps[-1].rerun_on_findings is True
+    assert profiles["stable"]["deep"].steps[-3].count == 2
+    for mode in ("base", "deep"):
+        final = profiles["stable"][mode].steps[-1]
+        assert (final.name, final.count, final.model, final.reasoning_effort) == (
+            "final-signoff", 1, "gpt-6.3-astra", "xhigh"
+        )
     assert [_step_summary(step) for step in profiles["stable"]["fast"].steps] == [
-        ("review", "base-signoff", 2, False)
+        ("review", "base-signoff", 2)
     ]
-    assert profiles["stable"]["fast"].steps[0].max_review_rounds == 2
     assert set(profiles) == {"stable"}
 
 
@@ -83,25 +88,6 @@ def test_profile_step_kind_defaults_to_review(tmp_path: Path) -> None:
     assert profiles["stable"]["base"].steps[0].kind == "review"
 
 
-def test_profile_step_rejects_conflicting_findings_policies(tmp_path: Path) -> None:
-    config = deepcopy(load_config(tmp_path / "state"))
-    config["orchestrator"]["profiles"]["stable"]["base"]["steps"] = [
-        {
-            "name": "precision",
-            "count": 1,
-            "model": "gpt-5.5",
-            "reasoning_effort": "medium",
-            "rerun_on_findings": True,
-            "max_review_rounds": 2,
-        }
-    ]
-
-    with pytest.raises(
-        ValueError, match="cannot combine rerun_on_findings with max_review_rounds"
-    ):
-        load_orchestrator_profiles(config)
-
-
 def test_arena_disabled_omits_all_multi_model_steps(
     tmp_path: Path,
 ) -> None:
@@ -113,6 +99,8 @@ def test_arena_disabled_omits_all_multi_model_steps(
 
     assert [step.name for step in profiles["stable"]["base"].steps] == [
         "base-signoff",
+        "deslop",
+        "final-signoff",
     ]
     assert all(
         "arena-phase" not in step.name for step in profiles["stable"]["deep"].steps
@@ -170,6 +158,8 @@ def test_arena_enabled_inserts_only_configured_arena_steps(
         ("arena", "arena-base-review-1", "review_base", "base_review"),
         ("arena", "arena-base-review-2", "review_base", "base_review"),
         ("review", "base-signoff", "review_base", "base_review"),
+        ("deslop", "deslop", "review_base", "base_review"),
+        ("review", "final-signoff", "review_base", "base_review"),
     ]
     assert [step.reporting_pool for step in base if step.kind == "arena"] == [
         True,
@@ -183,6 +173,8 @@ def test_arena_enabled_inserts_only_configured_arena_steps(
         ("arena", "arena-deep-review-2", "review_deep", "deep_review"),
         ("arena", "arena-deep-review-3", "review_deep", "deep_review"),
         ("review", "deep-signoff", "review_deep", "deep_review"),
+        ("deslop", "deslop", "review_base", "base_review"),
+        ("review", "final-signoff", "review_base", "base_review"),
     ]
 
 

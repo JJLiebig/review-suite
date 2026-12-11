@@ -15,7 +15,6 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import review_orchestrator as review
 import review_deslop
-import review_followup
 import review_github
 import review_plan
 import review_suite_arena
@@ -89,39 +88,33 @@ def test_load_custom_instructions_rejects_empty_content(
         )
 
 
-def test_standard_review_contract_includes_current_codex_review_dimensions() -> None:
+def test_standard_review_contract_limits_findings_to_reachable_failures() -> None:
     prompt = build_base_instructions("commit `abc123`")
 
-    assert (
-        "Reviewer output is advisory risk input, not authoritative product direction"
-        in prompt
-    )
-    assert "prioritize impact and validity over finding count" in prompt
-    assert "line number when available" in prompt
-    assert "A finding is only valid" in prompt
-    assert "UX preference" in prompt
-    assert "backwards-compat speculation" in prompt
-    assert "oversized or hard-to-stage diffs" in prompt
-    assert "external integration surface breaks" in prompt
-    assert "missing regression or integration coverage" in prompt
-    assert "unbounded agent-context injection" in prompt
-    assert "Do not assume backwards compatibility" in prompt
-    assert "Scope questions / suggestions (non-findings)" in prompt
-    assert (
-        "Do not recommend code changes that reverse explicit product intent" in prompt
-    )
-    assert (
-        "focused review-relevant checks can be enough to launch the next review round"
-        in prompt
-    )
-    assert "full-suite/CI remains a merge-readiness requirement" in prompt
-    assert "pending, passed, failed, or explicitly waived with a reason" in prompt
-    assert (
-        "do not call a PR final or merge-ready while that status is unknown" in prompt
-    )
+    from review_suite_core.lens_runtime import TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS as charter
+
+    assert "entry point or caller in the stated deployment" in charter
+    assert "non-blocking scope questions, without severity" in charter
+    assert "Block on concrete, reachable material failures of the approved contract in the stated deployment" in charter
+    assert "smallest repair that restores the contract" in charter
+    assert "name the tradeoff for the owner to decide" in charter
+    assert "in the stated deployment" not in prompt
     assert "No findings." in prompt
     assert "Review result: clean" in prompt
     assert "Review result: findings" in prompt
+
+
+def test_correctness_finding_tool_prompt_keeps_scope_questions_out_of_findings() -> None:
+    command = "review.py findings file --id rvw_test1234"
+    prompt = build_base_instructions("commit `abc123`", findings_command=command)
+
+    assert f"File through `{command}`." in prompt
+    assert "one complete array of every actionable P0–P3 finding before final output" in prompt
+    assert "`severity`, `path`, `line`, and `text`" in prompt
+    assert "Pass [] if clean and omit non-blocking scope questions" in prompt
+    assert "If rejected as invalid, correct and resubmit the full array" in prompt
+    assert "End with at most one line of prose" in prompt
+    assert "Review result:" not in prompt
 
 
 def test_build_local_review_request_keeps_terminal_contract_after_custom_block(
@@ -160,35 +153,39 @@ def test_build_local_review_request_keeps_terminal_contract_after_custom_block(
     assert "=== BEGIN DIFF ===" not in request.prompt
 
 
+@pytest.mark.parametrize("length", [12, 40])
 def test_build_local_review_request_linear_commit_range_uses_native_base(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    length: int,
 ) -> None:
+    base, head = "a" * 40, "b" * 40
     monkeypatch.setattr(
         review_suite_local,
         "validated_linear_review_range",
         lambda review_cwd, start, end, label: {
             "start": start,
             "end": end,
-            "resolved_start": "abc123-resolved",
-            "resolved_end": "def456-resolved",
-            "head": "def456-resolved",
+            "resolved_start": base,
+            "resolved_end": head,
+            "head": head,
         },
     )
 
     request = build_local_review_request(
         review_cwd=tmp_path,
         base="main",
-        commit_values=["abc123", "def456"],
+        commit_values=[base[:length], head[:length]],
         instruction_builder=build_base_instructions,
         custom_instructions=None,
     )
 
-    assert request.review_scope["base"] == "abc123"
-    assert request.review_scope["commit"] == "abc123"
-    assert request.review_scope["commit_end"] == "def456"
-    assert request.review_scope["reviewed_head"] == "def456-resolved"
-    assert "commit range `abc123..def456`" in request.prompt
+    assert request.review_scope["base"] == base[:length]
+    assert request.review_scope["commit"] == base[:length]
+    assert request.review_scope["commit_end"] == head[:length]
+    assert request.review_scope["reviewed_head"] == head
+    assert "commit range `aaaaaaa..bbbbbbb`" in request.prompt
+    assert base[:length] not in request.prompt and head[:length] not in request.prompt
     assert "=== BEGIN DIFF ===" not in request.prompt
 
 
@@ -542,7 +539,6 @@ def test_agent_wrapper_help_omits_low_roi_runtime_knobs() -> None:
     help_texts = [
         review_plan.build_parser().format_help(),
         review_deslop.build_parser().format_help(),
-        review_followup.build_parser().format_help(),
         _subparser_help(review_github.build_parser(), "run"),
         _subparser_help(review_suite_arena.build_parser(), "run"),
         _subparser_help(review_suite_arena.build_parser(), "run-round"),
@@ -572,7 +568,6 @@ def test_primary_wrappers_hide_operator_state_knobs_from_help() -> None:
     )
     help_texts = [
         review.build_parser().format_help(),
-        review_followup.build_parser().format_help(),
         _subparser_help(review_github.build_parser(), "run"),
     ]
 
@@ -585,7 +580,6 @@ def test_agent_wrapper_help_keeps_useful_targeting_controls_visible() -> None:
     assert "--input-file" in review_plan.build_parser().format_help()
     assert "--skip-git-repo-check" in review_plan.build_parser().format_help()
     assert "--focus" in review_deslop.build_parser().format_help()
-    assert "--note-file" in review_followup.build_parser().format_help()
     assert "--pr-number" in _subparser_help(review_github.build_parser(), "run")
     assert "--base" in review.build_parser().format_help()
     assert "--status" in review.build_parser().format_help()
@@ -611,7 +605,6 @@ def test_review_plan_prompt_chooses_the_best_credible_solution_shape() -> None:
 
 def test_local_review_wrappers_expose_short_wsl_flag() -> None:
     for help_text in (
-        review_followup.build_parser().format_help(),
         review_plan.build_parser().format_help(),
         review_deslop.build_parser().format_help(),
     ):

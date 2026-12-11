@@ -3,10 +3,7 @@
 Review Suite gets a branch merge-ready: It runs local code review,
 tracks fixes and validation and also reviews for slop
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/review-workflow-dark.svg">
-  <img alt="Review Suite modes: the Fast, Base and Deep review steps and the models that run them" src="docs/review-workflow-light.svg">
-</picture>
+See the [generated review workflow](docs/review-workflow.md) for the steps and models in each mode.
 
 ## Install
 
@@ -36,7 +33,7 @@ Note, if reviews take too long, there is a circuit breaker.
 
 ### Resolve GitHub findings
 
-GitHub review output includes a `resolve` command. Use the inline finding's URL
+When explicitly requested, GitHub review output includes a `resolve` command. Use the inline finding's URL
 with either `--fixed <short-sha>` or `--reason "<why it is not relevant>"`:
 
 ```sh
@@ -59,7 +56,7 @@ Override the [shipped defaults](plugins/review-suite/default_settings.toml) in
 reasoning = "high"
 ```
 
-Jobs are `plan`, `deslop`, `followup`, `base_signoff` and `deep_signoff`; each
+Jobs are `plan`, `deslop`, `base_signoff`, `deep_signoff` and `final_signoff`; each
 can set `model`, `reasoning` and `service_tier`.
 
 ## Arena

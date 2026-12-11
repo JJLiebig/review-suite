@@ -274,7 +274,9 @@ def _parse_event_stream(stdout: str) -> dict[str, Any]:
     }
 
 
-def _usage_from_export(payload: Any) -> tuple[dict[str, int], float | None]:
+def _usage_from_export(
+    payload: Any, *, latest_turn: bool = False,
+) -> tuple[dict[str, int], float | None]:
     if not isinstance(payload, dict):
         return {}, None
     messages = payload.get("messages")
@@ -283,7 +285,9 @@ def _usage_from_export(payload: Any) -> tuple[dict[str, int], float | None]:
     totals = _new_usage_totals()
     saw_tokens = False
     saw_cost = False
-    for message in messages:
+    for message in reversed(messages) if latest_turn else messages:
+        if latest_turn and isinstance(message, dict) and message.get("type") == "user":
+            break
         if not isinstance(message, dict) or message.get("type") not in {
             "assistant",
             "compaction",
@@ -411,12 +415,13 @@ def _assistant_text_candidates(value: Any) -> list[str]:
 
 
 def _fetch_export_payload(
-    opencode: str, session_id: str, review_root: Path
+    opencode: str, session_id: str, review_root: Path, *, env: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     try:
         proc = subprocess.run(
             [opencode, "session", "export", "--standalone", session_id],
             cwd=review_root,
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -448,7 +453,7 @@ def _exported_review_text(
 def _opencode_run_command(
     opencode: str,
     args: argparse.Namespace,
-    patch_path: Path,
+    patch_path: Path | None,
 ) -> list[str]:
     model = args.model + (f"#{args.variant}" if args.variant else "")
     command = [
@@ -464,7 +469,8 @@ def _opencode_run_command(
         "--title",
         args.title,
     ]
-    command.extend(["--file", str(patch_path)])
+    if patch_path is not None:
+        command.extend(["--file", str(patch_path)])
     return command
 
 

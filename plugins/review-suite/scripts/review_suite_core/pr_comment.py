@@ -1,0 +1,140 @@
+"""Best-effort GitHub mirror of the locally persisted finding ledger."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .comments import render_ledger_markdown
+from .config import load_config
+from .paths import cwd_path_from_normalized
+from .workflow_state import current_branch
+
+
+def render(state: dict) -> str:
+    lines = [
+        f"<!-- review-suite-ledger:{state['public_id']} -->",
+        "## Review Suite findings",
+        "",
+        f"Review: **{state['stage']}**",
+    ]
+    if successor := (state.get("superseded_by") or {}).get("review"):
+        lines.append(f"Superseded by {successor}: {state['superseded_by']['reason']}")
+    lines.extend(["", render_ledger_markdown(state["comments"]) or "No findings."])
+    return "\n".join(lines) + "\n"
+
+
+def _run(args, *, cwd, env, shell=False, body=None):
+    return subprocess.run(
+        args, cwd=cwd, env=env, shell=shell,
+        input=body, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=30,
+    )
+
+
+def _token(settings, cwd, env):
+    if token := env.get("REVIEW_SUITE_GITHUB_TOKEN", "").strip():
+        return token
+    if command := settings.get("token_command"):
+        result = _run(command, cwd=cwd, env=env, shell=True)
+        if result.returncode:
+            raise RuntimeError("token command failed")
+        if token := result.stdout.strip():
+            return token
+    result = _run(["gh", "auth", "token"], cwd=cwd, env=env)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def sync_pr_comment(state: dict, *, state_dir: Path) -> dict | None:
+    """Return mirror metadata on success; never let GitHub failure block review."""
+    if "comments" not in state:
+        return None
+    try:
+        body = render(state)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        cached = state.get("pr_comment") or {}
+        if cached.get("digest") == digest:
+            return None
+        settings = load_config(state_dir).get("pr_comment", {})
+        if not isinstance(settings, dict):
+            raise ValueError("pr_comment must be a table")
+        if not settings.get("enabled", True):
+            return None
+        identity = state["identity"]
+        cwd = cwd_path_from_normalized(identity["cwd"])
+        if current_branch(cwd) != identity["branch"]:
+            return None
+        env = os.environ.copy()
+        env.pop("GH_REPO", None)
+        env["GH_PROMPT_DISABLED"] = "1"
+        token = _token(settings, cwd, env)
+        if not token:
+            return None
+        env.update(GH_TOKEN=token, GH_ENTERPRISE_TOKEN=token)
+        result = _run(
+            ["gh", "pr", "view", "--json", "number,url,state"],
+            cwd=cwd, env=env,
+        )
+        if result.returncode:
+            if result.returncode == 4 or any(
+                message in result.stderr.lower() for message in (
+                    "no pull requests found", "no git remotes", "none of the git remotes",
+                    "http 401", "not logged into", "bad credentials",
+                )
+            ):
+                return None
+            raise RuntimeError("PR lookup failed")
+        pr = json.loads(result.stdout)
+        if pr["state"] != "OPEN":
+            return None
+        url = urlsplit(pr["url"])
+        owner, repo, _, _ = url.path.strip("/").split("/")
+        endpoint = f"repos/{owner}/{repo}/issues"
+
+        def api(path, *args, payload=None):
+            return _run(
+                ["gh", "api", "--hostname", url.hostname, path, *args],
+                cwd=cwd, env=env, body=json.dumps(payload) if payload is not None else None,
+            )
+
+        def write(path, method):
+            return api(path, "--method", method, "--input", "-", payload={"body": body})
+
+        comment_id = cached.get("comment_id") if cached.get("url") == pr["url"] else None
+        if comment_id:
+            result = write(f"{endpoint}/comments/{comment_id}", "PATCH")
+            if result.returncode and "HTTP 404" in result.stderr:
+                comment_id = None
+        if not comment_id:
+            listing = f"{endpoint}/{pr['number']}/comments"
+            result = api(listing, "--paginate", "--slurp")
+            if result.returncode:
+                raise RuntimeError("comment lookup failed")
+            marker = body.splitlines()[0] + "\n"
+            existing = next((
+                comment for page in json.loads(result.stdout) for comment in page
+                if comment["body"].startswith(marker)
+            ), None)
+            if existing:
+                comment_id = existing["id"]
+                if existing["body"] != body:
+                    result = write(f"{endpoint}/comments/{comment_id}", "PATCH")
+            else:
+                result = write(listing, "POST")
+                if result.returncode == 0:
+                    comment_id = json.loads(result.stdout)["id"]
+        if result.returncode:
+            raise RuntimeError("comment write failed")
+        return {"url": pr["url"], "comment_id": comment_id, "digest": digest}
+    except FileNotFoundError:
+        # GitHub CLI is optional.
+        return None
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, RuntimeError):
+        # Never print subprocess output, environment or token-command arguments.
+        print("Warning: could not sync Review Suite PR finding comment.", file=sys.stderr)
+        return None

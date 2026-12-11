@@ -693,20 +693,13 @@ def test_review_state_status_surfaces_orchestrator_progress(
     assert "recommendation" not in emitted[0]
     assert "reason" not in emitted[0]
     action = emitted[0]["Action"]
-    assert set(action) == {"choices", "note", "restart"}
-    assert action["note"] == (
-        "Classify the reviewer output, then record clean or findings."
-    )
-    assert "--id rvw_progress --decision clean" in str(action["choices"]["clean"])
-    assert "--id rvw_progress --decision findings" in str(action["choices"]["findings"])
-    assert "--id rvw_progress --restart-mode deep --reason REASON" in str(
-        emitted[0]["Action"]["restart"]["cmd"]
-    )
-    assert emitted[0]["Action"]["restart"]["mode"] == "deep"
-    assert "--state-dir" not in str(action["choices"]["clean"])
-    assert "--state-dir" not in str(action["choices"]["findings"])
-    assert "--state-dir" not in str(emitted[0]["Action"]["restart"]["cmd"])
-    assert str(state_dir.resolve(strict=False)) not in str(action["choices"]["clean"])
+    assert set(action) == {"cmd", "restart"}
+    assert "--id rvw_progress" in str(action["cmd"])
+    assert "--id rvw_progress --restart-mode deep --reason REASON" in str(action["restart"]["cmd"])
+    assert action["restart"]["mode"] == "deep"
+    assert "--state-dir" not in str(action["cmd"])
+    assert "--state-dir" not in str(action["restart"]["cmd"])
+    assert str(state_dir.resolve(strict=False)) not in str(action["cmd"])
     assert "review_base.py" not in str(emitted[0]["Action"])
 
 
@@ -822,21 +815,8 @@ def test_review_state_status_uses_bare_id_for_structured_verdict(
     )
 
     assert "--id rvw_progress" in str(action["cmd"])
-    assert "--decision" not in str(action["cmd"])
-    assert "--id rvw_progress --decision clean" in str(action["override"]["clean"])
-    assert "--id rvw_progress --decision findings" in str(
-        action["override"]["findings"]
-    )
-    briefed_fix = review_state._orchestrator_action(
-        {"stage": "fix-pending", "review_brief": "Frozen contract"},
-        "rvw_progress",
-        state_dir=state_dir,
-    )
-    briefless_fix = review_state._orchestrator_action(
-        {"stage": "fix-pending"}, "rvw_progress", state_dir=state_dir
-    )
-    assert "--contract-conflict <dimension>" in str(briefed_fix["note"])
-    assert "--fixes-validated" in str(briefless_fix["choices"])
+    assert set(action) == {"cmd"}
+
 
 
 def test_review_state_status_surfaces_grade_before_structured_verdict(
@@ -917,7 +897,7 @@ def test_orchestrator_action_routes_superseded_reviews(tmp_path: Path) -> None:
     assert "restart" not in action
 
 
-def test_orchestrator_action_omits_initial_fast_github_handoff(
+def test_orchestrator_action_completes_initial_fast_signoff(
     tmp_path: Path,
 ) -> None:
     action = review_state._orchestrator_action(
@@ -933,18 +913,17 @@ def test_orchestrator_action_omits_initial_fast_github_handoff(
     assert action is None
 
 
-def test_orchestrator_action_routes_terminal_github_result_to_validation(
+def test_orchestrator_action_routes_local_signoff_to_validation(
     tmp_path: Path,
 ) -> None:
     action = review_state._orchestrator_action(
         {
             "stage": "review-green",
-            "mode": {"effective": "fast"},
-            "identity": {"head": "old-head"},
+            "mode": {"effective": "base"},
+            "identity": {"head": "head-1"},
             "review_heads": {
                 "last_reviewed_head": "head-1",
             },
-            "github_review": {"status": "clean", "reviewed_head": "head-1"},
             "validation": {"full_suite": "unknown", "ci": "unknown"},
         },
         "rvw_fast",
@@ -964,14 +943,14 @@ def test_orchestrator_action_routes_terminal_github_result_to_validation(
     assert "--ci waived --validation-note WAIVER_REASON" in str(repair["cmd"])
 
 
-def test_orchestrator_action_suppresses_stale_terminal_github_result(
+def test_orchestrator_action_accepts_validated_head_with_stale_github_result(
     tmp_path: Path,
 ) -> None:
     action = review_state._orchestrator_action(
         {
             "stage": "review-green",
             "mode": {"effective": "base"},
-            "identity": {"head": "old-head"},
+            "identity": {"head": "fixed-head"},
             "review_heads": {
                 "last_reviewed_head": "old-head",
                 "last_followup_head": "fixed-head",
@@ -984,8 +963,7 @@ def test_orchestrator_action_suppresses_stale_terminal_github_result(
         current_head="fixed-head",
     )
 
-    assert "--id rvw_progress" in action["cmd"]
-    assert "changed PR patch" in action["note"]
+    assert action is None
 
 
 def test_orchestrator_action_uses_clean_followup_head_for_freshness(
@@ -1007,11 +985,10 @@ def test_orchestrator_action_uses_clean_followup_head_for_freshness(
         current_head="fixed-head",
     )
 
-    assert action is not None
-    assert "--github-review" in str(action["cmd"])
+    assert action is None
 
 
-def test_review_state_status_ignores_stale_green_orchestrator_cycle(
+def test_review_state_status_resumes_green_cycle_when_the_patch_changes(
     monkeypatch, tmp_path: Path
 ) -> None:
     emitted: list[dict[str, object]] = []
@@ -1034,6 +1011,7 @@ def test_review_state_status_ignores_stale_green_orchestrator_cycle(
         },
     )
     monkeypatch.setattr(review_state, "resolve_repo_root", lambda cd: repo)
+    monkeypatch.setattr(review_state, "has_worktree_changes", lambda repo: False)
     monkeypatch.setattr(
         review_state,
         "inspect_workflow_status",
@@ -1058,12 +1036,11 @@ def test_review_state_status_ignores_stale_green_orchestrator_cycle(
     exit_code = review.main()
 
     assert exit_code == 0
-    assert "review" not in emitted[0]
-    assert emitted[0]["recommendation"] == "coherence-review"
-    assert emitted[0]["reason"] == "diff_churn_exceeded"
-    assert "review.py" in str(emitted[0]["Action"]["cmd"])
-    assert "--mode base" in str(emitted[0]["Action"]["cmd"])
-    assert "review_base.py" not in str(emitted[0]["Action"])
+    assert emitted[0]["review"] == "rvw_stale"
+    assert emitted[0]["status"] == "head_changed_after_review"
+    assert emitted[0]["next_action"] == "continue"
+    assert emitted[0]["done"] is False
+    assert "--id rvw_stale" in str(emitted[0]["Action"]["cmd"])
 
 
 def test_review_state_status_rejects_windows_wsl_unc_before_git(
@@ -1148,7 +1125,7 @@ def test_inspect_workflow_status_warns_after_six_same_tier_runs_without_counting
     assert payload["convergence"]["status"] == "caution"
     assert payload["convergence"]["tier"] == "review_deep"
     assert payload["convergence"]["same_tier_true_run_count"] == 6
-    assert "not review-followup" in payload["convergence"]["note"]
+    assert "excluding historical interdiff anchors" in payload["convergence"]["note"]
     assert "converging and patch-sized" in payload["convergence"]["instruction"]
 
 
@@ -1272,7 +1249,7 @@ def test_inspect_workflow_status_recommends_followup_for_small_delta(
         base="main",
     )
 
-    assert payload["recommendation"] == "review-followup"
+    assert payload["recommendation"] == "full-review"
     assert payload["reason"] == "small_delta_after_review"
     assert payload["last_reviewed_head"] == reviewed_head
     assert payload["commits_since_anchor"] == 1
@@ -1304,181 +1281,6 @@ def test_inspect_workflow_status_recommends_coherence_for_large_delta(
     assert payload["recommendation"] == "coherence-review"
     assert payload["reason"] == "diff_churn_exceeded"
     assert payload["files_changed"] == 7
-
-
-def test_inspect_workflow_status_escalates_small_delta_when_branch_review_pressure_is_high(
-    monkeypatch, tmp_path: Path
-) -> None:
-    repo = tmp_path / "repo"
-    state_dir = tmp_path / "state"
-    _init_repo(repo)
-    _commit_file(repo, "base.txt", "base\n", "initial")
-    _git(repo, "checkout", "-b", "feature/pressure")
-
-    latest_reviewed_head = _commit_file(
-        repo, "app.txt", "reviewed\n", "latest reviewed"
-    )
-    merge_base = _git(repo, "merge-base", "main", "HEAD")
-    real_commit_distance = workflow_state_module.commit_distance
-
-    def fake_commit_distance(
-        review_cwd: Path, start_ref: str, end_ref: str = "HEAD"
-    ) -> int:
-        if start_ref == merge_base and end_ref == "HEAD":
-            return 25
-        return real_commit_distance(review_cwd, start_ref, end_ref)
-
-    monkeypatch.setattr(workflow_state_module, "commit_distance", fake_commit_distance)
-
-    for index in range(12):
-        record_review_anchor(
-            state_dir=state_dir,
-            review_cwd=repo,
-            lane="review-followup",
-            base="main",
-            reviewed_head=latest_reviewed_head,
-            review_scope={
-                "commit": latest_reviewed_head,
-                "commit_end": latest_reviewed_head,
-                "merge_base": merge_base,
-            },
-        )
-    _commit_file(repo, "app.txt", "tip\n", "small fix")
-
-    payload = inspect_workflow_status(
-        state_dir=state_dir,
-        review_cwd=repo,
-        base="main",
-    )
-
-    assert payload["recommendation"] == "coherence-review"
-    assert payload["reason"] == "branch_review_pressure_exceeded"
-    assert payload["commits_since_anchor"] == 1
-    assert payload["branch_commits_since_base"] >= 25
-    assert payload["recorded_review_anchor_count"] >= 12
-    assert payload["followup_anchor_count"] >= 5
-
-
-def test_inspect_workflow_status_escalates_after_too_many_followups_since_full_checkpoint(
-    tmp_path: Path,
-) -> None:
-    repo = tmp_path / "repo"
-    state_dir = tmp_path / "state"
-    _init_repo(repo)
-    _commit_file(repo, "base.txt", "base\n", "initial")
-    _git(repo, "checkout", "-b", "feature/followup-cap")
-    checkpoint_head = _commit_file(repo, "app.txt", "checkpoint\n", "checkpoint")
-    merge_base_at_checkpoint = _git(repo, "merge-base", "main", "HEAD")
-    record_review_anchor(
-        state_dir=state_dir,
-        review_cwd=repo,
-        lane="review_deep",
-        base="main",
-        reviewed_head=checkpoint_head,
-        review_scope={
-            "base": "main",
-            "reviewed_head": checkpoint_head,
-            "merge_base": merge_base_at_checkpoint,
-        },
-    )
-
-    previous_head = checkpoint_head
-    for index in range(1, 4):
-        next_head = _commit_file(
-            repo, "app.txt", f"followup {index}\n", f"followup {index}"
-        )
-        record_review_anchor(
-            state_dir=state_dir,
-            review_cwd=repo,
-            lane="review-followup",
-            base="main",
-            reviewed_head=next_head,
-            review_scope={
-                "commit": previous_head,
-                "commit_end": next_head,
-                "merge_base": merge_base_at_checkpoint,
-            },
-        )
-        previous_head = next_head
-    _commit_file(repo, "app.txt", "small fix\n", "small fix")
-
-    payload = inspect_workflow_status(
-        state_dir=state_dir,
-        review_cwd=repo,
-        base="main",
-    )
-
-    assert payload["recommendation"] == "coherence-review"
-    assert payload["reason"] == "followup_cycle_limit_exceeded"
-    assert payload["commits_since_anchor"] == 1
-    assert payload["followup_anchor_count_since_full_review"] == 3
-    assert payload["last_full_review_lane"] == "review_deep"
-
-
-def test_inspect_workflow_status_github_review_resets_followup_cycle_pressure(
-    tmp_path: Path,
-) -> None:
-    repo = tmp_path / "repo"
-    state_dir = tmp_path / "state"
-    _init_repo(repo)
-    _commit_file(repo, "base.txt", "base\n", "initial")
-    _git(repo, "checkout", "-b", "feature/post-github")
-    checkpoint_head = _commit_file(repo, "app.txt", "checkpoint\n", "checkpoint")
-    merge_base_at_checkpoint = _git(repo, "merge-base", "main", "HEAD")
-    record_review_anchor(
-        state_dir=state_dir,
-        review_cwd=repo,
-        lane="review_deep",
-        base="main",
-        reviewed_head=checkpoint_head,
-        review_scope={
-            "base": "main",
-            "reviewed_head": checkpoint_head,
-            "merge_base": merge_base_at_checkpoint,
-        },
-    )
-
-    previous_head = checkpoint_head
-    for index in range(1, 4):
-        next_head = _commit_file(
-            repo, "app.txt", f"followup {index}\n", f"followup {index}"
-        )
-        record_review_anchor(
-            state_dir=state_dir,
-            review_cwd=repo,
-            lane="review-followup",
-            base="main",
-            reviewed_head=next_head,
-            review_scope={
-                "commit": previous_head,
-                "commit_end": next_head,
-                "merge_base": merge_base_at_checkpoint,
-            },
-        )
-        previous_head = next_head
-    record_review_anchor(
-        state_dir=state_dir,
-        review_cwd=repo,
-        lane="review-github",
-        base="main",
-        reviewed_head=previous_head,
-        review_scope={
-            "base": "main",
-            "reviewed_head": previous_head,
-            "merge_base": merge_base_at_checkpoint,
-        },
-    )
-    _commit_file(repo, "app.txt", "github fix\n", "fix github finding")
-
-    payload = inspect_workflow_status(
-        state_dir=state_dir,
-        review_cwd=repo,
-        base="main",
-    )
-
-    assert payload["recommendation"] == "review-followup"
-    assert payload["reason"] == "small_delta_after_review"
-    assert "followup_anchor_count_since_full_review" not in payload
 
 
 def test_inspect_workflow_status_recommends_full_review_when_anchor_is_not_ancestor(
@@ -1585,7 +1387,7 @@ def test_inspect_workflow_status_targets_changed_patch_when_base_drift_overlaps(
         base="main",
     )
 
-    assert payload["recommendation"] == "review-followup"
+    assert payload["recommendation"] == "full-review"
     assert payload["reason"] == "base_merge_base_changed"
     assert payload["base_drift_overlap_paths"] == ["app.txt"]
 
@@ -1670,7 +1472,7 @@ def test_commit_only_review_anchor_does_not_advance_branch_review_state(
         base="main",
     )
 
-    assert payload["recommendation"] == "review-followup"
+    assert payload["recommendation"] == "full-review"
     assert payload["last_reviewed_head"] == reviewed_head
 
 
@@ -1709,7 +1511,7 @@ def test_inspect_workflow_status_falls_back_to_older_valid_branch_anchor(
         base="main",
     )
 
-    assert payload["recommendation"] == "review-followup"
+    assert payload["recommendation"] == "full-review"
     assert payload["last_reviewed_head"] == reviewed_head
 
 
@@ -1744,7 +1546,7 @@ def test_commit_only_review_anchor_overrides_older_branch_anchor_when_it_is_clos
         base="main",
     )
 
-    assert payload["recommendation"] == "review-followup"
+    assert payload["recommendation"] == "full-review"
     assert payload["last_reviewed_head"] == focused_head
     assert payload["last_reviewed_lane"] == "review_base"
 
@@ -1771,11 +1573,11 @@ def test_commit_only_review_anchor_bootstraps_when_no_branch_anchor_exists(
         base="main",
     )
 
-    assert payload["recommendation"] == "review-followup"
+    assert payload["recommendation"] == "full-review"
     assert payload["last_reviewed_head"] == reviewed_head
 
 
-def test_inspect_workflow_status_recommends_followup_for_dirty_same_head(
+def test_inspect_workflow_status_prompts_to_commit_dirty_same_head(
     tmp_path: Path,
 ) -> None:
     repo = tmp_path / "repo"
@@ -1800,7 +1602,7 @@ def test_inspect_workflow_status_recommends_followup_for_dirty_same_head(
         base="main",
     )
 
-    assert payload["recommendation"] == "review-followup"
+    assert payload["recommendation"] == "commit-or-stash"
     assert payload["reason"] == "dirty_worktree_after_review"
     assert payload["worktree_dirty"] is True
     assert payload["files_changed"] == 1
@@ -1872,7 +1674,7 @@ def test_inspect_workflow_status_keeps_quoted_dirty_branch_paths_related(
         base="main",
     )
 
-    assert payload["recommendation"] == "review-followup"
+    assert payload["recommendation"] == "commit-or-stash"
     assert payload["reason"] == "dirty_worktree_after_review"
     assert payload["top_paths"][0].startswith("src/a b.txt ")
 
@@ -1937,7 +1739,7 @@ def test_inspect_workflow_status_honors_requested_base_over_stored_base(
         base="release/x",
     )
 
-    assert payload["recommendation"] == "review-followup"
+    assert payload["recommendation"] == "full-review"
     assert payload["reason"] == "base_merge_base_changed"
 
 
@@ -2065,7 +1867,7 @@ def test_inspect_workflow_status_preserves_detached_head_state_after_new_commit(
         base="main",
     )
 
-    assert payload["recommendation"] == "review-followup"
+    assert payload["recommendation"] == "full-review"
     assert payload["last_reviewed_head"] == reviewed_head
 
 
@@ -2194,40 +1996,7 @@ def test_review_state_status_routes_stage_full_review_lane(
     assert "review-deslop" not in str(emitted[0]["Action"])
 
 
-def test_review_state_status_adds_followup_action(monkeypatch, tmp_path: Path) -> None:
-    emitted: list[dict[str, object]] = []
-    state_dir = tmp_path / "state"
-
-    monkeypatch.setattr(review_state, "resolve_repo_root", lambda cd: tmp_path)
-    monkeypatch.setattr(
-        review_state,
-        "inspect_workflow_status",
-        lambda **kwargs: {
-            "status": "ok",
-            "recommendation": "review-followup",
-            "last_reviewed_head": "abc123",
-        },
-    )
-    _use_default_state_dir(monkeypatch, state_dir)
-    monkeypatch.setattr(
-        review_state, "emit_toon", lambda payload: emitted.append(payload)
-    )
-    monkeypatch.setattr(sys, "argv", ["review.py", "--status", "--base", "main"])
-
-    exit_code = review.main()
-
-    assert exit_code == 0
-    assert "lane" not in emitted[0]["Action"]
-    cmd = str(emitted[0]["Action"]["cmd"])
-    assert "review_followup.py" in cmd
-    assert "--base main" in cmd
-    assert "--since abc123" in cmd
-    assert "--note-file .review-suite/fix-note.md" in cmd
-    assert "--state-dir" not in cmd
-    assert "--cd" not in cmd
-
-
-def test_review_state_status_routes_dirty_followup_to_commit_instruction(
+def test_review_state_status_routes_dirty_checkout_to_commit_instruction(
     monkeypatch, tmp_path: Path
 ) -> None:
     emitted: list[dict[str, object]] = []
@@ -2239,7 +2008,7 @@ def test_review_state_status_routes_dirty_followup_to_commit_instruction(
         "inspect_workflow_status",
         lambda **kwargs: {
             "status": "ok",
-            "recommendation": "review-followup",
+            "recommendation": "commit-or-stash",
             "last_reviewed_head": "abc123",
             "worktree_dirty": True,
         },
@@ -2255,40 +2024,7 @@ def test_review_state_status_routes_dirty_followup_to_commit_instruction(
     assert exit_code == 0
     assert "lane" not in emitted[0]["Action"]
     assert "cmd" not in emitted[0]["Action"]
-    assert "Commit intended follow-up changes" in str(emitted[0]["Action"]["note"])
-
-
-def test_review_state_status_ignores_legacy_pending_grade_for_caller(
-    monkeypatch, tmp_path: Path
-) -> None:
-    emitted: list[dict[str, object]] = []
-    state_dir = tmp_path / "state"
-
-    monkeypatch.setattr(review_state, "resolve_repo_root", lambda cd: tmp_path)
-    monkeypatch.setattr(
-        review_state,
-        "inspect_workflow_status",
-        lambda **kwargs: {
-            "status": "ok",
-            "recommendation": "review-followup",
-            "last_reviewed_head": "abc123",
-        },
-    )
-    _use_default_state_dir(monkeypatch, state_dir)
-    monkeypatch.setattr(
-        review_state, "emit_toon", lambda payload: emitted.append(payload)
-    )
-    monkeypatch.setattr(sys, "argv", ["review.py", "--status", "--base", "main"])
-
-    exit_code = review.main()
-
-    assert exit_code == 0
-    assert emitted[0]["recommendation"] == "review-followup"
-    assert "lane" not in emitted[0]["Action"]
-    assert "round_id" not in emitted[0]["Action"]
-    assert emitted[0]["Action"]["cwd"] == str(tmp_path)
-    assert "review_followup.py" in str(emitted[0]["Action"]["cmd"])
-    assert "review_suite_arena.py" not in str(emitted[0]["Action"])
+    assert "Commit intended changes" in str(emitted[0]["Action"]["note"])
 
 
 def _equivalent_review_repo(tmp_path):
@@ -2346,13 +2082,11 @@ def test_id_json_accepts_identical_patch_with_shifted_lines_and_preserves_receip
     assert review_ladder_summary(state, current_head=_git(repo, "rev-parse", "HEAD"))["done"] is False
 
 
-@pytest.mark.parametrize("blocker", ["running", "decision-pending", "fix-pending", "blocked", "crashed", "github_pending", "github_findings", "ci_failed", "ci_unknown", "unresolved", "exhausted"])
+@pytest.mark.parametrize("blocker", ["running", "decision-pending", "fix-pending", "blocked", "crashed", "ci_failed", "ci_unknown", "unresolved", "exhausted"])
 def test_equal_patch_never_completes_ineligible_review(tmp_path, blocker):
     from review_suite_core.orchestrator_state import review_ladder_summary
     repo, state, reviewed, _ = _equivalent_review_repo(tmp_path)
-    if blocker.startswith("github_"):
-        state["github_review"] = {"status": blocker.removeprefix("github_"), "reviewed_head": reviewed}
-    elif blocker.startswith("ci_"):
+    if blocker.startswith("ci_"):
         state["validation"]["ci"] = blocker.removeprefix("ci_")
     elif blocker == "unresolved":
         state["active_findings"] = {"reviewed_head": reviewed}
@@ -2438,52 +2172,6 @@ def test_structural_base_changes_require_targeted_check(tmp_path, kind):
     result = interaction(repo, base, _git(repo, "rev-parse", "HEAD"), reviewed)
     assert result["check"] is True
     assert result["reason"] == "structural_or_unknown"
-
-
-@pytest.mark.parametrize("completion", ["followup", "validated_fix"])
-def test_clean_followup_receipt_covers_fixed_patch_and_rejects_returned_findings(tmp_path, completion):
-    from review_suite_core.orchestrator_state import record_findings_decision, mark_fix_detected, mark_followup_review_pending, record_followup_clean
-    from review_suite_core.patch_identity import reviewed_receipt, acceptance
-    repo, state, original, _ = _equivalent_review_repo(tmp_path)
-    findings = record_findings_decision(state, round_id="source", lane="review_base", reviewed_head=original)
-    fixed_head = _commit_file(repo, "app.txt", (repo / "app.txt").read_text().replace("reviewed edit", "fixed edit"), "fix finding")
-    fixed = mark_fix_detected(findings, head=fixed_head)
-    pending = mark_followup_review_pending(fixed, round_id="followup", reviewed_head=fixed_head, source_round_id="source")
-    clean = record_followup_clean(pending, round_id="followup", reviewed_head=fixed_head)
-    if completion == "validated_fix":
-        from review_suite_core.orchestrator_state import record_fixes_validated
-        clean = record_findings_decision(clean, round_id="later", lane="review_base", reviewed_head=fixed_head)
-        fixed_head = _commit_file(repo, "app.txt", (repo / "app.txt").read_text().replace("fixed edit", "fixed edit again"), "later fix")
-        clean = record_fixes_validated(clean, head=fixed_head, note="Relevant validation passed")
-    clean["identity"]["merge_base"] = _git(repo, "merge-base", "main", "HEAD")
-    clean["review_patch"] = reviewed_receipt(clean)
-    assert clean["review_patch"]["reviewed_head"] == fixed_head
-    _commit_file(repo, "app.txt", (repo / "app.txt").read_text().replace("fixed edit", "reviewed edit"), "regression returns")
-    assert acceptance(clean, _git(repo, "rev-parse", "HEAD")) is None
-
-
-def test_targeted_followup_handles_changed_patch_with_equal_head_trees(tmp_path, monkeypatch):
-    import review_followup
-    repo = tmp_path / "repo"
-    _init_repo(repo)
-    base = _commit_file(repo, "app.txt", "base\n", "base")
-    _git(repo, "checkout", "-b", "feature")
-    reviewed = _commit_file(repo, "app.txt", "base\nfeature\n", "feature")
-    _git(repo, "checkout", "main")
-    _commit_file(repo, "app.txt", "base\nfeature\n", "same edit upstream")
-    _git(repo, "checkout", "feature")
-    _git(repo, "merge", "--no-ff", "main", "-m", "integrate")
-    assert _git(repo, "rev-parse", reviewed + "^{tree}") == _git(repo, "rev-parse", "HEAD^{tree}")
-    results = []
-    def run(**kwargs):
-        results.append(kwargs)
-        return {"returncode": 0, "final_message": "Review result: clean", "session_id": None, "elapsed_seconds": 0}
-    monkeypatch.setattr(review_followup, "run_codex_review", run)
-    monkeypatch.setattr(sys, "argv", ["review_followup.py", "--cd", str(repo), "--base", "main", "--since", reviewed, "--reviewed-base", base, "--note", "Check upstream adoption", "--state-dir", str(tmp_path / "state")])
-    assert review_followup.main() == 0
-    assert results[0]["base"] is None
-    monkeypatch.setattr(sys, "argv", ["review_followup.py", "--cd", str(repo), "--base", "main", "--since", _git(repo, "rev-parse", "HEAD"), "--reviewed-base", base, "--note", "Check base-only change", "--state-dir", str(tmp_path / "state")])
-    assert review_followup.main() == 0
 
 
 @pytest.mark.parametrize("move_block", [False, True])

@@ -34,8 +34,8 @@ are $1 input, $0.05 cached input, $1.25 cache write, and $5 output per million
 tokens. Estimates use these standard short-context rates; long-context and
 speed-tier pricing can differ.
 
-GPT-6.2 Astra runs at low/medium in base reviews and low/medium/high/xhigh/max
-in deep reviews. GPT-6.2 Sol runs at low/medium in base reviews and
+GPT-6.2 Astra and GPT-6.3 Astra run at low/medium in base reviews and
+low/medium/high/xhigh/max in deep reviews. GPT-6.2 Sol runs at low/medium in base reviews and
 medium/high/xhigh/max in deep reviews. Arena uses the cost ledger's model rates
 when a variant has no pricing override. After updating Review Suite on the
 publisher machine, run `review_suite_arena.py refresh` to fill missing costs in

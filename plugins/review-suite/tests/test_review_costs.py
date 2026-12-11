@@ -714,11 +714,11 @@ def test_render_review_cost_markdown_groups_by_repo(
 
     assert "# sample-api" in markdown
     assert (
-        "| Date | Folder | Branch | PR | Worker Model | Impl Tokens | Impl Cost | Base | Deep | FU | Review Time | Review Tokens | Review Cost | Total Cost |"
+        "| Date | Folder | Branch | PR | Worker Model | Impl Tokens | Impl Cost | Base | Deep | Review Time | Review Tokens | Review Cost | Total Cost |"
         in markdown
     )
     assert (
-        "| 2026-04-27 | sample-api-wt-alpha | feat/cost-ledger | 123 | gpt-5.4 medium | 1k | $0.00 | 1 | 0 | 0 | 1m 00s | 120 | $0.00 | $0.01 |"
+        "| 2026-04-27 | sample-api-wt-alpha | feat/cost-ledger | 123 | gpt-5.4 medium | 1k | $0.00 | 1 | 0 | 1m 00s | 120 | $0.00 | $0.01 |"
         in markdown
     )
 
@@ -1928,3 +1928,44 @@ def test_current_pr_number_treats_missing_gh_as_optional(
     monkeypatch.setattr("review_costs.subprocess.run", raise_missing)
 
     assert _current_pr_number(tmp_path) == ""
+
+
+def test_resume_contributions_count_once_without_counting_new_sessions(monkeypatch, tmp_path):
+    state_dir = tmp_path / "state"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    metadata = {"repo": "repo", "folder": "repo", "branch": "-", "pr_number": "-"}
+    monkeypatch.setattr(review_costs, "load_config", lambda _: {"arena": {"enabled": True}})
+    monkeypatch.setattr(review_costs, "_cached_metadata_for_cwd", lambda _: metadata)
+    monkeypatch.setattr(review_costs, "_metadata_for_cwd", lambda _: metadata)
+    record = {
+        "round_id": "round-1", "task_class": "base_review", "status": "completed",
+        "review_cwd_normalized": str(repo),
+        "sampled_at": "2026-04-27T10:00:00Z", "review_completed_at": "2026-04-27T10:01:00Z",
+        "runs": [{"slot": "alpha", "session_id": "same-session", "review_status": "completed",
+                  "tokens_used": 100, "cost_usd": 0.1}],
+    }
+
+    def apply_delta():
+        return apply_review_cost_delta_best_effort(state_dir=state_dir, review_cwd=repo, record=record)
+
+    assert apply_delta()
+    confirmed = {
+        "confirmation_id": "turn-2", "confirmation_round": 2, "session_id": "same-session",
+        "usage": {"output_tokens": 7}, "cost_usd": 0.02, "elapsed_seconds": 8,
+        "finished_at": "2026-04-27T10:02:00Z",
+    }
+    record["confirmation_turns"] = [confirmed, confirmed]
+    _write_orchestrator_round(state_dir, record)
+    assert apply_delta()
+    assert not apply_delta()
+    cached = read_review_cost_row_for_cwd(state_dir=state_dir, review_cwd=repo)
+    (rebuilt,) = collect_review_cost_rows(
+        state_dir=state_dir, review_cwd=repo, codex_home=tmp_path / "codex-home"
+    )
+    for row in (cached, rebuilt):
+        assert row.lane_sessions["review_base"] == 1
+        assert row.tokens == 107
+        assert row.cost_usd == pytest.approx(0.12)
+        assert row.review_seconds == 68
+        assert row.latest_review == confirmed["finished_at"]
