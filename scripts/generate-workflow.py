@@ -17,7 +17,6 @@ from review_suite_core.orchestrator_profiles import (
     load_orchestrator_profiles,
     step_label,
 )
-from review_suite_core.cycle_status import _github_review_required
 
 
 def model_label(model: str, effort: str, tier: str | None = None) -> str:
@@ -66,8 +65,6 @@ def render(config: dict) -> str:
                 title = step_label(step.name).capitalize()
                 labels.append(f"{title} ({step.count}x {label})")
                 index += 1
-        if _github_review_required({"mode": {"effective": mode}}):
-            labels.append("GitHub review")
         labels.append("Done")
         lines.extend([f"Review {mode.title()}:", " -> ".join(labels), ""])
     lines.extend(
@@ -78,7 +75,7 @@ def render(config: dict) -> str:
             "Accepted P0/P1 correctness fixes start a fresh round. Deslop always "
             "resumes its original reviewer, including after a P0/P1 fix. "
             "The caller resolves deadlocks. Required validation must pass before completion. "
-            "GitHub review uses its service-selected model.",
+            "GitHub review can be requested separately.",
             "",
             "Regenerate with `uv run --locked python scripts/generate-workflow.py`. "
             "CI runs the same command with `--check` to catch stale output.",

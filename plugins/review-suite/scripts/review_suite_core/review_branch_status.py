@@ -145,7 +145,7 @@ def _orchestrator_validation_blocker_action(
     return {
         "cmd": _orchestrator_validation_status_command(public_id, blockers),
         "blocked_by": blockers,
-        "note": 'GitHub result is recorded; replace status placeholders with passed, or waived and append --validation-note "reason", before PR-final or merge-ready.',
+        "note": 'Replace validation status placeholders with passed, or waived and append --validation-note "reason", before PR-final or merge-ready.',
     }
 
 
@@ -303,50 +303,6 @@ def _orchestrator_mode_label(state: dict[str, object]) -> str:
     return str(mode.get("effective") or mode.get("requested") or "").strip()
 
 
-def _orchestrator_github_review_status(state: dict[str, object]) -> str:
-    return (
-        str(dict(state.get("github_review") or {}).get("status") or "unknown").strip()
-        or "unknown"
-    )
-
-
-def _orchestrator_terminal_review_head(state: dict[str, object]) -> str:
-    review_heads = dict(state.get("review_heads") or {})
-    for key in (
-        "last_reviewed_head",
-        "last_followup_head",
-        "last_fix_head",
-        "head",
-    ):
-        value = str(review_heads.get(key) or "").strip()
-        if value:
-            return value
-    return str(dict(state.get("identity") or {}).get("head") or "").strip()
-
-
-def _orchestrator_github_review_is_terminal(
-    state: dict[str, object], *, current_head: str | None = None
-) -> bool:
-    github_review = dict(state.get("github_review") or {})
-    if str(github_review.get("status") or "").strip() not in {"clean", "waived"}:
-        return False
-    reviewed_head = str(github_review.get("reviewed_head") or "").strip()
-    drift = dict(state.get("base_drift") or {})
-    if (
-        bool(drift.get("patch_equivalent"))
-        and reviewed_head == str(drift.get("reviewed_head") or "").strip()
-    ):
-        reviewed_head = (
-            str(drift.get("equivalent_reviewed_head") or "").strip() or reviewed_head
-        )
-    if not reviewed_head:
-        return False
-    comparison_head = str(
-        current_head or ""
-    ).strip() or _orchestrator_terminal_review_head(state)
-    return bool(comparison_head) and reviewed_head == comparison_head
-
-
 def _orchestrator_action(
     state: dict[str, object],
     public_id: str,
@@ -391,38 +347,18 @@ def _orchestrator_action(
         action = {"cmd": _review_command(public_id, extra=("--decide", str(item["id"]), "accept|reject", "--reason", "REASON"))}
     elif stage in {"review-green", "local-green-handoff"}:
         summary = review_ladder_summary(state, current_head=current_head)
-        if summary.get("review_ladder") == "invalidated":
-            if (
-                green_review_head_change_summary(
-                    state, current_head=current_head, summary=summary
-                )
-                is None
-            ):
-                return None
-            blockers = validation_blockers(state)
-            return (
-                _orchestrator_validation_blocker_action(public_id, blockers)
-                if blockers
-                else {"cmd": _review_command(public_id), "note": "Review only the changed PR patch on this id."}
-            )
-        if _orchestrator_github_review_is_terminal(state, current_head=current_head):
-            blockers = validation_blockers(state)
-            if not blockers:
-                return None
-            action = _orchestrator_validation_blocker_action(public_id, blockers)
-        elif (
-            _orchestrator_mode_label(state) == "fast"
-            and _orchestrator_github_review_status(state) == "unknown"
-        ):
+        if summary["done"]:
             return None
+        if summary["review_ladder"] == "invalidated":
+            if green_review_head_change_summary(state, current_head=current_head, summary=summary):
+                return {"cmd": _review_command(public_id), "note": "Review only the changed PR patch on this id."}
+            return None
+        if (summary.get("base_interaction") or {}).get("check"):
+            action = {"cmd": _review_command(public_id, extra=("--check-base-interaction",))}
+        elif blockers := validation_blockers(state, current_head=current_head):
+            action = _orchestrator_validation_blocker_action(public_id, blockers)
         else:
-            action = {
-                "cmd": _review_command(public_id, extra=("--github-review",)),
-                "after": "PR create/update",
-            }
-            blockers = validation_blockers(state)
-            if blockers:
-                action["blocked_by"] = blockers
+            return None
     else:
         action = {"cmd": _review_command(public_id)}
     restart = _restart_deep_action(state, public_id)
@@ -539,9 +475,7 @@ def _orchestrator_status_override(
         payload["next_action"] = "rerun_review"
     elif summary.get("review_ladder") == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER:
         payload["status"] = HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER
-        payload["next_action"] = (
-            "validation" if action is not None else "inspect_changed_since_review"
-        )
+        payload["next_action"] = "continue"
     elif bool(summary.get("done")):
         payload["status"] = "done"
         payload["next_action"] = "none"
@@ -549,9 +483,7 @@ def _orchestrator_status_override(
         payload["next_action"] = next_action
     elif action is not None:
         command = str(action.get("cmd") or "")
-        if "--github-review" in command:
-            payload["next_action"] = "github_review"
-        elif "--full-suite" in command or "--ci" in command:
+        if "--full-suite" in command or "--ci" in command:
             payload["next_action"] = "validation"
         else:
             payload["next_action"] = "continue"

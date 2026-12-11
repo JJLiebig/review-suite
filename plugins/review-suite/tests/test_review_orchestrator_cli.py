@@ -658,34 +658,6 @@ def test_model_override_survives_restart_mode(
     assert steps["final-signoff"]["reasoning_effort"] == "high"
 
 
-def _assert_github_handoff(
-    action: object, *, public_id: str, state_dir: Path, blocked_by: list[str]
-) -> None:
-    assert isinstance(action, dict)
-    payload = dict(action)
-    assert "kind" not in payload
-    assert "lane" not in payload
-    assert payload["after"] == "PR create/update"
-    assert "github_review" not in payload
-    assert "merge_ready" not in payload
-    cmd = str(payload["cmd"])
-    assert f"--id {public_id}" in cmd
-    assert "--github-review" in cmd
-    assert "--state-dir" not in cmd
-    assert str(state_dir) not in cmd
-    assert "--github-force" not in cmd
-    for result_cmd in dict(payload["result"]).values():
-        result_command = str(result_cmd)
-        assert f"--id {public_id}" in result_command
-        assert "--state-dir" not in result_command
-        assert str(state_dir) not in result_command
-    if blocked_by:
-        assert payload["blocked_by"] == blocked_by
-    else:
-        assert "validation_ready" not in payload
-        assert "blocked_by" not in payload
-
-
 @pytest.mark.parametrize(
     ("lane", "task_class", "step_name", "effort", "intro"),
     [
@@ -1578,12 +1550,10 @@ def test_id_auto_records_structured_clean_and_runs_next_step(
 
     assert exit_code == 0
     assert len(review_calls) == 3
-    _assert_github_handoff(
-        final["Action"],
-        public_id=public_id,
-        state_dir=state_dir,
-        blocked_by=["full_suite:unknown", "ci:unknown"],
-    )
+    assert final["next_action"] == "validation"
+    assert final["Action"]["blocked_by"] == ["full_suite:unknown", "ci:unknown"]
+    assert f"reply --id {public_id}" in final["Action"]["cmd"]
+    assert "--github" not in final["Action"]["cmd"]
     state = _cycle_payload(state_dir, public_id)
     assert [item["command"] for item in state["rounds"]] == ["clean", "clean", "clean"]
     assert state["validation"]["review_green"] == "passed"

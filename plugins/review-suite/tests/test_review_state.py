@@ -897,7 +897,7 @@ def test_orchestrator_action_routes_superseded_reviews(tmp_path: Path) -> None:
     assert "restart" not in action
 
 
-def test_orchestrator_action_omits_initial_fast_github_handoff(
+def test_orchestrator_action_completes_initial_fast_signoff(
     tmp_path: Path,
 ) -> None:
     action = review_state._orchestrator_action(
@@ -913,18 +913,17 @@ def test_orchestrator_action_omits_initial_fast_github_handoff(
     assert action is None
 
 
-def test_orchestrator_action_routes_terminal_github_result_to_validation(
+def test_orchestrator_action_routes_local_signoff_to_validation(
     tmp_path: Path,
 ) -> None:
     action = review_state._orchestrator_action(
         {
             "stage": "review-green",
-            "mode": {"effective": "fast"},
-            "identity": {"head": "old-head"},
+            "mode": {"effective": "base"},
+            "identity": {"head": "head-1"},
             "review_heads": {
                 "last_reviewed_head": "head-1",
             },
-            "github_review": {"status": "clean", "reviewed_head": "head-1"},
             "validation": {"full_suite": "unknown", "ci": "unknown"},
         },
         "rvw_fast",
@@ -944,14 +943,14 @@ def test_orchestrator_action_routes_terminal_github_result_to_validation(
     assert "--ci waived --validation-note WAIVER_REASON" in str(repair["cmd"])
 
 
-def test_orchestrator_action_suppresses_stale_terminal_github_result(
+def test_orchestrator_action_accepts_validated_head_with_stale_github_result(
     tmp_path: Path,
 ) -> None:
     action = review_state._orchestrator_action(
         {
             "stage": "review-green",
             "mode": {"effective": "base"},
-            "identity": {"head": "old-head"},
+            "identity": {"head": "fixed-head"},
             "review_heads": {
                 "last_reviewed_head": "old-head",
                 "last_followup_head": "fixed-head",
@@ -964,8 +963,7 @@ def test_orchestrator_action_suppresses_stale_terminal_github_result(
         current_head="fixed-head",
     )
 
-    assert "--id rvw_progress" in action["cmd"]
-    assert "changed PR patch" in action["note"]
+    assert action is None
 
 
 def test_orchestrator_action_uses_clean_followup_head_for_freshness(
@@ -987,11 +985,10 @@ def test_orchestrator_action_uses_clean_followup_head_for_freshness(
         current_head="fixed-head",
     )
 
-    assert action is not None
-    assert "--github-review" in str(action["cmd"])
+    assert action is None
 
 
-def test_review_state_status_ignores_stale_green_orchestrator_cycle(
+def test_review_state_status_resumes_green_cycle_when_the_patch_changes(
     monkeypatch, tmp_path: Path
 ) -> None:
     emitted: list[dict[str, object]] = []
@@ -1038,12 +1035,11 @@ def test_review_state_status_ignores_stale_green_orchestrator_cycle(
     exit_code = review.main()
 
     assert exit_code == 0
-    assert "review" not in emitted[0]
-    assert emitted[0]["recommendation"] == "coherence-review"
-    assert emitted[0]["reason"] == "diff_churn_exceeded"
-    assert "review.py" in str(emitted[0]["Action"]["cmd"])
-    assert "--mode base" in str(emitted[0]["Action"]["cmd"])
-    assert "review_base.py" not in str(emitted[0]["Action"])
+    assert emitted[0]["review"] == "rvw_stale"
+    assert emitted[0]["status"] == "head_changed_after_review"
+    assert emitted[0]["next_action"] == "continue"
+    assert emitted[0]["done"] is False
+    assert "--id rvw_stale" in str(emitted[0]["Action"]["cmd"])
 
 
 def test_review_state_status_rejects_windows_wsl_unc_before_git(
@@ -2085,13 +2081,11 @@ def test_id_json_accepts_identical_patch_with_shifted_lines_and_preserves_receip
     assert review_ladder_summary(state, current_head=_git(repo, "rev-parse", "HEAD"))["done"] is False
 
 
-@pytest.mark.parametrize("blocker", ["running", "decision-pending", "fix-pending", "blocked", "crashed", "github_pending", "github_findings", "ci_failed", "ci_unknown", "unresolved", "exhausted"])
+@pytest.mark.parametrize("blocker", ["running", "decision-pending", "fix-pending", "blocked", "crashed", "ci_failed", "ci_unknown", "unresolved", "exhausted"])
 def test_equal_patch_never_completes_ineligible_review(tmp_path, blocker):
     from review_suite_core.orchestrator_state import review_ladder_summary
     repo, state, reviewed, _ = _equivalent_review_repo(tmp_path)
-    if blocker.startswith("github_"):
-        state["github_review"] = {"status": blocker.removeprefix("github_"), "reviewed_head": reviewed}
-    elif blocker.startswith("ci_"):
+    if blocker.startswith("ci_"):
         state["validation"]["ci"] = blocker.removeprefix("ci_")
     elif blocker == "unresolved":
         state["active_findings"] = {"reviewed_head": reviewed}

@@ -44,11 +44,6 @@ def _optional_text(value: Any) -> str | None:
     return text or None
 
 
-def _base_drift_equivalent_head(state: dict[str, Any], head: str) -> str:
-    # Historical receipts always name the commit actually inspected.
-    return head
-
-
 def _review_ladder_heads(state: dict[str, Any]) -> list[str]:
     review_heads = dict(state.get("review_heads") or {})
     heads = [str(review_heads[key]) for key in ("last_followup_head", "last_reviewed_head") if review_heads.get(key)]
@@ -66,26 +61,6 @@ def _review_ladder_head(state: dict[str, Any], *, current_head: str = "") -> str
             if head == current_head:
                 return head
     return heads[0] if heads else ""
-
-
-def _github_review_required(state: dict[str, Any]) -> bool:
-    github_status = str(
-        dict(state.get("github_review") or {}).get("status") or "unknown"
-    ).strip()
-    return not (_effective_mode(state) == "fast" and github_status == "unknown")
-
-
-def _github_review_matches_head(state: dict[str, Any], comparison_head: str) -> bool:
-    github_review = dict(state.get("github_review") or {})
-    if str(github_review.get("status") or "").strip() not in {
-        GITHUB_RESULT_CLEAN,
-        GITHUB_RESULT_WAIVED,
-    }:
-        return False
-    reviewed_head = _base_drift_equivalent_head(
-        state, str(github_review.get("reviewed_head") or "").strip()
-    )
-    return bool(reviewed_head and comparison_head and reviewed_head == comparison_head)
 
 
 def validation_blockers(
@@ -135,45 +110,31 @@ def review_ladder_summary(
     if stage not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         return summary
 
+    if convergence_summary(state)["status"] != "ACTIVE":
+        return summary
+
     comparison_head = str(current_head or "").strip()
     if not recorded:
         from .patch_identity import acceptance
 
         accepted = acceptance(state, comparison_head) if comparison_head else None
-    validation_head = comparison_head if recorded else None
-    if accepted and convergence_summary(state).get("status") == "ACTIVE":
-        original = accepted["reviewed_head"]
-        # Patch acceptance binds local signoff independently of unfinished external gates.
-        # Keep every historical receipt on the commit that was actually inspected.
-        github_required = _github_review_required(state)
-        github_review = dict(state.get("github_review") or {})
-        github_terminal = github_review.get("status") in {
-            GITHUB_RESULT_CLEAN, GITHUB_RESULT_WAIVED,
-        }
-        github_head = str(github_review.get("reviewed_head") or "")
-        github_ready = github_terminal and bool(
-            accepted if github_head == comparison_head else (
-                recorded_acceptance(state, github_head) if recorded else acceptance(state, github_head)
-            )
+    validation_head = comparison_head or None
+    if accepted and (
+        comparison_head != accepted["reviewed_head"]
+        or accepted["accepted_base"] != accepted["reviewed_base"]
+    ):
+        base_interaction = bound_interaction(state, accepted, recorded=recorded)
+        ready = (
+            not validation_blockers(state, current_head=validation_head)
+            and not base_interaction["check"]
         )
-        if recorded and github_terminal and accepted == state.get("accepted_review"):
-            github_ready = github_ready or (
-                bool(github_head) and github_head == state.get("accepted_review_github_head")
-            )
-        equivalent_github = github_ready and not _github_review_matches_head(state, comparison_head)
-        if (comparison_head != original or equivalent_github) and (not github_terminal or github_ready):
-            base_interaction = bound_interaction(state, accepted, recorded=recorded)
-            ready = (
-                (not github_required or github_ready)
-                and not validation_blockers(state, current_head=validation_head)
-                and not base_interaction["check"]
-            )
-            return {**summary, "done": ready, "review_ladder": "complete" if ready else "pending",
-                    "reviewed_head": original, "current_head": comparison_head,
-                    "accepted_head": comparison_head, "acceptance": accepted,
-                    "required_checks": "current_head_required",
-                    "validation_head": dict(state.get("validation") or {}).get("head") or original,
-                    "base_interaction": base_interaction}
+        original = accepted["reviewed_head"]
+        return {**summary, "done": ready, "review_ladder": "complete" if ready else "pending",
+                "reviewed_head": original, "current_head": comparison_head,
+                "accepted_head": comparison_head, "acceptance": accepted,
+                "required_checks": "current_head_required",
+                "validation_head": dict(state.get("validation") or {}).get("head") or original,
+                "base_interaction": base_interaction}
     if comparison_head == original_head and state.get("review_patch") and not accepted:
         receipt = dict(state["review_patch"])
         if recorded:
@@ -200,33 +161,9 @@ def review_ladder_summary(
         )
         return summary
 
-    github_review = dict(state.get("github_review") or {})
-    github_status = str(github_review.get("status") or "").strip()
-    github_head = _base_drift_equivalent_head(
-        state, str(github_review.get("reviewed_head") or "").strip()
-    )
-    if (
-        github_status in {GITHUB_RESULT_CLEAN, GITHUB_RESULT_WAIVED}
-        and github_head
-        and comparison_head
-        and github_head != comparison_head
+    if _effective_mode(state) == "fast" or not validation_blockers(
+        state, current_head=validation_head
     ):
-        summary.update(
-            {
-                "review_ladder": "invalidated",
-                "reviewed_head": github_head,
-                "current_head": comparison_head,
-            }
-        )
-        return summary
-
-    github_required = _github_review_required(state)
-    if not github_required:
-        summary.update({"done": True, "review_ladder": "complete", "accepted_head": comparison_head})
-        return summary
-
-    github_ready = _github_review_matches_head(state, comparison_head)
-    if github_ready and not validation_blockers(state, current_head=validation_head):
         summary.update({"done": True, "review_ladder": "complete", "accepted_head": comparison_head})
     return summary
 
@@ -280,19 +217,6 @@ def green_review_head_change_summary(
         or not current_head_value
         or reviewed_head == current_head_value
     ):
-        return None
-
-    github_review = dict(state.get("github_review") or {})
-    github_status = str(github_review.get("status") or "unknown").strip() or "unknown"
-    github_reviewed_head = _base_drift_equivalent_head(
-        state, str(github_review.get("reviewed_head") or "").strip()
-    )
-    github_ready = (
-        github_status in {GITHUB_RESULT_CLEAN, GITHUB_RESULT_WAIVED}
-        and github_reviewed_head == reviewed_head
-    )
-    github_optional = _effective_mode(state) == "fast" and github_status == "unknown"
-    if not (github_ready or github_optional):
         return None
 
     changed_summary = {
@@ -959,14 +883,9 @@ def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str
     if state.get("stage") not in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         return "continue"
 
-    github = state.get("github_review") or {}
-    github_status = github.get("status") or "unknown"
-    if github_status in {GITHUB_RESULT_CLEAN, GITHUB_RESULT_WAIVED} and github.get("reviewed_head"):
-        blockers = validation_blockers(state, current_head=summary.get("current_head", ""))
-        return "validation" if blockers else "none"
-    if _mode_label(state) == "fast" and github_status == "unknown":
-        return "none"
-    return "github_review"
+    if (summary.get("base_interaction") or {}).get("check"):
+        return "continue"
+    return "validation"
 
 
 def recorded_cycle_status(state: dict[str, Any], *, state_dir: Path) -> dict[str, Any]:

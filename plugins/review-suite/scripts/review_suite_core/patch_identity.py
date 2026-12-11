@@ -511,17 +511,10 @@ def _interaction_scope(accepted: dict[str, Any]) -> dict[str, Any]:
 def record_acceptance(state: dict[str, Any], accepted: dict[str, Any]) -> dict[str, Any]:
     if state.get("accepted_review") == accepted and "accepted_review_scope" in state:
         return state
-    github_head = (state.get("github_review") or {}).get("reviewed_head")
-    github_acceptance = (
-        acceptance(state, github_head)
-        if github_head and github_head not in {accepted["reviewed_head"], accepted["accepted_head"]}
-        else None
-    )
     return {
         **state,
         "accepted_review": accepted,
         "accepted_review_scope": _interaction_scope(accepted),
-        "accepted_review_github_head": github_head if github_acceptance else None,
     }
 
 

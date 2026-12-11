@@ -37,6 +37,7 @@ def flow(monkeypatch, tmp_path, capsys):
     _git(repo, "switch", "-c", "change")
     _commit_file(repo, "app.txt", "first", "patch")
     state_dir = tmp_path / "state"
+    monkeypatch.setenv("REVIEW_SUITE_STATE_DIR", str(state_dir))
     monkeypatch.setattr(review, "default_state_dir", lambda **_: state_dir)
     monkeypatch.setattr(review_suite_runtime_bootstrap, "bootstrap_runtime", lambda _: None)
     rounds = []
@@ -235,10 +236,9 @@ def test_bare_id_runs_clean_base_deslop_and_signoff_in_one_call(flow, monkeypatc
     _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     flow["responses"].extend([[[], []], [[]], [[]]])
     output = flow["cli"](raw=True)
-    prerequisite, command = output.splitlines()
-    assert "For PR work, push the reviewed commit, create or update the PR, and run GitHub review." in prerequisite
-    assert "--github-result" in prerequisite
-    assert command.endswith(f"--id {REVIEW_ID} --github-review")
+    assert f"reply --id {REVIEW_ID}" in output
+    assert "--full-suite FULL_SUITE_STATUS --ci CI_STATUS" in output
+    assert "--github" not in output
     assert [step["step_name"] for step in flow["rounds"]] == ["base-signoff", "deslop", "final-signoff"]
 
 
@@ -273,16 +273,22 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
         payload = '[[1,"rejected","Outside deployment"]]'
         output = run_command(reply_command.replace("JSON_ARRAY", shlex.quote(payload)))
 
-    prerequisite, command = output.splitlines()
-    assert "For PR work, push the reviewed commit, create or update the PR, and run GitHub review." in prerequisite
-    assert (
-        "For assigned local-only work with no remote or PR, skip GitHub review "
-        "and ask the caller to approve any GitHub and hosted CI waivers."
-    ) in prerequisite
-    assert "--github-result" in prerequisite
-    handoff_id = re.search(r"--id (rvw_[a-z0-9]+) --github-review$", command)[1]
+    _, command = output.splitlines()
+    assert "--github" not in output
+    handoff_id = re.search(r"reply --id (rvw_[a-z0-9]+)", command)[1]
     if has_findings:
         assert handoff_id == public_id
+    status_command = command.split(" reply ")[0] + f" --id {handoff_id} --show-status --json"
+    before = json.loads(run_command(status_command))
+    assert before["next_action"] == "validation"
+    assert_branch_status(flow, before)
+    output = run_command(command.replace("FULL_SUITE_STATUS", "passed").replace("CI_STATUS", "passed"))
+    head = _git(flow["repo"], "rev-parse", "HEAD")
+    assert output == f"done: accepted {head[:7]}\n"
+    after = json.loads(run_command(status_command))
+    assert after["next_action"] == "none"
+    assert after["accepted_head"] == head
+    assert_branch_status(flow, after, "accepted_head")
     assert [step["step_name"] for step in flow["rounds"]] == ["base-signoff", "deslop", "final-signoff"]
 
 
@@ -298,7 +304,7 @@ def test_failed_confirmation_stops_before_another_paid_turn(flow):
     assert len(flow["turns"]) == len(flow["rounds"]) == 1
 
     flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "withdraw"]]}
-    assert cli(raw=True).rstrip().endswith("--github-review")
+    assert cli(raw=True).rstrip().endswith("--full-suite FULL_SUITE_STATUS --ci CI_STATUS")
     assert len(flow["turns"]) == len(flow["rounds"]) == 2
 
 
@@ -668,7 +674,7 @@ def test_github_findings_review_only_changed_patch_and_preserve_validation_gate(
     assert cli(
         "reply", "[]", "--focused-validation", "passed", "--full-suite", "waived",
         "--ci", "waived", "--validation-note", "Covered by focused tests", raw=True,
-    ).rstrip().endswith("--github-review")
+    ) == f"done: accepted {after[:7]}\n"
     assert flow["rounds"][-1]["review_scope"]["patch_delta"]["reviewed_head"] == before
     assert flow["rounds"][-1]["review_scope"]["reviewed_head"] == after
     assert flow["state"]()["validation"] == {
@@ -682,7 +688,7 @@ def test_check_only_reply_binds_validation_after_amending_an_accepted_commit(flo
     cli = flow["cli"]
     flow["responses"].extend([[[], []], [[]]])
     flow["start"]("base")
-    assert not cli("--github-result", "clean")["done"]
+    assert not json.loads(cli("--show-status", "--json"))["done"]
     repo = flow["repo"]
     _git(repo, "commit", "--amend", "-m", "Update the commit message")
     head = _git(repo, "rev-parse", "HEAD")
@@ -1101,7 +1107,7 @@ def test_deslop_confirmed_fix_keeps_one_session_then_final_signoff_can_restart(f
     assert [call["step_name"] for call in flow["rounds"]] == [
         "base-signoff", "deslop", "final-signoff", "final-signoff",
     ]
-    assert json.loads(cli("--show-status", "--json"))["next_action"] == "github_review"
+    assert json.loads(cli("--show-status", "--json"))["next_action"] == "validation"
 
 
 def test_deslop_p2_deadlock_requires_caller_and_retains_dispositions(flow):

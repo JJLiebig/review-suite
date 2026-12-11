@@ -52,6 +52,12 @@ carried forward to a new head and any base interaction checks. Use
 finished, or waiting on the caller. An unknown id exits with code 2 and prints
 `{"error": "unknown review cycle id: <id>", "status": "usage_error"}`.
 
+Local review reports `done: true` when the reviewed patch and applicable
+validation cover the accepted head. Use the validation reply when
+`next_action` is `validation`. A manually recorded GitHub result is review
+history. For `head_changed_after_review`, continue the same id to review
+the changed patch.
+
 Finding conversations report `done: false` until the round closes.
 `awaiting_reply` means the worker has pending findings. Use the same id to
 continue from `ready`, or wait during `confirming`. A `deadlock` or

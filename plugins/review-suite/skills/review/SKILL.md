@@ -53,8 +53,8 @@ python "<review-suite-plugin-root>/scripts/review.py" reply --id <id> '[]' --foc
 Omit `--validation-note` unless the same reply sets `--full-suite waived`
 or `--ci waived`. Get caller approval for a waiver and give its reason in
 `--validation-note`. Wait for required checks before calling the PR
-merge-ready. Follow the emitted
-[GitHub action](../review-github/SKILL.md) when that lane applies.
+merge-ready. Use [review-github](../review-github/SKILL.md) when the caller
+explicitly requests GitHub review.
 
 Hand off when the launcher prints `done: accepted <7-char sha>`. Skip
 `--status`, `--show-status`, `--show-findings`, `--help`, list and continue
