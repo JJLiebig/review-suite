@@ -859,13 +859,20 @@ def public_cycle_status(payload: dict[str, Any], state: dict[str, Any]) -> dict[
     return public
 
 
+def conversation_next_action(state: dict[str, Any]) -> str | None:
+    return {
+        "awaiting_reply": "findings_reply",
+        "ready": "continue",
+        "confirming": "wait",
+        "deadlock": "caller_decision",
+        "fast_cap": "restart_mode",
+    }.get(state.get("stage"))
+
+
 def _recorded_next_action(state: dict[str, Any], summary: dict[str, Any]) -> str:
-    if state.get("stage") == "deadlock":
-        return "caller_decision"
-    if state.get("stage") == "awaiting_reply" and any(
-        item["status"] in {"open", "not_addressed"} for item in state["comments"]["items"]
-    ):
-        return "findings_reply"
+    conversation_action = conversation_next_action(state)
+    if conversation_action:
+        return conversation_action
     if summary["done"]:
         return "none"
     if summary["review_ladder"] == "invalidated":

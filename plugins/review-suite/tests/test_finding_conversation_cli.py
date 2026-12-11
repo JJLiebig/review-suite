@@ -1,4 +1,7 @@
 import json
+import os
+from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -35,6 +38,7 @@ def flow(monkeypatch, tmp_path, capsys):
     turns = []
     resolves = {}
     closed = []
+    during_turn = []
     arena = {"enabled": False}
 
     def run_step(**kwargs):
@@ -86,7 +90,14 @@ def flow(monkeypatch, tmp_path, capsys):
 
     def resume(**kwargs):
         turns.append(kwargs)
-        return {"submissions": resolves[kwargs["session_id"]]}
+        for read_status in during_turn:
+            read_status()
+        return {
+            "submissions": resolves[kwargs["session_id"]],
+            "turn_dir": kwargs["slot_dir"] / f"confirmation-{len(turns)}",
+            "usage": {"output_tokens": 7},
+            "cost_usd": 0.02,
+        }
 
     def close(**kwargs):
         closed.append(kwargs["session_id"])
@@ -126,6 +137,7 @@ def flow(monkeypatch, tmp_path, capsys):
         "turns": turns,
         "resolves": resolves,
         "closed": closed,
+        "during_turn": during_turn,
         "arena": arena,
         "state_dir": state_dir,
         "state": lambda: load_cycle_by_public_id(state_dir, REVIEW_ID),
@@ -211,6 +223,8 @@ def test_deadlock_exposes_caller_command_and_records_decision(flow, choice):
         False,
         1,
     )
+    error = cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
+    assert "Resolve blocking findings" in error
     listed = cli("findings", "list")
     assert all(
         text in listed
@@ -255,6 +269,14 @@ def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_repl
         "reply",
         '[[2,"rejected","Outside the deployment"],[3,"rejected","Intentional behavior"]]',
     )
+    status = json.loads(cli("--show-status", "--json"))
+    assert (status["status"], status["next_action"], status["done"]) == (
+        "fast_cap",
+        "restart_mode",
+        False,
+    )
+    error = cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
+    assert "Resolve blocking findings" in error
     result = cli()
     assert not result["done"]
     assert "--restart-mode base" in result["Action"]["cmd"]
@@ -263,6 +285,17 @@ def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_repl
     items = flow["state"]()["comments"]["items"]
     assert items[1]["status"] == "replied"
     assert [event["kind"] for event in items[2]["thread"]] == ["rejected", "round_cap"]
+    flow["responses"].append([[], []])
+    arguments = result["Action"]["cmd"].split("--restart-mode ", 1)[1].split()
+    successor = cli("--restart-mode", *arguments[:-1], "Fast review reached its cap")[
+        "review"
+    ]
+    assert successor != REVIEW_ID
+    assert flow["state"]()["superseded_by"]["review"] == successor
+    assert (
+        load_cycle_by_public_id(flow["state_dir"], successor)["mode"]["effective"]
+        == "base"
+    )
 
 
 def test_low_severity_confirmation_uses_committed_interdiff(flow):
@@ -427,3 +460,83 @@ def test_combined_reply_locates_reviewed_patch_before_multiple_fixes_after_rebas
     result = cli()
     assert result["done"] and result["accepted_head"] == second
     assert len(flow["rounds"]) == 2
+
+
+def test_ready_and_confirming_status_and_resume_cost_receipt(flow):
+    cli = flow["cli"]
+    flow["responses"].append([[FINDING], []])
+    flow["start"]()
+    cli("findings", "reply", '[[1,"rejected","Deployment excludes this."]]')
+    status = json.loads(cli("--show-status", "--json"))
+    assert (status["status"], status["next_action"]) == ("ready", "continue")
+
+    def read_during_confirmation():
+        actual = subprocess.check_output(
+            [
+                sys.executable,
+                str(Path(review.__file__).with_name("review.py")),
+                "--id",
+                REVIEW_ID,
+                "--show-status",
+                "--json",
+            ],
+            env={**os.environ, "REVIEW_SUITE_STATE_DIR": str(flow["state_dir"])},
+        )
+        status = json.loads(actual)
+        assert (status["status"], status["next_action"], status["done"]) == (
+            "confirming",
+            "wait",
+            False,
+        )
+
+    flow["during_turn"].append(read_during_confirmation)
+    flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "withdraw"]]}
+    assert cli()["done"]
+    record = review_suite_local.load_round(
+        flow["state_dir"] / "orchestrator" / "review-rounds", "round-1"
+    )
+    assert "round-1-alpha" in flow["closed"]
+    (turn,) = record["confirmation_turns"]
+    assert turn["confirmation_id"] == "confirmation-1"
+    assert turn["session_id"] == "round-1-alpha"
+    assert turn["usage"] == {"output_tokens": 7}
+    assert turn["cost_usd"] == 0.02
+
+
+def test_fast_cap_leaves_unrelated_tip_unaccepted(flow):
+    cli = flow["cli"]
+    flow["responses"].extend([[[FINDING], []], [[{**FINDING, "severity": "P2"}], []]])
+    flow["start"]()
+    before = _commit_file(flow["repo"], "app.txt", "first fix", "first fix")
+    cli("findings", "reply", json.dumps([[1, "fixed", before, "First fix"]]))
+    assert cli()["status"] == "awaiting_reply"
+    fix = _commit_file(flow["repo"], "app.txt", "second fix", "second fix")
+    unrelated = _commit_file(
+        flow["repo"], "unrelated.txt", "unrelated change", "unrelated"
+    )
+    assert fix != unrelated
+    cli("findings", "reply", json.dumps([[2, "fixed", fix, "Second fix"]]))
+    assert cli()["status"] == "fast_cap"
+    status = json.loads(cli("--show-status", "--json"))
+    assert not status["done"] and status.get("accepted_head") != unrelated
+
+
+def test_legacy_fast_cycle_can_restart_in_base_mode_with_the_same_brief(flow):
+    from review_suite_core.orchestrator_store import save_cycle
+
+    flow["responses"].extend([[[FINDING], []], [[], []]])
+    flow["start"]()
+    state = flow["state"]()
+    state["schema_version"] = 1
+    state["stage"] = "fix-pending"
+    state["review_brief"] = "Existing frozen review brief"
+    state.pop("comments")
+    save_cycle(flow["state_dir"], state)
+
+    successor_id = flow["cli"](
+        "--restart-mode", "base", "--reason", "Upgrade the older review"
+    )["review"]
+    successor = load_cycle_by_public_id(flow["state_dir"], successor_id)
+    assert successor["mode"]["effective"] == "base"
+    assert successor["review_brief"] == state["review_brief"]
+    assert flow["state"]()["superseded_by"]["review"] == successor_id

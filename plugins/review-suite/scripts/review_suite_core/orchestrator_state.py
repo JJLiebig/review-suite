@@ -330,7 +330,7 @@ def record_convergence_decision(
     convergence["decision"] = resolved
     if resolved == "CONTINUE":
         convergence.update(status="ACTIVE", continue_used=True, continue_pending=True)
-        next_state["stage"] = "awaiting_reply"
+        next_state["stage"] = "ready"
     else:
         convergence["status"] = "DECIDED"
         _set_stage(next_state, "convergence-decided")

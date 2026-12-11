@@ -22,6 +22,7 @@ from .opencode_driver import (
     classify_opencode_error,
 )
 from .opencode_runtime import OPENCODE_REVIEW_SYSTEM_PROMPT, opencode_reasoning_variant, opencode_review_env
+from .patch_identity import git
 from .review_backend import split_review_backend_model
 
 
@@ -94,11 +95,11 @@ def read_reviewer_turn_artifacts(turn: Path, model: str, returncode: int | None 
 
 
 def _launch(backend, model, effort, root, turn, target, session_id, service_tier,
-            allow_unsafe_windows_wsl_fallback):
+            allow_unsafe_windows_wsl_fallback, scoped_diffs=False):
     server = [sys.executable, str(Path(__file__).with_name("findings_tool.py")), str(turn)]
     env = None
     patch = None
-    if backend != "codex" and (not session_id or target.base or target.commit or target.commit_end):
+    if backend != "codex" and not scoped_diffs and (not session_id or target.base or target.commit or target.commit_end):
         patch = _write_target_patch(target, root, turn)
     if backend == "codex":
         command = _codex_command_prefix(
@@ -178,6 +179,7 @@ def run_reviewer_turn(
     allow_unsafe_windows_wsl_fallback: bool = False,
     turn_id: UUID | None = None,
     patch_delta: dict[str, str] | None = None,
+    interaction_diffs: dict[str, list[str]] | None = None,
 ) -> dict:
     """Return provider metadata and independently submitted records for one review turn.
 
@@ -201,14 +203,14 @@ def run_reviewer_turn(
     command, env, patch = _launch(
         backend, model, reasoning_effort, root, turn,
         Namespace(base=base, commit=commit, commit_end=commit_end), session_id, service_tier,
-        allow_unsafe_windows_wsl_fallback,
+        allow_unsafe_windows_wsl_fallback, bool(interaction_diffs),
     )
     prefix = {"codex": "mcp__findings__", "claude": "mcp__findings__", "opencode": "findings_"}[backend]
     if confirmation is None:
         prompt += "\n\n" + findings_file_instruction(prefix + "file")
     else:
         prompt += f"\n\nCall {prefix}resolve with all verdicts. Use {prefix}file only for new regressions."
-    if backend == "codex" and (base or commit or commit_end):
+    if backend == "codex" and not interaction_diffs and (base or commit or commit_end):
         prompt = codex_review_stdin_text(prompt=prompt, base=base, commit=commit, commit_end=commit_end)
     if patch is not None:
         prompt += f"\n\nTarget patch: {patch}. Read it first."
@@ -222,6 +224,13 @@ def run_reviewer_turn(
                 prompt += f"\n{label}: {attachment}."
                 if backend == "opencode":
                     command += ["--file", str(attachment)]
+    if backend != "codex" and interaction_diffs:
+        for index, (label, argv) in enumerate(interaction_diffs.items(), 1):
+            attachment = turn / f"interaction-{index}.patch"
+            attachment.write_bytes(git(root, *argv))
+            prompt += f"\n{label} attachment: {attachment}"
+            if backend == "opencode":
+                command += ["--file", str(attachment)]
     cwd = effective_execution_cwd(root, allow_unsafe_windows_wsl_fallback) if backend == "codex" else root
     stdout_path, stderr_path = turn / "stdout.json", turn / "stderr.txt"
     with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:

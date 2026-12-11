@@ -181,3 +181,64 @@ def test_missing_provider_executable_is_an_adapter_error(tmp_path, monkeypatch):
             reasoning_effort="low", prompt="Review.",
         )
     assert exc.value.result["backend_error"] == "adapter"
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode"])
+def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
+    backend, tmp_path, monkeypatch,
+):
+    from test_review_orchestrator_cli import _commit_file, _init_repo
+    from review_suite_core.patch_identity import interaction_diffs
+
+    root, slot = tmp_path / "repo", tmp_path / "slot"
+    _init_repo(root)
+    old = _commit_file(root, "shared.txt", "old contract\n", "base")
+    _commit_file(root, "unrelated.txt", "unrelated base hunk\n", "unrelated")
+    base = _commit_file(root, "shared.txt", "new contract\n", "change contract")
+    _commit_file(root, "unrelated-pr.txt", "unrelated PR hunk\n", "unrelated PR")
+    head = _commit_file(root, "shared.txt", "new consumer\n", "consumer")
+    diffs = interaction_diffs(
+        {"repo": str(root), "reviewed_base": old, "accepted_base": base, "accepted_head": head},
+        {"reason": "shared_paths", "paths": ["shared.txt"]},
+    )
+    original_run = subprocess.run
+    calls = []
+
+    def run(command, **kwargs):
+        if command[0] == "git":
+            return original_run(command, **kwargs)
+        calls.append(command)
+        turn = next(slot.iterdir())
+        files = sorted(turn.glob("*.patch"))
+        assert len(files) == 2
+        assert "new contract" in files[0].read_text()
+        assert "new consumer" in files[1].read_text()
+        assert all("unrelated" not in path.read_text() for path in files)
+        assert all(str(path) in kwargs["input"] for path in files)
+        if backend == "opencode":
+            assert all(command[command.index(str(path)) - 1] == "--file" for path in files)
+            event = {"type": "step_finish", "sessionID": "native", "part": {"tokens": {}}}
+        else:
+            assert "--restricted" in command
+            event = {"subtype": "success", "session_id": "native", "result": "clean",
+                     "modelUsage": {"claude-sonnet-5-5": {}}}
+        assert not _call(turn, "file", []).get("isError")
+        kwargs["stdout"].write((json.dumps(event) + "\n").encode())
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(reviewer_runtime, "has_claude_subscription", lambda *args: True)
+    monkeypatch.setattr(
+        reviewer_runtime, "opencode_review_env",
+        lambda *args: {"OPENCODE_CONFIG_CONTENT": '{"agent":{}}'},
+    )
+    monkeypatch.setattr(reviewer_runtime, "_fetch_export_payload", lambda *args: None)
+    monkeypatch.setattr(reviewer_runtime, "_usage_from_export", lambda *args, **kwargs: ({}, None))
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
+    models = {"claude": "claude::claude-sonnet-5-5", "opencode": "opencode::opencode-go/glm-5.4"}
+    result = reviewer_runtime.run_reviewer_turn(
+        slot_dir=slot, review_root=root, model=models[backend], reasoning_effort="low",
+        prompt="Inspect the scoped interaction.", base=base, commit_end=head,
+        interaction_diffs=diffs,
+    )
+    assert result["submissions"] == {"file": []}
+    assert len(calls) == 1

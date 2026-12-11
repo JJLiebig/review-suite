@@ -4,15 +4,27 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from subprocess import TimeoutExpired
+from time import monotonic
 from warnings import warn
+
+from review_costs import apply_review_cost_delta_best_effort
+from review_suite_local import compute_cost_usd, write_round
 
 from . import comments, reviewer_runtime
 from .cycle_status import _effective_mode
+from .paths import utc_now_iso
 from .round_store import load_round
 from .workflow_state import has_committed_diff, is_ancestor, resolve_ref
 
 
-STAGES = {"awaiting_reply", "deadlock", "convergence_pause"}
+STAGES = {
+    "awaiting_reply",
+    "ready",
+    "confirming",
+    "fast_cap",
+    "deadlock",
+    "convergence_pause",
+}
 
 
 def read_round(record):
@@ -110,30 +122,45 @@ def reply(state, replies, *, root, head, equivalent_head=None):
                 )
             item["thread"][-1]["sha"] = sha
     state["comments"] = ledger
-    update_stage(state, record)
+    update_stage(state, record, head=head, equivalent_head=equivalent_head)
 
 
 def cap_reached(state):
     return _effective_mode(state) == "fast" and state.get("conversation_rounds", 0) >= 2
 
 
-def update_stage(state, record):
+def update_stage(state, record, *, head=None, equivalent_head=None):
     items = round_items(state, record)
     if cap_reached(state):
-        for item in items:
-            if item["severity"] in comments.BLOCKING or item["status"] != "replied":
-                continue
-            # Keep the actual worker disposition without claiming a reviewer verdict.
-            item["status"] = "superseded"
-            item["thread"].append({"actor": "review-suite", "kind": "round_cap"})
-    state["stage"] = (
-        "deadlock"
-        if any(item["status"] == "deadlock" for item in items)
-        else "awaiting_reply"
-    )
+        head = head or state["identity"]["head"]
+        previously_reviewed = (
+            equivalent_head
+            or record.get("equivalent_reviewed_head")
+            or record.get("conversation_head")
+            or record["reviewed_head"]
+        )
+        replied = [item for item in items if item["status"] == "replied"]
+        at_validated_head = head == previously_reviewed or any(
+            item["thread"][-1].get("sha") == head for item in replied
+        )
+        if at_validated_head:
+            for item in replied:
+                if item["severity"] in comments.BLOCKING:
+                    continue
+                # Record the worker's disposition without claiming a reviewer verdict.
+                item["status"] = "superseded"
+                item["thread"].append({"actor": "review-suite", "kind": "round_cap"})
+    if any(item["status"] == "deadlock" for item in items):
+        state["stage"] = "deadlock"
+    elif any(item["status"] in comments.PENDING for item in items):
+        state["stage"] = "awaiting_reply"
+    elif cap_reached(state) and any(item["status"] == "replied" for item in items):
+        state["stage"] = "fast_cap"
+    else:
+        state["stage"] = "ready"
 
 
-def resume_sessions(state, root, record, *, head, equivalent_head=None):
+def resume_sessions(state, root, record, *, state_dir, head, equivalent_head=None):
     ledger = state["comments"]
     round_id = record["round_id"]
     payload = read_round(record)
@@ -163,6 +190,7 @@ def resume_sessions(state, root, record, *, head, equivalent_head=None):
             f"<review_brief>\n{state.get('review_brief') or ''}\n</review_brief>\n"
             f"<review_ledger>\n{comments.render_ledger_for_prompt(ledger)}\n</review_ledger>"
         )
+        started = monotonic()
         result = reviewer_runtime.run_reviewer_turn(
             **session_args(root, run),
             **scope,
@@ -174,7 +202,23 @@ def resume_sessions(state, root, record, *, head, equivalent_head=None):
                 (state.get("runtime") or {}).get("allow_unsafe_windows_wsl_fallback")
             ),
         )
-        return context, result["submissions"]
+        usage = result.get("usage") or {}
+        cost_usd = result.get("cost_usd")
+        turn = {
+            "confirmation_id": Path(result["turn_dir"]).name,
+            "confirmation_round": state["conversation_rounds"],
+            "session_id": run["session_id"],
+            "slot": run["slot"],
+            "model": run["model"],
+            "reasoning_effort": run["reasoning_effort"],
+            "service_tier": run.get("service_tier"),
+            "reviewed_head": head,
+            "finished_at": utc_now_iso(),
+            "elapsed_seconds": monotonic() - started,
+            "usage": usage,
+            "cost_usd": compute_cost_usd(run, usage) if cost_usd is None else cost_usd,
+        }
+        return context, result["submissions"], turn
 
     selected = [
         run for run in payload["runs"] if (run["slot"], run["session_id"]) in pending
@@ -192,7 +236,15 @@ def resume_sessions(state, root, record, *, head, equivalent_head=None):
                     f"Reviewer slot {run['slot']} could not confirm its findings: {exc}",
                     stacklevel=2,
                 )
-    for context, submissions in receipts:
+    if receipts:
+        payload.setdefault("confirmation_turns", []).extend(
+            turn for _, _, turn in receipts
+        )
+        write_round(Path(record["round_state_dir"]), payload)
+        apply_review_cost_delta_best_effort(
+            state_dir=state_dir, review_cwd=root, record=payload
+        )
+    for context, submissions, _turn in receipts:
         attribution = {key: value for key, value in context.items() if key != "ledger"}
         comments.apply_confirm_verdicts(ledger, submissions["resolve"], **attribution)
         comments.add_round_comments(
@@ -202,6 +254,6 @@ def resume_sessions(state, root, record, *, head, equivalent_head=None):
             **attribution,
         )
         record.setdefault("conversation_heads", {})[context["reviewer_slot"]] = head
-    if receipts or cap_reached(state):
+    update_stage(state, record, head=head, equivalent_head=equivalent_head)
+    if receipts:
         record["conversation_head"] = head
-    update_stage(state, record)

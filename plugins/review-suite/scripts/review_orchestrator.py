@@ -61,6 +61,7 @@ from review_suite_core.cycle_status import (
     _validation_summary,
     add_status_arguments,
     convergence_restart_decision,
+    conversation_next_action,
     cycle_status_fields,
     load_status_cycle,
     public_cycle_status,
@@ -1148,6 +1149,10 @@ def _next_action_label(summary: dict[str, Any], action: dict[str, Any] | None) -
             return "inspect_changed_since_review"
         return "none"
     command = str(action.get("cmd") or "")
+    if "--restart-mode" in command:
+        return "restart_mode"
+    if " findings list " in command:
+        return "findings_reply"
     if "--github-review" in command:
         return "github_review"
     if "--full-suite" in command or "--ci" in command:
@@ -1178,7 +1183,7 @@ def _add_review_ladder_fields(
     else:
         summary = green_review_head_change_summary(state, summary=summary) or summary
     payload.update(summary)
-    payload["next_action"] = _next_action_label(summary, action)
+    payload["next_action"] = conversation_next_action(state) or _next_action_label(summary, action)
     if summary.get("review_ladder") == "invalidated":
         payload["status"] = "stale"
     elif summary.get("review_ladder") == HEAD_CHANGED_AFTER_GREEN_REVIEW_LADDER:
@@ -1223,7 +1228,7 @@ def _show_recorded_status(state: dict[str, Any], *, state_dir: Path, as_json: bo
         write_text(json.dumps(public_cycle_status(payload, state), sort_keys=True))
     else:
         action = _action_payload(state, state_dir=state_dir, summary=payload, recorded=True)
-        payload["next_action"] = _next_action_label(payload, action)
+        payload["next_action"] = conversation_next_action(state) or _next_action_label(payload, action)
         if action and payload["review_ladder"] != "invalidated":
             payload["Action"] = action
         emit_toon(payload)
@@ -1992,6 +1997,8 @@ def _create_successor_cycle(
     )
     if not require_exact_identity:
         _check_link_identity(state, replacement)
+        if kind == "review-brief-restart" and _current_mode(replacement) != current_mode:
+            raise ValueError(f"successor review must have the same mode as the source review ({current_mode})")
     existing = load_cycle_by_key(state_dir, str(replacement["cycle_key"]))
     if existing is not None:
         if existing.get("review_brief") != review_brief:
@@ -2116,6 +2123,8 @@ def _reserve_review_brief_restart(
         raise ValueError("--restart-brief cannot be blank")
     if state.get("stage") == "convergence_pause":
         raise ValueError("Record a convergence decision before restarting the review brief")
+    if state.get("stage") in conversation.STAGES and comments.has_open_p1(state["comments"]):
+        raise ValueError("Resolve blocking findings or restart in a stricter mode before replacing the brief")
     current_brief = state.get("review_brief")
     if review_brief == current_brief and state.get("schema_version") == ORCHESTRATOR_STATE_SCHEMA_VERSION:
         raise ValueError("--restart-brief must differ from the frozen review brief")
@@ -2144,20 +2153,13 @@ def _check_link_worktree(source: dict[str, Any], successor: dict[str, Any]) -> N
             raise ValueError(f"successor review must have the same {field} as the source review")
 
 
-def _check_link_identity(source: dict[str, Any], successor: dict[str, Any]) -> str:
+def _check_link_identity(source: dict[str, Any], successor: dict[str, Any]) -> None:
     _check_link_worktree(source, successor)
-    mode = _current_mode(source)
-    if _current_mode(successor) != mode:
-        raise ValueError(f"successor review must have the same mode as the source review ({mode})")
-    brief = successor.get("review_brief")
-    if not brief or brief == source.get("review_brief"):
-        raise ValueError("successor review must have a different review brief")
     old, new = source["identity"], successor["identity"]
     review_root = cwd_path_from_normalized(old["cwd"])
     for field, label in (("head", "head"), ("merge_base", "merge-base")):
         if old[field] != new[field] and not is_ancestor(review_root, old[field], new[field]):
             raise ValueError(f"successor review {label} must descend from the source review {label}")
-    return mode
 
 
 def _check_github_fallback(
@@ -2358,10 +2360,11 @@ def _advance_conversation(state, *, state_dir):
                 queue_fresh_round(state, record)
         else:
             state["conversation_rounds"] = state.get("conversation_rounds", 0) + 1
+            state["stage"] = "confirming"
             state = save_cycle(state_dir, state)
             record = conversation.current_round(state)
             conversation.resume_sessions(
-                state, root, record, head=live["head"], equivalent_head=record.get("equivalent_reviewed_head"),
+                state, root, record, state_dir=state_dir, head=live["head"], equivalent_head=record.get("equivalent_reviewed_head"),
             )
             if record.get("equivalent_reviewed_head") == live["head"]:
                 record["conversation_head"] = record["reviewed_head"]
@@ -2398,8 +2401,10 @@ def _findings_action(state, *, state_dir):
         return {"cmd": _findings_command(public_id, "list"), "note": "Send the deadlocked findings to the caller."}
     if any(item["status"] in comments.PENDING for item in items):
         return {"cmd": _findings_command(public_id, "list")}
-    if conversation.cap_reached(state) and comments.has_open_p1(state["comments"]):
+    if state["stage"] == "fast_cap":
         return _fast_cap_action(public_id, state_dir=state_dir)
+    if state["stage"] == "confirming":
+        return {"note": "Wait for the reviewer confirmations. Continue this id if interrupted."}
     return {"cmd": _review_command(public_id, state_dir=state_dir)}
 
 
@@ -2462,7 +2467,8 @@ def _list_findings(state, *, state_dir):
     elif any(item["status"] in comments.PENDING for item in conversation.round_items(state, record)):
         write_text(_findings_command(public_id, "reply", "JSON_ARRAY"))
     else:
-        write_text(_findings_action(state, state_dir=state_dir)["cmd"])
+        action = _findings_action(state, state_dir=state_dir)
+        write_text(action.get("cmd") or action["note"])
     return 0
 
 
@@ -2473,7 +2479,7 @@ def _advance_without_decision(
     resumed = _resume_progress(state, state_dir=state_dir)
     if resumed.get("stage") == STAGE_DECISION_PENDING:
         return _collect_findings(resumed, state_dir=state_dir)
-    if resumed.get("stage") == "awaiting_reply":
+    if resumed.get("stage") in {"ready", "confirming"}:
         rounds_used = resumed.get("conversation_rounds", 0)
         resumed = _advance_conversation(resumed, state_dir=state_dir)
         if resumed["stage"] != STAGE_CREATED or resumed.get("conversation_rounds", 0) != rounds_used:
@@ -2828,7 +2834,7 @@ def _action_payload(
                 state, action, public_id, state_dir=state_dir
             )
         return {"cmd": _review_command(public_id, state_dir=state_dir)}
-    if stage in {"awaiting_reply", "deadlock"}:
+    if stage in conversation.STAGES:
         return _findings_action(state, state_dir=state_dir)
     if stage == STAGE_GITHUB_FIX_PENDING:
         return {
@@ -2961,6 +2967,7 @@ def _check_base_interaction(
     from review_suite_core.patch_identity import (
         acceptance,
         bound_interaction,
+        interaction_diffs,
         interaction_prompt,
         record_acceptance,
     )
@@ -3110,9 +3117,9 @@ def _check_base_interaction(
                     latest["conversation_rounds"] = latest.get("conversation_rounds", 0) + 1
                     save_cycle(state_dir, latest, preserve_validation=True)
 
-                prompt = interaction_prompt(
-                    accepted, bound_interaction(state, accepted, recorded=True)
-                )
+                scope = bound_interaction(state, accepted, recorded=True)
+                diffs = interaction_diffs(accepted, scope)
+                prompt = interaction_prompt(binding, scope, diffs)
                 result = run_receipt_review_step(
                     **common, lane="base-interaction", step_name="base-interaction",
                     reviewer_count=1,
@@ -3124,6 +3131,7 @@ def _check_base_interaction(
                         "reviewed_head": head,
                         "merge_base": binding["base"],
                         "base_interaction": binding,
+                        "interaction_diffs": diffs,
                     },
                     prompt=prompt + "\n" + (_review_instructions(state) or ""),
                     allow_unsafe_windows_wsl_fallback=False,

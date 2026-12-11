@@ -123,18 +123,25 @@ def _seconds_between(start: str | None, end: str | None) -> float | None:
 
 
 def _run_seconds(record: dict[str, Any], runs: list[dict[str, Any]]) -> float:
-    exact = _seconds_between(
-        str(record.get("sampled_at") or record.get("round_started_at") or ""),
-        str(record.get("review_completed_at") or record.get("recorded_at") or ""),
-    )
-    if exact is not None:
-        return exact
-    elapsed_values = [
-        float(run["elapsed_seconds"])
-        for run in runs
-        if isinstance(run.get("elapsed_seconds"), (int, float))
-    ]
-    return max(elapsed_values) if elapsed_values else 0.0
+    initial_runs = [run for run in runs if not run.get("confirmation_id")]
+    initial_seconds = 0.0
+    if initial_runs:
+        exact = _seconds_between(
+            str(record.get("sampled_at") or record.get("round_started_at") or ""),
+            str(record.get("review_completed_at") or record.get("recorded_at") or ""),
+        )
+        initial_seconds = exact if exact is not None else max(
+            (float(run["elapsed_seconds"]) for run in initial_runs
+             if isinstance(run.get("elapsed_seconds"), (int, float))), default=0.0,
+        )
+    confirmation_seconds = {}
+    for run in runs:
+        if run.get("confirmation_id"):
+            round_number = run["confirmation_round"]
+            confirmation_seconds[round_number] = max(
+                confirmation_seconds.get(round_number, 0.0), run["elapsed_seconds"]
+            )
+    return initial_seconds + sum(confirmation_seconds.values())
 
 
 def _run_tokens(run: dict[str, Any]) -> int:
@@ -789,7 +796,7 @@ def _record_timestamp(record: dict[str, Any]) -> str:
 def _run_contribution_id(
     run: dict[str, Any], *, record: dict[str, Any], run_index: int
 ) -> str:
-    for key in ("thread_id", "reviewer_output_ref", "rollout_path", "session_id"):
+    for key in ("confirmation_id", "thread_id", "reviewer_output_ref", "rollout_path", "session_id"):
         value = str(run.get(key) or "").strip()
         if value:
             return f"{key}:{value}"
@@ -830,7 +837,7 @@ def _record_cost_runs(record: dict[str, Any]) -> list[dict[str, Any]]:
             for run in runs
             if str(run.get("rerolled_from_round_id") or "") == parent_round_id
         ]
-    return runs
+    return runs + list(record.get("confirmation_turns") or [])
 
 
 def _iter_review_round_payloads(state_dir: Path) -> list[dict[str, Any]]:
@@ -852,6 +859,19 @@ def _new_bucket() -> dict[str, Any]:
     }
 
 
+def _unaccounted_runs(record, runs, seen, *, cutover=""):
+    result = []
+    for index, run in enumerate(runs):
+        timestamp = run.get("finished_at") or _record_timestamp(record)
+        if cutover and timestamp and timestamp <= cutover:
+            continue
+        run_id = _run_contribution_id(run, record=record, run_index=index)
+        if run_id not in seen:
+            seen.add(run_id)
+            result.append(run)
+    return result
+
+
 def _add_record(
     bucket: dict[str, Any],
     *,
@@ -859,21 +879,14 @@ def _add_record(
     record: dict[str, Any],
     runs: list[dict[str, Any]],
 ) -> None:
-    seen = bucket["accounted_run_ids"]
-    identified = [
-        (_run_contribution_id(run, record=record, run_index=index), run)
-        for index, run in enumerate(runs)
-    ]
-    new_items = [(run_id, run) for run_id, run in identified if run_id not in seen]
-    if not new_items:
+    new_runs = _unaccounted_runs(record, runs, bucket["accounted_run_ids"])
+    if not new_runs:
         return
-    seen.update(run_id for run_id, _run in new_items)
-    new_runs = [run for _run_id, run in new_items]
-    bucket["lane_sessions"][lane] += len(new_runs)
+    bucket["lane_sessions"][lane] += sum(not run.get("confirmation_id") for run in new_runs)
     bucket["review_seconds"] += _run_seconds(record, new_runs)
     bucket["tokens"] += sum(_run_tokens(run) for run in new_runs)
     bucket["cost_usd"] += sum(_run_cost(run) for run in new_runs)
-    timestamp = _record_timestamp(record)
+    timestamp = max(run.get("finished_at") or _record_timestamp(record) for run in new_runs)
     if timestamp and timestamp > str(bucket.get("latest_review") or ""):
         bucket["latest_review"] = timestamp
     _add_caller_thread(bucket, record.get("caller_id"))
@@ -1350,24 +1363,15 @@ def apply_review_cost_delta_best_effort(
             cutover = row.review_cost_cutover_at
             if is_legacy:
                 cutover = row.latest_review if row.latest_review != "-" else ""
-            timestamp = _record_timestamp(record)
-            if cutover and timestamp and timestamp <= cutover:
-                return False
-            runs = _record_cost_runs(record)
             seen = set(row.accounted_run_ids)
-            identified = [
-                (_run_contribution_id(run, record=record, run_index=index), run)
-                for index, run in enumerate(runs)
-            ]
-            new_items = [
-                (run_id, run) for run_id, run in identified if run_id not in seen
-            ]
-            if not new_items:
+            new_runs = _unaccounted_runs(record, _record_cost_runs(record), seen, cutover=cutover)
+            if not new_runs:
                 return False
-            seen.update(run_id for run_id, _run in new_items)
-            new_runs = [run for _run_id, run in new_items]
+            timestamp = max(run.get("finished_at") or _record_timestamp(record) for run in new_runs)
             lane_sessions = dict(row.lane_sessions)
-            lane_sessions[lane] = lane_sessions.get(lane, 0) + len(new_runs)
+            lane_sessions[lane] = lane_sessions.get(lane, 0) + sum(
+                not run.get("confirmation_id") for run in new_runs
+            )
             updated = replace(
                 row,
                 repo=metadata["repo"],

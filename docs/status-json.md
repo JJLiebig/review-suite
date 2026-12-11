@@ -50,8 +50,12 @@ carried forward to a new head and any base interaction checks. Use
 finished, or waiting on the caller. An unknown id exits with code 2 and prints
 `{"error": "unknown review cycle id: <id>", "status": "usage_error"}`.
 
-Finding conversations report `awaiting_reply`, `deadlock`, or
-`convergence_pause` with `done: false`. The `comments` object counts findings
+Finding conversations report `done: false` until the round closes.
+`awaiting_reply` means the worker has pending findings. Use the same id to
+continue from `ready`, or wait during `confirming`. A `deadlock` or
+`convergence_pause` needs a caller decision. `fast_cap` uses
+`next_action: "restart_mode"` when the remaining findings require base review.
+The `comments` object counts findings
 by status. Its keys are `open`, `replied`, `not_addressed`, `deadlock`,
 `addressed`, `withdrawn`, and `decided_reject`.
 

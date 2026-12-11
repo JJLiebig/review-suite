@@ -18,6 +18,7 @@ from review_suite_core.cycle_status import (
     _load_output_round_payload,
     _public_status_payload,
     convergence_restart_decision,
+    conversation_next_action,
     json_status_payload,
     review_status_details,
     route_convergence,
@@ -370,6 +371,10 @@ def _orchestrator_action(
             }
         else:
             action = {"cmd": _review_command(public_id)}
+    elif stage == "confirming":
+        action = {"note": "Wait for the reviewer confirmations. Continue this id if interrupted."}
+    elif stage == "fast_cap":
+        action = {"cmd": _review_command(public_id, extra=("--restart-mode", "base", "--reason", "REASON"))}
     elif stage in {"awaiting_reply", "deadlock"}:
         action = {"cmd": format_command([sys.executable, _script_path("review.py"), "findings", "list", "--id", public_id])}
     elif stage in {"review-green", "local-green-handoff"}:
@@ -527,6 +532,8 @@ def _orchestrator_status_override(
     elif bool(summary.get("done")):
         payload["status"] = "done"
         payload["next_action"] = "none"
+    elif next_action := conversation_next_action(state):
+        payload["next_action"] = next_action
     elif action is not None:
         command = str(action.get("cmd") or "")
         if "--github-review" in command:
