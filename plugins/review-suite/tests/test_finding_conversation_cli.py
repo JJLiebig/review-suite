@@ -235,32 +235,113 @@ def test_combined_round_waits_and_only_comment_bearing_slot_resumes(flow):
     assert flow["closed"] == ["round-1-alpha", "round-1-bravo"]
 
 
-def test_accepted_p1_starts_fresh_and_carries_rejected_finding(flow):
+def test_grouped_cross_slot_fix_is_atomic_and_findings_keep_independent_ids(flow):
     cli = flow["cli"]
-    flow["responses"].extend([[[FINDING], [FINDING]], [[], []]])
+    flow["responses"].extend([
+        [[{**FINDING, "path": "aaa.py"}, {**FINDING, "line": 10}],
+         [{**FINDING, "path": str(flow["repo"] / FINDING["path"])},
+          {**FINDING, "text": "A different defect."}]],
+        [[], []],
+    ])
     flow["start"]()
-    fix = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
-    cli(
-        "findings",
-        "reply",
-        json.dumps(
-            [
-                [1, "fixed", fix[:9], "Correct the result"],
-                [2, "rejected", "Outside deployment"],
-            ]
-        ),
-    )
-    result = cli()
-    assert flow["closed"] == [
-        "round-1-alpha",
-        "round-1-bravo",
-        "round-2-alpha",
-        "round-2-bravo",
+    listed = cli("findings", "list")
+    assert [line.split()[0] for line in listed.splitlines() if line.startswith("#")] == [
+        "#1", "#3", "#4", "#2",
     ]
+    assert "#4 P1 app.txt:1 — A different defect." in listed
+    before = flow["state"]()
+    fix = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
+    for ids, sha in [
+        ([1, 3, 4, 2, 1], fix), ([1, 3, 4, 9], fix),
+        ([1, 3, 4], fix), ([1, 3, 4, True], fix),
+        ([1, 3, 4, 2], "definitely-not-a-sha"),
+        ([1, 3, 4, 2], before["identity"]["head"]),
+    ]:
+        cli("findings", "reply", json.dumps([[ids, "fixed", sha, "Correct the result"]]), code=2)
+        assert flow["state"]() == before
+    for extra in ([], [4, 4]):
+        cli("findings", "reply", json.dumps([
+            [[1, 2, 3, 4], "fixed", fix, "Correct the result"],
+            [extra, "rejected", "Outside deployment"],
+        ]), code=2)
+        assert flow["state"]() == before
+    cli("findings", "reply", json.dumps([[[1, 3, 4], "fixed", fix[:7], "Correct the result"],
+                                       [2, "fixed", fix, "Correct the result"]]))
+    items = flow["state"]()["comments"]["items"]
+    assert [(item["id"], item["reviewer_slot"], item["thread"][-1]["sha"]) for item in items] == [
+        (1, "alpha", fix), (2, "alpha", fix), (3, "bravo", fix), (4, "bravo", fix),
+    ]
+    assert cli()["accepted_head"] == fix
     assert not flow["turns"]
-    assert result["done"]
-    assert "Outside deployment" in flow["rounds"][1]["custom_instructions"]
-    assert result["accepted_head"] == fix
+
+
+@pytest.mark.parametrize("outcome", ["withdraw", "reject", "accept", "regression", "fast_cap", "foreign_verdict"])
+def test_mixed_round_settles_rejection_before_fresh_correctness(flow, outcome):
+    cli = flow["cli"]
+    unsupported = {**FINDING, "severity": "P2", "text": "Unsupported objection."}
+    other_slot = {**FINDING, "severity": "P2", "text": "Other slot fix."}
+    flow["responses"].extend([[[FINDING, unsupported], [other_slot]], [[], []]])
+    fast = outcome in ("fast_cap", "foreign_verdict")
+    flow["start"]("fast" if fast else "base", skip_deslop=False)
+    fix = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
+    cli("findings", "reply", json.dumps([
+        [[1, 3], "fixed", fix[:7], "Correct the result"],
+        [2, "rejected", "Outside deployment"],
+    ]))
+    verdict = [2, "maintain", "The route calls it."] if outcome in ("accept", "reject") else [2, "withdraw"]
+    flow["resolves"]["round-1-alpha"] = {"resolve": [verdict]}
+    if outcome == "regression":
+        flow["resolves"]["round-1-alpha"]["file"] = [FINDING]
+    if outcome == "foreign_verdict":
+        flow["resolves"]["round-1-alpha"]["resolve"] += [[1, "addressed"]]
+        with pytest.warns(UserWarning, match="Finding #1 is duplicate or not pending"):
+            result = cli()
+        assert flow["state"]()["comments"]["items"][1]["status"] == "replied"
+    else:
+        result = cli()
+    assert len(flow["rounds"]) == 1
+    (turn,) = flow["turns"]
+    assert turn["session_id"] == "round-1-alpha"
+    assert "Resolve exactly these finding IDs: [2]" in turn["prompt"]
+    assert "Unsupported objection." in turn["prompt"]
+    assert "#1 P1" not in turn["prompt"] and "#3 P2" not in turn["prompt"]
+    assert [item["id"] for item in turn["confirmation"]["ledger"]["items"]] == [2]
+    assert flow["state"]()["comments"]["items"][0]["status"] == "replied"
+    if fast:
+        assert result["status"] == "fast_cap"
+        assert "--restart-mode base" in cli()["Action"]["cmd"]
+        assert not result["done"]
+        assert flow["state"]()["conversation_rounds"] == 2
+        assert len(flow["rounds"]) == 1
+        return
+    if outcome in ("accept", "reject"):
+        assert result["status"] == "deadlock"
+        assert cli()["status"] == "deadlock"
+        assert len(flow["rounds"]) == 1
+        cli("--decide", "2", outcome, "--reason", "Caller checked deployment")
+    if outcome in ("accept", "regression"):
+        finding_id = 2 if outcome == "accept" else 4
+        new_fix = _commit_file(flow["repo"], "app.txt", "second correction", "fix")
+        cli("findings", "reply", json.dumps([[finding_id, "fixed", new_fix, "Second correction"]]))
+    if outcome == "accept":
+        # The accepted nonblocking finding and earlier blocking fix both go to the fresh review.
+        assert flow["state"]()["comments"]["items"][1]["status"] == "replied"
+    flow["responses"].extend([[[], []], [[], []]])
+    cli()
+    assert len(flow["rounds"]) == 2
+    ledger = flow["rounds"][1]["custom_instructions"]
+    assert "Outside deployment" in ledger
+    if outcome in ("accept", "reject"):
+        assert "Caller checked deployment" in ledger
+    else:
+        assert "withdrawn" in ledger
+    assert len(flow["turns"]) == 1
+    cli()
+    cli()
+    steps = [step["step_name"] for step in flow["rounds"]]
+    assert steps[0] == steps[1]
+    assert len(steps) == 4 and steps[-1] == "final-signoff"
+    assert "deslop" in steps[2]
 
 
 @pytest.mark.parametrize("choice", ["reject", "accept"])
@@ -312,7 +393,7 @@ def test_deadlock_exposes_caller_command_and_records_decision(flow, choice):
         assert len(flow["turns"]) == 1
 
 
-def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_replies(
+def test_fast_cap_requires_escalation_for_blocking_fixes_and_retains_mixed_rejections(
     flow,
 ):
     cli = flow["cli"]
@@ -340,8 +421,9 @@ def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_repl
     assert f"#2 P1 app.txt:1 — {FINDING['text']}" in listed
     assert "Worker rejected: Outside the deployment" in listed
     assert f"#3 P1 app.txt:1 — {FINDING['text']}" in listed
-    assert f"Worker fixed at {second_fix}: Correct second result" in listed
-    assert "#1 " not in listed and "#4 " not in listed
+    assert f"Worker fixed at {second_fix[:7]}: Correct second result" in listed
+    assert "#1 " not in listed
+    assert "#4 P2 app.txt:1" in listed and "Worker rejected: Intentional behavior" in listed
     assert "findings reply" not in listed and "--restart-mode base" in listed
     error = cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
     assert "Resolve blocking findings" in error
@@ -352,7 +434,8 @@ def test_fast_cap_requires_escalation_for_blocking_findings_and_records_low_repl
     assert not flow["turns"]
     items = flow["state"]()["comments"]["items"]
     assert items[1]["status"] == "replied"
-    assert [event["kind"] for event in items[3]["thread"]] == ["rejected", "round_cap"]
+    assert items[3]["status"] == "replied"
+    assert [event["kind"] for event in items[3]["thread"]] == ["rejected"]
     flow["responses"].append([[], []])
     arguments = result["Action"]["cmd"].split("--restart-mode ", 1)[1].split()
     successor = cli("--restart-mode", *arguments[:-1], "Fast review reached its cap")[
@@ -437,6 +520,35 @@ def test_three_fresh_fixes_pause_and_continue_is_available_once(flow):
     assert result["status"] == "convergence_pause"
     assert set(result["Action"]["choices"]) == {"REPLAN", "RESLICE"}
     assert len(flow["rounds"]) == 4
+
+
+def test_mixed_fixes_count_each_accepted_head_before_fresh_review(flow):
+    cli = flow["cli"]
+    objection = {**FINDING, "severity": "P2", "text": "Unsupported objection."}
+    flow["responses"].extend([[[FINDING, objection], []], [[], []]])
+    flow["start"]("base")
+    heads = []
+    for blocking_id in (1, 3, 5):
+        fix = _commit_file(flow["repo"], "app.txt", f"fix {blocking_id}", "fix")
+        heads.append({"head": fix})
+        rejected_id = blocking_id + 1
+        cli("findings", "reply", json.dumps([
+            [blocking_id, "fixed", fix, "Correct the result"],
+            [rejected_id, "rejected", "Outside deployment"],
+        ]))
+        flow["resolves"]["round-1-alpha"] = {
+            "resolve": [[rejected_id, "withdraw"]],
+            "file": [FINDING, objection] if blocking_id < 5 else [],
+        }
+        result = cli()
+        assert result["status"] == ("awaiting_reply" if blocking_id < 5 else "convergence_pause")
+    assert flow["state"]()["convergence"]["accepted_findings_heads"] == heads
+    assert len(flow["turns"]) == 2 and len(flow["rounds"]) == 1
+    cli("--convergence-decision", "continue")
+    assert cli()["status"] == "ready"
+    assert len(flow["turns"]) == 3 and len(flow["rounds"]) == 1
+    cli()
+    assert len(flow["rounds"]) == 2
 
 
 @pytest.mark.parametrize("mode", ["base", "fast"])
@@ -677,7 +789,7 @@ def test_fast_cap_leaves_unrelated_tip_unaccepted(flow):
     assert not status["done"] and status.get("accepted_head") != unrelated
     listed = cli("findings", "list")
     assert "#2 P2 app.txt:1" in listed
-    assert f"Worker fixed at {fix}: Second fix" in listed
+    assert f"Worker fixed at {fix[:7]}: Second fix" in listed
 
 
 def test_legacy_fast_cycle_can_restart_in_base_mode_with_the_same_brief(flow):
@@ -835,11 +947,11 @@ def test_deslop_p2_deadlock_requires_caller_and_retains_dispositions(flow):
     assert [turn["session_id"] for turn in flow["turns"]] == ["round-2-alpha"]
 
 
-@pytest.mark.parametrize("mode", ["fast", "base"])
-def test_confirmation_restart_recovers_paid_verdict_before_charging_again(flow, monkeypatch, mode):
+@pytest.mark.parametrize(("mode", "mixed"), [("fast", False), ("base", False), ("base", True)])
+def test_confirmation_restart_recovers_paid_verdict_before_charging_again(flow, monkeypatch, mode, mixed):
     cli = flow["cli"]
     low = {**FINDING, "severity": "P2"}
-    flow["responses"].append([[low], []])
+    flow["responses"].append([[FINDING, low] if mixed else [low], []])
     flow["start"](mode)
     initial_usage = dict(
         input_tokens=100760, output_tokens=1142, cached_input_tokens=71424,
@@ -854,8 +966,12 @@ def test_confirmation_restart_recovers_paid_verdict_before_charging_again(flow, 
         reasoning_output_tokens=122, cache_write_input_tokens=0,
     )
     fixed = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
-    cli("findings", "reply", json.dumps([[1, "fixed", fixed, "Corrected"]]))
-    flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "addressed"]]}
+    replies = [[1, "fixed", fixed, "Corrected"]]
+    verdict = [2, "withdraw"] if mixed else [1, "addressed"]
+    if mixed:
+        replies.append([2, "rejected", "Outside deployment"])
+    cli("findings", "reply", json.dumps(replies))
+    flow["resolves"]["round-1-alpha"] = {"resolve": [verdict]}
 
     with monkeypatch.context() as patch:
         def interrupted(*args, **kwargs):
@@ -869,6 +985,7 @@ def test_confirmation_restart_recovers_paid_verdict_before_charging_again(flow, 
     assert state["conversation_rounds"] == 2
     assert state["comments"]["items"][0]["status"] == "replied"
     record = state["rounds"][0]
+    assert record["pending_confirmations"][0]["finding_ids"] == [verdict[0]]
     (receipt,) = review.conversation.read_round(record)["confirmation_turns"]
     assert receipt["usage"] == dict(
         input_tokens=92742, output_tokens=573, cached_input_tokens=87296,
@@ -888,7 +1005,9 @@ def test_confirmation_restart_recovers_paid_verdict_before_charging_again(flow, 
     assert result.get("accepted_head") == fixed or mode == "base"
     state = flow["state"]()
     assert state["conversation_rounds"] == 2
-    assert state["comments"]["items"][0]["status"] == "addressed"
+    assert [item["status"] for item in state["comments"]["items"]] == (
+        ["replied", "withdrawn"] if mixed else ["addressed"]
+    )
     assert len(flow["turns"]) == 1
     record = state["rounds"][0]
     assert "pending_confirmations" not in record

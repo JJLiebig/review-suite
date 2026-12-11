@@ -175,10 +175,14 @@ def test_fresh_correctness_round_requires_complete_replies_and_blocking_fix(seve
         comments.supersede_round(ledger, round_id=ROUND)
     reply(ledger, [[1, "fixed", FIX, "corrected"], [2, "rejected", "not reachable"]])
     assert comments.has_accepted_p1_fix(ledger, round_id=ROUND)
+    with pytest.raises(ValueError, match="settled rejections"):
+        comments.supersede_round(ledger, round_id=ROUND)
+    resolve(ledger, [[2, "withdraw"]], slot="beta", session="session-b")
     comments.supersede_round(ledger, round_id=ROUND)
     assert not comments.active_sessions(ledger, round_id=ROUND)
     assert not comments.has_accepted_p1_fix(ledger, round_id=ROUND)
-    assert comments.status_counts(ledger)["superseded"] == 2
+    assert comments.status_counts(ledger)["superseded"] == 1
+    assert comments.status_counts(ledger)["withdrawn"] == 1
     assert file(ledger, "P1", round_id="round-2", head=FIX) == [3]
     assert comments.has_open_p1(ledger)
     assert "not reachable" in comments.render_ledger_for_prompt(ledger)

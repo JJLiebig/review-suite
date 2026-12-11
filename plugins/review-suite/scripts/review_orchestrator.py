@@ -2281,7 +2281,7 @@ def _advance_conversation(state, *, state_dir):
     record = conversation.current_round(state)
     items = conversation.round_items(state, record)
     open_items = [item for item in items if item["status"] not in comments.CLOSED]
-    if any(item["status"] in comments.PENDING for item in open_items):
+    if any(item["status"] != "replied" for item in open_items):
         return state
     live = _current_cycle_identity_if_compatible(state)
     if not live or (live["head"], live["merge_base"]) != (state["identity"]["head"], state["identity"]["merge_base"]):
@@ -2290,16 +2290,20 @@ def _advance_conversation(state, *, state_dir):
     fresh = False
     recovering = state["stage"] == "confirming"
     if recovering or (open_items and not conversation.cap_reached(state)):
-        fresh = not recovering and comments.has_accepted_p1_fix(state["comments"], round_id=record["round_id"])
-        if fresh:
+        needs_fresh = comments.has_accepted_p1_fix(state["comments"], round_id=record["round_id"])
+        to_confirm = [
+            item for item in open_items
+            if not needs_fresh or item["thread"][-1]["kind"] == "rejected"
+        ]
+        if not recovering and needs_fresh:
             convergence = state["convergence"]
             heads = convergence["accepted_findings_heads"]
-            if not heads or heads[-1]["head"] != live["head"]:
-                heads.append({"head": live["head"]})
-                if len(heads) >= (4 if convergence.get("continue_used") else 3):
-                    convergence.update(status="DECISION_REQUIRED", reason="budget_exhausted", decision=None)
-                    state["stage"] = "convergence_pause"
-                    return state
+            if len(heads) >= (4 if convergence.get("continue_used") else 3):
+                convergence.update(status="DECISION_REQUIRED", reason="budget_exhausted", decision=None)
+                state["stage"] = "convergence_pause"
+                return state
+        fresh = not recovering and needs_fresh and not to_confirm
+        if fresh:
             comments.supersede_round(state["comments"], round_id=record["round_id"])
             record.update(status="decided", command="findings")
             if record["lane"] == "base-interaction":
@@ -2310,7 +2314,7 @@ def _advance_conversation(state, *, state_dir):
         else:
             if not recovering:
                 state["conversation_rounds"] = state.get("conversation_rounds", 0) + 1
-                conversation.allocate_confirmations(state, record)
+                conversation.allocate_confirmations(record, to_confirm)
                 state["stage"] = "confirming"
                 state = save_cycle(state_dir, state)
                 record = conversation.current_round(state)
@@ -2390,10 +2394,6 @@ def _findings_cli(argv):
         if live["head"] != previous and not is_ancestor(root, previous, live["head"]):
             raise ValueError("The current head must descend from the reviewed head")
         conversation.reply(state, replies, root=root, head=live["head"], equivalent_head=equivalent)
-        if live["head"] != state["identity"]["head"] and live["head"] != equivalent and not any(
-            len(row) == 4 and row[1] == "fixed" for row in replies
-        ):
-            raise ValueError("A changed head requires a committed fix reply")
         state = _bind_live_head(state, live)
         if equivalent:
             conversation.current_round(state)["equivalent_reviewed_head"] = equivalent
@@ -2410,6 +2410,7 @@ def _list_findings(state, *, state_dir):
     write_text(comments.render_findings_list(
         state["comments"], round_id=record["round_id"],
         include_replied=state["stage"] == "fast_cap",
+        review_root=str(cwd_path_from_normalized(state["identity"]["cwd"])),
     ))
     public_id = state["public_id"]
     if state["stage"] == "deadlock":

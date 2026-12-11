@@ -3,6 +3,8 @@
 from collections import Counter
 from copy import deepcopy
 from datetime import UTC, datetime
+from os.path import normcase
+from posixpath import normpath
 from typing import Any
 
 Ledger = dict[str, Any]
@@ -103,7 +105,19 @@ def _match_all(items: list[Comment], payload: list) -> list[tuple[Comment, list]
     return matched
 
 
-def apply_worker_replies(ledger: Ledger, replies: list, *, round_id: str) -> None:
+def _expand_worker_replies(replies: list) -> list:
+    expanded = []
+    for row in _array(replies):
+        if not isinstance(row, list) or len(row) < 2:
+            raise ValueError("Expected a finding ID or array of IDs and action")
+        ids = row[0] if isinstance(row[0], list) else [row[0]]
+        if not ids or any(type(finding_id) is not int for finding_id in ids):
+            raise ValueError("Expected an integer finding ID or nonempty array of integer IDs")
+        expanded.extend([finding_id, *row[1:]] for finding_id in ids)
+    return expanded
+
+
+def apply_worker_replies(ledger: Ledger, replies: list, *, round_id: str) -> list[Comment]:
     """Answer every pending finding of the completed round in one transaction.
 
     The caller verifies that each fixed SHA identifies a committed code fix.
@@ -112,7 +126,8 @@ def apply_worker_replies(ledger: Ledger, replies: list, *, round_id: str) -> Non
     if any(item["status"] == "deadlock" for item in items):
         raise ValueError("Resolve outstanding deadlocks first")
     updates = []
-    for item, args in _match_all([i for i in items if i["status"] in PENDING], replies):
+    pending = [item for item in items if item["status"] in PENDING]
+    for item, args in _match_all(pending, _expand_worker_replies(replies)):
         match args:
             case ["fixed", sha, how]:
                 sha = _text(sha, "fixed SHA")
@@ -130,6 +145,7 @@ def apply_worker_replies(ledger: Ledger, replies: list, *, round_id: str) -> Non
     for item, event, status in updates:
         item["thread"].append(event)
         item["status"] = status
+    return [item for item, _, _ in updates]
 
 
 def apply_confirm_verdicts(
@@ -189,9 +205,10 @@ def supersede_round(ledger: Ledger, *, round_id: str) -> None:
     """Close answered findings only when launching a replacement correctness round."""
     items = [i for i in _round_items(ledger, round_id) if i["status"] not in CLOSED]
     if not has_accepted_p1_fix(ledger, round_id=round_id) or any(
-        item["status"] != "replied" for item in items
+        item["status"] != "replied" or item["thread"][-1]["kind"] != "fixed"
+        for item in items
     ):
-        raise ValueError("Fresh round requires all pending replies and a P0/P1 code fix")
+        raise ValueError("Fresh round requires settled rejections and a P0/P1 code fix")
     for item in items:
         item["status"] = "superseded"
 
@@ -225,12 +242,18 @@ def _label(item: Comment) -> str:
 
 
 def render_findings_list(
-    ledger: Ledger, *, round_id: str, include_replied: bool = False,
+    ledger: Ledger, *, round_id: str, include_replied: bool = False, review_root: str = "",
 ) -> str:
+    root_prefix = normpath(normcase(review_root).replace("\\", "/")).rstrip("/") + "/"
+
+    def sort_key(item: Comment) -> tuple[str, int, int]:
+        path = normpath(normcase(item["path"]).replace("\\", "/"))
+        return path.removeprefix(root_prefix), item["line"], item["id"]
+
     def render(item: Comment) -> str:
         if item["status"] == "replied":
             reply = item["thread"][-1]
-            disposition = f"fixed at {reply['sha']}" if reply["kind"] == "fixed" else "rejected"
+            disposition = f"fixed at {reply['sha'][:7]}" if reply["kind"] == "fixed" else "rejected"
             return f"{_label(item)}\n  Worker {disposition}: {reply['text']}"
         lines = [_label(item)]
         for event in item["thread"]:
@@ -243,7 +266,7 @@ def render_findings_list(
         return "\n".join(lines)
 
     return "\n".join(
-        render(item) for item in _round_items(ledger, round_id)
+        render(item) for item in sorted(_round_items(ledger, round_id), key=sort_key)
         if item["status"] in PENDING | {"deadlock"}
         or (include_replied and item["status"] == "replied")
     )
@@ -255,7 +278,7 @@ def render_ledger_for_prompt(ledger: Ledger) -> str:
             f"{_label(item)} [{item['status']}; {item['step']}/{item['reviewer_slot']}]",
             *(
                 f"  {event['actor']} {event['kind']}"
-                f"{' @' + event['sha'] if 'sha' in event else ''}: {event.get('text', '')}"
+                f"{' @' + event['sha'][:7] if 'sha' in event else ''}: {event.get('text', '')}"
                 for event in item["thread"]
             ),
         ])
@@ -274,7 +297,7 @@ def render_ledger_markdown(ledger: Ledger) -> str:
             _indent(item["text"], 2),
             *(
                 f"  - {event['actor']}: {event['kind']}"
-                f"{' @' + event['sha'] if 'sha' in event else ''}"
+                f"{' @' + event['sha'][:7] if 'sha' in event else ''}"
                 + ("\n\n" + _indent(event["text"], 4) if event.get("text") else "")
                 for event in item["thread"]
             ),
