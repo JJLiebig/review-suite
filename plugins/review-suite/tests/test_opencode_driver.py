@@ -708,3 +708,20 @@ def test_driver_main_emits_adapter_error_when_cli_missing(
     metadata = parse_opencode_review_metadata(capsys.readouterr().err)
     assert metadata["error_class"] == "adapter"
     assert metadata["error_message"] == "OpenCode CLI was not found on PATH"
+
+
+def test_session_export_usage_counts_only_latest_user_turn_on_resume():
+    from review_suite_core.opencode_driver import _usage_from_export
+
+    export = {"messages": [
+        {"type": "user"},
+        {"type": "assistant", "tokens": {"input": 81, "output": 7}, "cost": 0.05},
+        {"type": "user"},
+        {"type": "assistant", "tokens": {"input": 17, "output": 3}, "cost": 0.01},
+        {"type": "idle"},
+        {"type": "assistant", "tokens": {"input": 23, "output": 5}, "cost": 0.02},
+    ]}
+    usage, cost = _usage_from_export(export, latest_turn=True)
+    assert usage["input_tokens"] == 40
+    assert usage["output_tokens"] == 8
+    assert cost == 0.03

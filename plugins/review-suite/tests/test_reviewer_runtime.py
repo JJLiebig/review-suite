@@ -1,0 +1,110 @@
+import json
+import subprocess
+
+import pytest
+
+from review_suite_core import reviewer_runtime
+from review_suite_core.findings_tool import respond
+
+
+def _call(turn, name, records):
+    return respond(turn, {
+        "method": "tools/call",
+        "params": {"name": name, "arguments": {"records": records}},
+    })
+
+
+def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
+    first, other = tmp_path / "first", tmp_path / "other"
+    first.mkdir()
+    other.mkdir()
+
+    assert _call(first, "file", [{"severity": "P1", "path": "a", "line": 0, "text": "bad"}])["isError"]
+    assert not (first / "file.json").exists()
+    finding = [{"severity": "P1", "path": "a", "line": 1, "text": "bad"}]
+    assert not _call(first, "file", finding).get("isError")
+    assert _call(first, "file", [])["isError"]
+    assert not _call(other, "file", []).get("isError")
+    assert json.loads((first / "file.json").read_text()) == finding
+    assert json.loads((other / "file.json").read_text()) == []
+    assert _call(first, "resolve", [])["isError"]
+
+
+def test_confirmation_validates_against_bound_session(tmp_path):
+    context = {
+        "ledger": {"items": [{
+            "round_id": "round", "reviewer_slot": "slot", "reviewer_session_id": "session",
+            "status": "replied", "id": 1, "thread": [{"kind": "fixed"}],
+        }]},
+        "round_id": "round", "reviewer_slot": "slot", "reviewer_session_id": "session",
+        "reviewed_head": "head",
+    }
+    (tmp_path / "confirmation.json").write_text(json.dumps(context))
+    assert _call(tmp_path, "resolve", [[2, "addressed"]])["isError"]
+    assert _call(tmp_path, "resolve", [[1, "withdraw"]])["isError"]
+    assert not _call(tmp_path, "resolve", [[1, "addressed"]]).get("isError")
+
+
+@pytest.mark.parametrize("submit,reported,expected", [
+    (False, "native", "did not submit"),
+    (True, "other", "lost its session"),
+    (True, "native", None),
+])
+def test_reviewer_requires_matching_session_and_tool_receipt(
+    tmp_path, monkeypatch, submit, reported, expected,
+):
+    root = tmp_path / "repo"
+    root.mkdir()
+    slot = tmp_path / "slot"
+
+    def run(command, **kwargs):
+        assert command[-3:] == ["resume", "native", "-"]
+        assert command[command.index("-s") + 1] == "read-only"
+        assert kwargs["cwd"] == root
+        turn = next(slot.iterdir())
+        if submit:
+            _call(turn, "file", [])
+        output = "\n".join(map(json.dumps, [
+            {"type": "thread.started", "thread_id": reported},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "clean"}},
+            {"type": "turn.completed", "usage": {"output_tokens": 4}},
+        ]))
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr(reviewer_runtime, "_codex_command_prefix",
+                        lambda **kwargs: ["codex", "exec", "-s", "read-only"])
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
+    kwargs = dict(
+        slot_dir=slot, review_root=root, model="gpt-6.2-sol", reasoning_effort="low",
+        prompt="Review the fixture.", session_id="native",
+    )
+    if expected:
+        with pytest.raises(RuntimeError, match=expected):
+            reviewer_runtime.run_reviewer_turn(**kwargs)
+    else:
+        result = reviewer_runtime.run_reviewer_turn(**kwargs)
+        assert result["submissions"] == {"file": []}
+        assert result["session_id"] == "native"
+        assert result["usage"] == {"output_tokens": 4}
+        assert result["turn_dir"].is_dir()
+        reviewer_runtime.close_reviewer_session(
+            slot_dir=slot, review_root=root, model="gpt-6.2-sol", session_id="native",
+        )
+        assert not slot.exists()
+
+
+def test_open_code_close_cleans_local_slot_after_provider_failure(tmp_path, monkeypatch):
+    root, slot = tmp_path / "repo", tmp_path / "slot"
+    root.mkdir()
+    slot.mkdir()
+
+    def fail(command, **kwargs):
+        raise subprocess.CalledProcessError(2, command)
+
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", fail)
+    with pytest.warns(UserWarning, match="Could not delete OpenCode reviewer session"):
+        reviewer_runtime.close_reviewer_session(
+            slot_dir=slot, review_root=root, model="opencode::opencode-go/glm-5.4",
+            session_id="native",
+        )
+    assert not slot.exists()
