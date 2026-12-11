@@ -1,6 +1,7 @@
 # Review recovery
 
-Use the installed launcher and existing review id.
+Use the existing review id. Here, `review.py` means
+`python "<review-suite-plugin-root>/scripts/review.py"`.
 
 - Resume an interrupted or blocked run with `review.py --id <id>` after
   restoring the reviewer connection. Wait if a reviewer is still running.

@@ -242,9 +242,10 @@ def _label(item: Comment) -> str:
     return f"{_location(item)} — {item['text']}"
 
 
+_OID = r"(?:[0-9a-f]{64}|[0-9a-f]{40})"
 _COMMIT_MENTION = re.compile(
-    r"(?P<label>\b(?:commits?(?: range)?|sha|head|merge.base|fixed (?:in|at))\s*[:=]?\s*[`'\"]?)?"
-    r"(?<![\w/.-])(?P<oid>[0-9a-f]{64}|[0-9a-f]{40})(?![\w/-])",
+    r"(?P<label>\b(?:commits?(?: range)?|git sha|merge[- ]base|fixed (?:in|at))\s*[:=]?\s*[`'\"]?)?"
+    rf"(?<![\w/.-])(?P<start>{_OID})(?:(?P<separator>\.{{2,3}})(?P<end>{_OID}))?(?![\w/-])",
     re.IGNORECASE,
 )
 
@@ -253,9 +254,9 @@ def display_commit_mentions(text: str, *commits: str) -> str:
     exact = {commit.lower() for commit in commits if commit}
 
     def abbreviate(match: re.Match[str]) -> str:
-        label, oid = match.group("label", "oid")
-        if label or oid.lower() in exact:
-            return (label or "") + oid[:7]
+        label, start, separator, end = match.group("label", "start", "separator", "end")
+        if label or start.lower() in exact or (end and end.lower() in exact):
+            return (label or "") + start[:7] + (separator + end[:7] if end else "")
         return match.group(0)
 
     return _COMMIT_MENTION.sub(abbreviate, text)

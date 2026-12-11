@@ -229,3 +229,14 @@ def test_markdown_keeps_multiline_finding_and_reply_inside_their_items():
     markdown = comments.render_ledger_markdown(ledger)
     assert "- #1 P1 a:1 **(replied)**\n\n  Output:\n  ```\n  example\n  ```\n" in markdown
     assert "    Fixed:\n    ```\n    corrected\n    ```\n\n- #2 P3" in markdown
+
+
+def test_display_commit_mentions_keeps_non_commit_checksums_and_urls_intact():
+    base = "a" * 40
+    head = "b" * 40
+    checksum = "c" * 64
+    url = f"https://github.com/owner/repo/compare/{base}...{head}"
+    text = f"Compare {base}..{head} and {base}...{head}. Expected sha: {checksum}. See {url}."
+    assert comments.display_commit_mentions(text, base, head) == (
+        f"Compare aaaaaaa..bbbbbbb and aaaaaaa...bbbbbbb. Expected sha: {checksum}. See {url}."
+    )

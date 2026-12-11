@@ -9,12 +9,13 @@ Start from a clean, committed worktree using the installed launcher.
 Run relevant validation before starting and keep required checks current.
 
 ```sh
-review.py --id <id> --cd <worktree> [--mode fast|base|deep] [--base <ref>]
+python "<review-suite-plugin-root>/scripts/review.py" --id <id> --cd <worktree>
 ```
 
-Use the supplied id or an unused `rvw_[a-z0-9]{8,32}` id. The launcher is
-`<review-suite-plugin-root>/scripts/review.py`. Use the installed skill or
-marketplace cache. Use a source checkout only for explicitly requested dogfooding.
+Use the supplied id or an unused `rvw_[a-z0-9]{8,32}` id. Add `--mode` as needed
+and `--base <ref>` to override the default branch. Use Python 3.14.7 or later
+and the installed skill or marketplace cache. Use a source checkout only for
+explicitly requested dogfooding.
 
 - Use `base` (default) for ordinary changes and `fast` for small, well-tested
   changes with limited impact. Fast allows two rounds.
@@ -30,7 +31,7 @@ to all outstanding IDs in one batch. Use an integer ID or a list of IDs for
 findings that share one response.
 
 ```sh
-review.py reply --id <id> '[[[1,3],"fixed","abc1234","Corrected the calculation"],[2,"rejected","This entry point cannot reach that branch"]]'
+python "<review-suite-plugin-root>/scripts/review.py" reply --id <id> '[[[1,3],"fixed","abc1234","Corrected the calculation"],[2,"rejected","This entry point cannot reach that branch"]]'
 ```
 
 The reply advances the review and prints the next findings or action. Accepted
@@ -41,7 +42,7 @@ Record completed validation on the final reply. Use `[]` with the same flags
 on a clean review or when a later validation gate is due.
 
 ```sh
-review.py reply --id <id> '[]' --focused-validation passed --full-suite passed --ci passed
+python "<review-suite-plugin-root>/scripts/review.py" reply --id <id> '[]' --focused-validation passed --full-suite passed --ci passed
 ```
 
 Record authorized waivers as `waived` with `--validation-note "<why>"`. Wait for
