@@ -223,6 +223,7 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
         assert {
             command[index + 1] for index, arg in enumerate(command) if arg == "--disable"
         } == {"apps", "goals", "hooks", "memories", "multi_agent_v2", "plugins"}
+        assert "agents.enabled=false" in command
         assert "skills.include_instructions=false" in command
         assert "--ignore-rules" in command
         assert "--ignore-user-config" in command
@@ -238,9 +239,16 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             "required": True, "default_tools_approval_mode": "approve",
             "env_vars": ["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "APPDATA", "GH_HOST"],
         }}}
+        base_instructions = tomllib.loads(next(
+            arg for arg in command if arg.startswith("instructions=")
+        ))["instructions"]
+        assert base_instructions == reviewer_runtime.CODEX_REVIEW_BASE_INSTRUCTIONS
+        assert "technical code reviewer" in base_instructions
+        assert "read-only tools" in base_instructions
         instructions = tomllib.loads(next(
             arg for arg in command if arg.startswith("developer_instructions=")
         ))["developer_instructions"]
+        assert instructions == lens_runtime.TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS
         simplification, correctness = instructions.split("For a correctness review", 1)
         assert "For a simplification review, propose concrete cuts" in simplification
         assert "including removing entire mechanisms" in simplification
