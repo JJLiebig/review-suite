@@ -110,7 +110,10 @@ def flow(monkeypatch, tmp_path, capsys):
             }
         result["turn_dir"] = str(turn)
         (turn / "result.json").write_text(json.dumps(result))
-        return SimpleNamespace(process=SimpleNamespace(wait=lambda: 0))
+        stdout_path, stderr_path = turn / "wrapper.stdout", turn / "wrapper.stderr"
+        stdout_path.touch()
+        stderr_path.touch()
+        return SimpleNamespace(process=SimpleNamespace(wait=lambda: 0), stdout_path=stdout_path, stderr_path=stderr_path)
 
     def close(**kwargs):
         import shutil
@@ -688,6 +691,14 @@ def test_confirmation_restart_recovers_paid_verdict_before_charging_again(flow, 
     (receipt,) = review.conversation.read_round(record)["confirmation_turns"]
     assert receipt["cost_usd"] == 0.02
 
+    turn_path = flow["turns"][0]["slot_dir"] / flow["turns"][0]["turn_id"]
+    assert not (turn_path / "wrapper.stdout").exists()
+    assert not (turn_path / "wrapper.stderr").exists()
+
+    def stale_pid(_pid):
+        pytest.fail("Completed result must not wait for an unrelated reused PID")
+
+    monkeypatch.setattr(review.conversation, "_process_is_running", stale_pid)
     result = cli()
     assert result.get("accepted_head") == fixed or mode == "base"
     state = flow["state"]()

@@ -200,6 +200,7 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
         turn_id = attempt["confirmation_id"]
         turn = Path(run["reviewer_slot_dir"]) / turn_id
         claim = turn.with_suffix(".pid")
+        result_path = turn / "result.json"
         attribution = {
             "round_id": round_id,
             "reviewed_head": head,
@@ -242,14 +243,16 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
                     }, default=str),
                 )
                 child.process.wait()
+                child.stdout_path.unlink(missing_ok=True)
+                child.stderr_path.unlink(missing_ok=True)
         except OSError as exc:
             warn(f"Reviewer slot {run['slot']} could not start confirmation: {exc}", stacklevel=2)
-        if claim.is_file():
+        if claim.is_file() and not result_path.is_file():
             pid = int(claim.read_text())
-            while _process_is_running(pid):
+            while not result_path.is_file() and _process_is_running(pid):
                 sleep(1)
         result = _read_reviewer_turn({
-            "stdout_path": str(turn / "result.json"), "reviewer_turn_dir": str(turn),
+            "stdout_path": str(result_path), "reviewer_turn_dir": str(turn),
         }, run["model"])
         submissions = result.get("submissions", {})
         if result.get("error") or result.get("session_id") != run["session_id"] or "resolve" not in submissions:
