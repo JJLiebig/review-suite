@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from argparse import ArgumentError, ArgumentParser
 from collections.abc import Callable
 from copy import deepcopy
@@ -763,10 +764,29 @@ def review_status_details(
 
 
 def _short_sha(value: object) -> str:
-    text = str(value or "").strip()
-    if len(text) > 12:
-        return text[:12]
-    return text
+    return str(value or "").strip()[:7]
+
+
+_COMMIT_FIELDS = {
+    "accepted_base", "accepted_head", "current_head", "current_merge_base",
+    "head", "merge_base", "pending_round_current_head", "pending_round_reviewed_head",
+    "recorded_merge_base", "reviewed_base", "reviewed_head", "validation_head",
+}
+_FULL_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.IGNORECASE)
+
+
+def display_status(payload: dict[str, Any]) -> dict[str, Any]:
+    """Abbreviate commit fields at output, after all status and gate decisions."""
+    display = {}
+    for key, value in payload.items():
+        if isinstance(value, dict):
+            value = display_status(value)
+        elif isinstance(value, str) and (
+            key in _COMMIT_FIELDS or key == "base" and _FULL_OID.fullmatch(value)
+        ):
+            value = _short_sha(value)
+        display[key] = value
+    return display
 
 
 def _mode_label(state: dict[str, Any]) -> str | None:

@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from os.path import normcase
 from posixpath import normpath
+import re
 from typing import Any
 
 Ledger = dict[str, Any]
@@ -241,6 +242,30 @@ def _label(item: Comment) -> str:
     return f"{_location(item)} — {item['text']}"
 
 
+_COMMIT_MENTION = re.compile(
+    r"(?P<label>\b(?:commits?(?: range)?|sha|head|merge.base|fixed (?:in|at))\s*[:=]?\s*[`'\"]?)?"
+    r"(?<![\w/.-])(?P<oid>[0-9a-f]{64}|[0-9a-f]{40})(?![\w/-])",
+    re.IGNORECASE,
+)
+
+
+def display_commit_mentions(text: str, *commits: str) -> str:
+    exact = {commit.lower() for commit in commits if commit}
+
+    def abbreviate(match: re.Match[str]) -> str:
+        label, oid = match.group("label", "oid")
+        if label or oid.lower() in exact:
+            return (label or "") + oid[:7]
+        return match.group(0)
+
+    return _COMMIT_MENTION.sub(abbreviate, text)
+
+
+def _display_finding_text(item: Comment, text: str) -> str:
+    commits = [item["reviewed_head"], *(event["sha"] for event in item["thread"] if "sha" in event)]
+    return display_commit_mentions(text, *commits)
+
+
 def render_findings_list(
     ledger: Ledger, *, round_id: str, include_replied: bool = False, review_root: str = "",
 ) -> str:
@@ -251,6 +276,9 @@ def render_findings_list(
         return path.removeprefix(root_prefix), item["line"], item["id"]
 
     def render(item: Comment) -> str:
+        return _display_finding_text(item, finding_lines(item))
+
+    def finding_lines(item: Comment) -> str:
         if item["status"] == "deadlock":
             objection = next(event["text"] for event in reversed(item["thread"]) if event["kind"] == "rejected")
             reason = next(event["text"] for event in reversed(item["thread"]) if event["kind"] == "maintain")
@@ -301,11 +329,11 @@ def render_ledger_markdown(ledger: Ledger) -> str:
     return "\n\n".join(
         "\n\n".join([
             f"- {_location(item)} **({item['status']})**",
-            _indent(item["text"], 2),
+            _indent(_display_finding_text(item, item["text"]), 2),
             *(
                 f"  - {event['actor']}: {event['kind']}"
                 f"{' @' + event['sha'][:7] if 'sha' in event else ''}"
-                + ("\n\n" + _indent(event["text"], 4) if event.get("text") else "")
+                + ("\n\n" + _indent(_display_finding_text(item, event["text"]), 4) if event.get("text") else "")
                 for event in item["thread"]
             ),
         ])

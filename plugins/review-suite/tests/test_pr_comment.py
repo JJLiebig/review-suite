@@ -4,7 +4,7 @@ import subprocess
 import pytest
 
 from review_suite_core import pr_comment
-from test_finding_conversation_cli import FINDING
+from test_finding_conversation_cli import FINDING, _commit_file, _git
 import test_finding_conversation_cli
 
 conversation_flow = test_finding_conversation_cli.flow
@@ -87,6 +87,26 @@ def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, gi
     assert len(github.calls) == calls
     assert len(github.writes) == 5
     assert sum("POST" in args for args in github.writes) == 1
+
+
+def test_sticky_comment_and_cli_abbreviate_commit_mentions(conversation_flow, github):
+    flow = conversation_flow
+    repo = flow["repo"]
+    head = _git(repo, "rev-parse", "HEAD")
+    flow["responses"].extend([[[{**FINDING, "text": f"Regression in {head}."}], []], [[], []]])
+    output = flow["start"](raw=True)
+    assert f"Regression in {head[:7]}." in output
+    assert head not in output
+    assert output == flow["cli"]("--show-findings", raw=True)
+    fix = _commit_file(repo, "app.txt", "corrected", "fix")
+    reply = json.dumps([[1, "fixed", fix, f"Corrected in {fix}."]])
+    assert flow["cli"]("reply", reply, raw=True) == f"done: accepted {fix[:7]}\n"
+    body = github.comment["body"]
+    assert f"Regression in {head[:7]}." in body
+    assert f"fixed @{fix[:7]}" in body
+    assert f"Corrected in {fix[:7]}." in body
+    assert head not in body and fix not in body
+    assert flow["state"]()["comments"]["items"][0]["thread"][0]["sha"] == fix
 
 
 @pytest.mark.parametrize("condition", ["disabled", "no-pr", "no-auth", "no-gh"])

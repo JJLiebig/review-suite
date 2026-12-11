@@ -34,7 +34,7 @@ from review_suite_core import (
 )
 from review_suite_local import ensure_clean_git_worktree
 from review_suite_core.config import override_model_config
-from review_suite_core.comments import BLOCKING
+from review_suite_core.comments import BLOCKING, display_commit_mentions
 from review_suite_core.reviewer_runtime import (
     ReviewerTurnError, close_reviewer_session, run_reviewer_turn,
 )
@@ -392,6 +392,7 @@ def _static_cleanup_fix_suggestion(message: str) -> str:
 
 def main() -> int:
     parser = build_parser()
+    commit = commit_end = None
     try:
         args = parser.parse_args()
         commit, commit_end = normalize_commit_spec(args.commit)
@@ -454,13 +455,16 @@ def main() -> int:
             "conformance": "MATERIALLY_DRIFTED" if any(
                 item["severity"] in BLOCKING for item in findings
             ) else "CONFORMS",
-            "findings": findings,
+            "findings": [
+                {**item, "text": display_commit_mentions(item["text"], commit, commit_end)}
+                for item in findings
+            ],
         })
         return 0
     except (ReviewerTurnError, OSError, subprocess.SubprocessError) as exc:
-        return emit_error(str(exc))
+        return emit_error(display_commit_mentions(str(exc), commit, commit_end))
     except ValueError as exc:
-        return emit_error(str(exc), status="usage_error", help_items=[_help_command()])
+        return emit_error(display_commit_mentions(str(exc), commit, commit_end), status="usage_error", help_items=[_help_command()])
 
 
 if __name__ == "__main__":
