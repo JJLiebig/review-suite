@@ -67,6 +67,7 @@ def _gh(root: Path, *args: str) -> subprocess.CompletedProcess:
     env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "GH_PAGER": "cat"}
     env.pop("GH_DEBUG", None)
     env.pop("DEBUG", None)
+    env.pop("GH_REPO", None)
     try:
         return subprocess.run(
             ["gh", *args], cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
@@ -114,7 +115,7 @@ def github_read(turn: Path, arguments: dict) -> str:
             f"repos/{identity['nameWithOwner']}/pulls/{number}/comments",
             "--jq", ".[] | {author: .user.login, body, path, line, original_line, url: .html_url}",
         ))
-        return json.dumps({**json.loads(output), "inline": [json.loads(line) for line in inline.splitlines()]})
+        return json.dumps({**json.loads(output), "inline": [json.loads(line) for line in inline.split("\n") if line]})
     if operation == "pr_checks" and result.returncode == 8:
         return "Checks pending.\n" + output
     return output

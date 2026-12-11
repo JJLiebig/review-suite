@@ -86,7 +86,7 @@ def test_github_reads_use_fixed_argv_and_leave_no_submission(tmp_path, monkeypat
         (0, '{"number":42}', ""), (0, "diff --git a/file b/file", ""),
         (0, '{"comments":[{"body":"discussion"}],"reviews":[]}', ""),
         (0, '{"nameWithOwner":"Other/Repo","url":"https://github.com/Other/Repo"}', ""),
-        (0, '{"body":"inline","path":"file","line":2}\n', ""),
+        (0, '{"body":"inline\u2028comment","path":"file","line":2}\n', ""),
         (8, '[{"bucket":"pending"}]', ""), (1, '[{"bucket":"fail"}]', ""),
         (0, '{"number":42}', ""), (0, '[{"body":"issue comment"}]', ""),
         (4, "", "sensitive stderr must stay private"),
@@ -97,6 +97,7 @@ def test_github_reads_use_fixed_argv_and_leave_no_submission(tmp_path, monkeypat
         assert kwargs["cwd"] == tmp_path
         assert kwargs["stdin"] == subprocess.DEVNULL
         assert kwargs["env"]["GH_PROMPT_DISABLED"] == "1"
+        assert "GH_REPO" not in kwargs["env"]
         return subprocess.CompletedProcess(argv, *next(outputs))
 
     def read(**arguments):
@@ -106,6 +107,7 @@ def test_github_reads_use_fixed_argv_and_leave_no_submission(tmp_path, monkeypat
         })
 
     monkeypatch.setattr(findings_tool.subprocess, "run", run)
+    monkeypatch.setenv("GH_REPO", "Wrong/Checkout")
     for arguments in [
         {"operation": "pr_edit"}, {"operation": []}, {"operation": "pr", "number": True},
         {"operation": "pr", "number": 0}, {"operation": "pr", "number": "--help"},
@@ -125,7 +127,7 @@ def test_github_reads_use_fixed_argv_and_leave_no_submission(tmp_path, monkeypat
     assert output("pr_diff", repo="Other/Repo").startswith("diff --git")
     comments = json.loads(output("pr_comments", repo="Other/Repo"))
     assert comments["comments"][0]["body"] == "discussion"
-    assert comments["inline"][0]["body"] == "inline"
+    assert comments["inline"][0]["body"] == "inline\u2028comment"
     assert "pending" in output("pr_checks")
     assert json.loads(output("pr_checks"))[0]["bucket"] == "fail"
     assert json.loads(output("issue"))["number"] == 42
