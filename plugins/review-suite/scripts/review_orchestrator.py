@@ -2659,9 +2659,26 @@ def _render_worker(state, *, state_dir):
     stage = state["stage"]
     head = _identity_head(state)
     summary = review_ladder_summary(state, current_head=head)
-    if summary["done"] and head and _current_cycle_identity_if_compatible(state):
-        write_text(f"done: accepted {summary['accepted_head'][:7]}")
-        return 0
+    if summary["done"] and head:
+        live = _current_cycle_identity_if_compatible(state)
+        if live and live["head"] == head:
+            if accepted := summary.get("acceptance"):
+                from review_suite_core.patch_identity import record_acceptance
+
+                if accepted["accepted_base"] == live["merge_base"]:
+                    observed = record_acceptance(state, accepted)
+                    if observed is not state:
+                        _save_and_mirror(state_dir, observed, preserve_validation=True)
+            saved = load_cycle_by_key(state_dir, state["cycle_key"])
+            if saved and not saved.get("superseded_by"):
+                recorded = recorded_cycle_status(saved, state_dir=state_dir)
+                if recorded["done"] and recorded["accepted_head"] == head:
+                    refresh_git_reads()
+                    current = _current_cycle_identity_if_compatible(saved)
+                    if current and (current["head"], current["merge_base"]) == (head, live["merge_base"]):
+                        write_text(f"done: accepted {head[:7]}")
+                        return 0
+                    summary = review_ladder_summary(saved, current_head=_identity_head(saved))
     if stage in {"awaiting_reply", "deadlock", "fast_cap"}:
         lines = comments.render_findings_list(
             state["comments"], round_id=conversation.current_round(state)["round_id"],
