@@ -1266,6 +1266,7 @@ def _allowed_base_drift(
     current_merge_base: str,
     reviewed_head: str,
     current_head_value: str,
+    search_fix_ancestors: bool = False,
 ) -> dict[str, Any] | None:
     if (
         not recorded_merge_base
@@ -1297,20 +1298,23 @@ def _allowed_base_drift(
         payload["equivalent_reviewed_head"] = current_head_value
         return payload
     parent_head = _first_parent(review_root, current_head_value)
-    if not parent_head:
-        return payload
-    parent_drift = merge_base_drift_scope(
-        review_cwd=review_root,
-        recorded_merge_base=recorded_merge_base,
-        current_merge_base=current_merge_base,
-        reviewed_head=reviewed_head,
-        current_head=parent_head,
-        include_interaction=False,
-    )
-    if not list(parent_drift.get("overlapping_paths") or []) and bool(
-        parent_drift.get("patch_equivalent")
-    ):
-        payload["equivalent_reviewed_head"] = parent_head
+    while parent_head and parent_head != current_merge_base:
+        if not is_ancestor(review_root, current_merge_base, parent_head):
+            break
+        parent_drift = merge_base_drift_scope(
+            review_cwd=review_root,
+            recorded_merge_base=recorded_merge_base,
+            current_merge_base=current_merge_base,
+            reviewed_head=reviewed_head,
+            current_head=parent_head,
+            include_interaction=False,
+        )
+        if not parent_drift.get("overlapping_paths") and parent_drift.get("patch_equivalent"):
+            payload["equivalent_reviewed_head"] = parent_head
+            break
+        if not search_fix_ancestors:
+            break
+        parent_head = _first_parent(review_root, parent_head)
     return payload
 
 
@@ -1322,7 +1326,7 @@ def _first_parent(review_root: Path, head: str) -> str | None:
 
 
 def _current_cycle_identity_if_compatible(
-    state: dict[str, Any],
+    state: dict[str, Any], *, search_fix_ancestors: bool = False,
 ) -> dict[str, Any] | None:
     identity = dict(state.get("identity") or {})
     cwd = str(identity.get("cwd") or "").strip()
@@ -1351,6 +1355,7 @@ def _current_cycle_identity_if_compatible(
                 current_merge_base=current_merge_base,
                 reviewed_head=reviewed_head,
                 current_head_value=head,
+                search_fix_ancestors=search_fix_ancestors,
             )
             if base_drift is None:
                 return None
@@ -2420,7 +2425,7 @@ def _findings_cli(argv):
         _require_current_cycle(state)
         if state["stage"] != "awaiting_reply":
             raise ValueError("Review is not awaiting replies")
-        live = _current_cycle_identity_if_compatible(state)
+        live = _current_cycle_identity_if_compatible(state, search_fix_ancestors=True)
         if not live:
             raise ValueError("Commit fixes on the clean review branch and resolve base changes first")
         replies = json.loads(args.replies)

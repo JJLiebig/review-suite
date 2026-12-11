@@ -403,3 +403,27 @@ def test_fast_cap_accepts_only_the_head_with_recorded_low_severity_fixes(flow):
     assert result["done"] and result["accepted_head"] == second_fix
     assert len(flow["rounds"]) == 2
     assert not flow["turns"]
+
+
+def test_combined_reply_locates_reviewed_patch_before_multiple_fixes_after_rebase(flow):
+    cli = flow["cli"]
+    repo = flow["repo"]
+    flow["responses"].extend([[[FINDING], [FINDING]], [[], []]])
+    flow["start"]()
+    _git(repo, "switch", "main")
+    _commit_file(repo, "base.txt", "updated base", "base change")
+    _git(repo, "switch", "change")
+    _git(repo, "rebase", "main")
+    rebased = _git(repo, "rev-parse", "HEAD")
+    first = _commit_file(repo, "app.txt", "first fix", "first fix")
+    second = _commit_file(repo, "app.txt", "second fix", "second fix")
+
+    cli(
+        "findings",
+        "reply",
+        json.dumps([[1, "fixed", first, "first"], [2, "fixed", second, "second"]]),
+    )
+    assert flow["state"]()["base_drift"]["equivalent_reviewed_head"] == rebased
+    result = cli()
+    assert result["done"] and result["accepted_head"] == second
+    assert len(flow["rounds"]) == 2
