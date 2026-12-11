@@ -1553,6 +1553,11 @@ def _path_stat(path_text: str) -> os.stat_result | None:
 
 def _artifact_activity_epoch(run: dict[str, Any]) -> float | None:
     times: list[float] = []
+    if turn_dir := run.get("reviewer_turn_dir"):
+        for name in ("stdout.json", "stderr.txt"):
+            stat = _path_stat(str(Path(turn_dir) / name))
+            if stat is not None:
+                times.append(float(stat.st_mtime))
     for key in ("stdout_path", "stderr_path", "final_message_path"):
         stat = _path_stat(str(run.get(key) or ""))
         if stat is not None:
@@ -1572,7 +1577,8 @@ def _stdout_has_content(run: dict[str, Any]) -> bool:
 
 
 def _stderr_text_for_run(run: dict[str, Any]) -> str:
-    path_text = str(run.get("stderr_path") or "").strip()
+    turn_dir = run.get("reviewer_turn_dir")
+    path_text = str(Path(turn_dir) / "stderr.txt") if turn_dir else str(run.get("stderr_path") or "").strip()
     if not path_text:
         return ""
     path = Path(path_text)
@@ -1594,7 +1600,12 @@ def _transport_stall_signal(stderr_text: str) -> str | None:
 def _transport_stalled(
     run: dict[str, Any], *, now_epoch: float | None = None
 ) -> str | None:
-    if _stdout_has_content(run):
+    if turn_dir := run.get("reviewer_turn_dir"):
+        stdout = _path_stat(str(Path(turn_dir) / "stdout.json"))
+        stderr = _path_stat(str(Path(turn_dir) / "stderr.txt"))
+        if stderr is None or (stdout and stdout.st_mtime > stderr.st_mtime):
+            return None
+    elif _stdout_has_content(run):
         return None
     stderr_text = _stderr_text_for_run(run)
     signal = _transport_stall_signal(stderr_text)
@@ -1706,7 +1717,11 @@ def _reviewer_deadline_reason(
     ):
         return "absolute_deadline"
     if run.get("reviewer_slot_dir"):
-        return None  # The turn worker buffers provider output until it completes.
+        activity = _artifact_activity_epoch(run)
+        last_activity = activity if activity is not None else (started.timestamp() if started else None)
+        if last_activity is not None and current.timestamp() - last_activity >= REVIEW_INACTIVITY_DEADLINE_SECONDS:
+            return "inactivity_deadline"
+        return None
     thread = _live_review_thread(
         run=run,
         variant=variant,
@@ -3392,6 +3407,7 @@ def _classify_review_result(
     thread_id: str | None,
     rollout_error: str = "",
     rollout_incomplete: bool = False,
+    backend_error: str | None = None,
 ) -> dict[str, Any]:
     output = (reviewer_output or "").strip()
     authentication_failed = (
@@ -3431,7 +3447,7 @@ def _classify_review_result(
             "grade_block_reason": "selected_model_at_capacity",
         }
     backend_metadata = parse_review_backend_metadata(stderr_text)
-    backend_error = str(backend_metadata.get("error_class") or "").strip().lower()
+    backend_error = backend_error or str(backend_metadata.get("error_class") or "").strip().lower()
     claude_error = "[review-suite] claude-metadata: " in stderr_text
     if (not output or interrupted) and backend_error:
         reason = OPENCODE_ERROR_BLOCK_REASONS.get(backend_error)
@@ -3521,6 +3537,7 @@ def classify_review_capture(
     rollout_incomplete: bool = False,
     timed_out: bool = False,
     transport_stalled: bool = False,
+    backend_error: str | None = None,
 ) -> dict[str, Any]:
     if transport_stalled:
         return {
@@ -3547,6 +3564,7 @@ def classify_review_capture(
         thread_id=thread_id,
         rollout_error=rollout_error,
         rollout_incomplete=rollout_incomplete,
+        backend_error=backend_error,
     )
 
 
@@ -3961,6 +3979,7 @@ def _launch_reviewer_process_unchecked(
         if state_dir is None:
             raise ValueError("Reviewer turn launch requires its round state directory")
         slot_dir = state_dir.resolve() / "sessions" / str(round_payload["round_id"]) / str(run["slot"])
+        turn_id = uuid.uuid4().hex
         command = [sys.executable, "-B", str(Path(__file__).with_name("review_reviewer_turn.py"))]
         child = launch_captured_child_process(
             command=command,
@@ -3968,7 +3987,9 @@ def _launch_reviewer_process_unchecked(
             stdout_prefix=f"review-suite-{run['slot']}-",
             stdin_text=json.dumps({
                 "slot_dir": str(slot_dir), "review_root": str(review_cwd),
+                "turn_id": turn_id,
                 "base": str(review_scope["merge_base"]), "commit_end": str(review_scope["reviewed_head"]),
+                "patch_delta": review_scope.get("patch_delta"),
                 "model": variant["model"], "reasoning_effort": variant["reasoning_effort"],
                 "service_tier": service_tier, "prompt": prompt,
                 "allow_unsafe_windows_wsl_fallback": allow_unsafe_windows_wsl_fallback,
@@ -3977,6 +3998,7 @@ def _launch_reviewer_process_unchecked(
         run.update(
             title=title, command=command, service_tier=service_tier,
             reviewer_slot_dir=str(slot_dir), pid=child.process.pid, started_at=utc_now_iso(),
+            reviewer_turn_dir=str(slot_dir / turn_id),
             stdout_path=str(child.stdout_path), stderr_path=str(child.stderr_path),
         )
         return run
@@ -4058,13 +4080,6 @@ def _read_reviewer_turn(item: dict[str, Any]) -> dict[str, Any]:
     return result if isinstance(result, dict) else {}
 
 
-def _turn_provider_stderr(result: dict[str, Any]) -> str:
-    if not result.get("turn_dir"):
-        return ""
-    path = Path(result["turn_dir"]) / "stderr.txt"
-    return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-
-
 def _collect_completed_run_from_artifacts(
     *,
     item: dict[str, Any],
@@ -4086,9 +4101,18 @@ def _collect_completed_run_from_artifacts(
             run["session_id"] = result["session_id"]
         if result.get("turn_dir"):
             run["reviewer_turn_dir"] = result["turn_dir"]
+        usage = result.get("usage") or {}
+        cost = result.get("cost_usd")
+        started = _run_started_at_datetime(item)
+        run.update(
+            submissions=result.get("submissions", {}), usage=usage,
+            tokens_used=int(usage.get("total_tokens") or total_usage_tokens(usage)),
+            cost_usd=cost if cost is not None else compute_cost_usd(variant, usage),
+            elapsed_seconds=round((utc_now() - started).total_seconds(), 3) if started else None,
+        )
         try:
             findings = result["submissions"]["file"]
-            if not isinstance(findings, list) or not result["session_id"]:
+            if result.get("error") or timed_out or transport_stalled or not isinstance(findings, list) or not result["session_id"]:
                 raise ValueError("missing filing")
             output = "\n".join(
                 f"[{finding['severity']}] {finding['path']}:{finding['line']} — {finding['text']}"
@@ -4096,8 +4120,9 @@ def _collect_completed_run_from_artifacts(
             )
         except (ValueError, TypeError, KeyError):
             classification = classify_review_capture(
-                reviewer_output="", stderr_text=_turn_provider_stderr(result),
+                reviewer_output="", stderr_text=_stderr_text_for_run(item),
                 session_id=None, thread_id=None, timed_out=timed_out,
+                transport_stalled=transport_stalled, backend_error=result.get("backend_error"),
             )
             if classification["review_status"] == "process_died":
                 classification.update(
@@ -4106,16 +4131,8 @@ def _collect_completed_run_from_artifacts(
                 )
             run.update(classification)
             return run
-        usage = result["usage"]
-        cost = result["cost_usd"]
-        started = _run_started_at_datetime(item)
         backend, _ = split_review_backend_model(variant["model"])
         run.update(
-            session_id=result["session_id"], reviewer_turn_dir=result["turn_dir"],
-            submissions=result["submissions"], usage=usage,
-            tokens_used=int(usage.get("total_tokens") or total_usage_tokens(usage)),
-            cost_usd=cost if cost is not None else compute_cost_usd(variant, usage),
-            elapsed_seconds=round((utc_now() - started).total_seconds(), 3) if started else None,
             review_status="completed", reviewer_output=output or "No findings.",
             terminal_command="findings" if findings else "clean",
             reviewer_output_ref=f"session://{backend}/{result['session_id']}",
@@ -4156,8 +4173,8 @@ def _maybe_retry_capacity_run(
     elif run.get("reviewer_slot_dir"):
         result = _read_reviewer_turn(run)
         summary = _classify_review_result(
-            reviewer_output="", stderr_text=_turn_provider_stderr(result) if result.get("error") else "",
-            session_id=None, thread_id=None,
+            reviewer_output="", stderr_text=_stderr_text_for_run(run) if result.get("error") else "",
+            session_id=None, thread_id=None, backend_error=result.get("backend_error"),
         )
     else:
         summary = _summarize_live_run(run)
@@ -4503,10 +4520,10 @@ def collect_round_results(
                     item["timed_out"] = True
                     _terminate_process_tree(item.get("pid"))
                     continue
-                if item.get("reviewer_slot_dir"):
-                    continue
                 stall_reason = _transport_stalled(item)
                 if stall_reason is None:
+                    if item.get("reviewer_slot_dir"):
+                        continue
                     hang_reason = _transport_hung_after_output(item)
                     if hang_reason is None:
                         continue

@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import warnings
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .claude_driver import has_claude_subscription, parse_claude_result
 from .claude_runtime import CLAUDE_AUTH_ENV, CLAUDE_REVIEW_SYSTEM_PROMPT
@@ -19,16 +19,16 @@ from .lens_runtime import (
 )
 from .opencode_driver import (
     _fetch_export_payload, _opencode_run_command, _parse_event_stream, _usage_from_export, _write_target_patch,
+    classify_opencode_error,
 )
 from .opencode_runtime import OPENCODE_REVIEW_SYSTEM_PROMPT, opencode_reasoning_variant, opencode_review_env
 from .review_backend import split_review_backend_model
 
 
 class ReviewerTurnError(RuntimeError):
-    def __init__(self, message: str, turn_dir: Path, session_id: str | None = None):
+    def __init__(self, message: str, result: dict):
         super().__init__(message)
-        self.turn_dir = turn_dir
-        self.session_id = session_id
+        self.result = result
 
 
 def _codex_result(stdout: str) -> dict:
@@ -119,6 +119,8 @@ def run_reviewer_turn(
     session_id: str | None = None, confirmation: dict | None = None,
     service_tier: str | None = None,
     allow_unsafe_windows_wsl_fallback: bool = False,
+    turn_id: UUID | None = None,
+    patch_delta: dict[str, str] | None = None,
 ) -> dict:
     """Return provider metadata and independently submitted records for one review turn.
 
@@ -134,7 +136,7 @@ def run_reviewer_turn(
         not session_id or confirmation["reviewer_session_id"] != session_id
     ):
         raise ValueError("Confirmation requires the matching reviewer session")
-    turn = slot / uuid4().hex
+    turn = slot / (turn_id or uuid4()).hex
     turn.mkdir(mode=0o700, parents=True)
     if confirmation is not None:
         (turn / "confirmation.json").write_text(json.dumps(confirmation), encoding="utf-8")
@@ -152,50 +154,61 @@ def run_reviewer_turn(
         prompt = codex_review_stdin_text(prompt=prompt, base=base, commit=commit, commit_end=commit_end)
     if patch is not None:
         prompt += f"\n\nTarget patch: {patch}. Read it first."
+        if patch_delta is not None:
+            old_base = patch_delta["reviewed_base"]
+            for label, start, end in (
+                ("Previously reviewed patch", old_base, patch_delta["reviewed_head"]),
+                ("Base changes", old_base, base),
+            ):
+                attachment = _write_target_patch(Namespace(base=start, commit=None, commit_end=end), root, turn)
+                prompt += f"\n{label}: {attachment}."
+                if backend == "opencode":
+                    command += ["--file", str(attachment)]
     cwd = effective_execution_cwd(root, allow_unsafe_windows_wsl_fallback) if backend == "codex" else root
-    proc = subprocess.run(
-        command, cwd=cwd, env=env, input=prompt, capture_output=True,
-        encoding="utf-8", errors="replace", timeout=7200, check=False,
-    )
-    (turn / "stdout.json").write_text(proc.stdout, encoding="utf-8")
-    (turn / "stderr.txt").write_text(proc.stderr, encoding="utf-8")
-    try:
-        if backend == "codex":
-            result = _codex_result(proc.stdout)
-        elif backend == "claude":
-            result = parse_claude_result(proc.stdout, model)
-            result["error"] |= result["model_mismatch"]
-        else:
-            result = _parse_event_stream(proc.stdout)
-            result["error"] = bool(result["errors"])
-    except (ValueError, KeyError) as exc:
-        raise ReviewerTurnError(f"{backend} returned invalid reviewer metadata", turn) from exc
-    reported = result.get("session_id")
-    required = "resolve" if confirmation is not None else "file"
-    if proc.returncode or result["error"] or not reported or (session_id and reported != session_id):
-        raise ReviewerTurnError(
-            f"{backend} reviewer turn failed or lost its session", turn,
-            session_id or reported,
+    stdout_path, stderr_path = turn / "stdout.json", turn / "stderr.txt"
+    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+        proc = subprocess.run(
+            command, cwd=cwd, env=env, input=prompt, stdout=stdout, stderr=stderr,
+            encoding="utf-8", errors="replace", timeout=7200, check=False,
         )
-    if not (turn / f"{required}.json").is_file():
-        raise ReviewerTurnError(
-            f"{backend} did not submit required findings {required} records", turn, reported,
-        )
-    if backend == "opencode":
-        exported = _fetch_export_payload(command[0], reported, root)
-        usage, cost = _usage_from_export(exported, latest_turn=True)
-        if usage:
-            result["usage"] = usage
-        if cost is not None:
-            result["cost_usd"] = cost
+    stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
     submissions = {
         name: json.loads(path.read_text(encoding="utf-8"))
         for name in ("file", "resolve") if (path := turn / f"{name}.json").is_file()
     }
-    return {
-        "session_id": reported, "usage": result.get("usage", {}), "cost_usd": result.get("cost_usd"),
-        "submissions": submissions, "turn_dir": turn,
-    }
+    turn_result = {"turn_dir": turn, "submissions": submissions, "session_id": session_id}
+    try:
+        if backend == "codex":
+            result = _codex_result(stdout_text)
+        elif backend == "claude":
+            result = parse_claude_result(stdout_text, model)
+            result["error"] |= result["model_mismatch"]
+        else:
+            result = _parse_event_stream(stdout_text)
+            result["error"] = bool(result["errors"])
+            turn_result["backend_error"] = classify_opencode_error(
+                returncode=proc.returncode, errors=result["errors"],
+                stderr_text=stderr_path.read_text(encoding="utf-8", errors="replace"),
+            )
+    except (ValueError, KeyError) as exc:
+        raise ReviewerTurnError(f"{backend} returned invalid reviewer metadata", turn_result) from exc
+    reported = result.get("session_id")
+    turn_result.update(
+        session_id=session_id or reported, usage=result.get("usage", {}), cost_usd=result.get("cost_usd"),
+    )
+    required = "resolve" if confirmation is not None else "file"
+    if proc.returncode or result["error"] or not reported or (session_id and reported != session_id):
+        raise ReviewerTurnError(f"{backend} reviewer turn failed or lost its session", turn_result)
+    if backend == "opencode":
+        exported = _fetch_export_payload(command[0], reported, root)
+        usage, cost = _usage_from_export(exported, latest_turn=True)
+        if usage:
+            turn_result["usage"] = usage
+        if cost is not None:
+            turn_result["cost_usd"] = cost
+    if required not in submissions:
+        raise ReviewerTurnError(f"{backend} did not submit required findings {required} records", turn_result)
+    return turn_result
 
 
 def _reviewer_slot(slot_dir: Path, review_root: Path) -> Path:

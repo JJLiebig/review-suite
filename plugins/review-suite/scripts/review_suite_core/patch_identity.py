@@ -482,7 +482,9 @@ def interaction(repo: Path, old_base: str, new_base: str, head: str) -> dict[str
     }
 
 
-def delta_prompt(old_base: str, old_head: str, new_base: str, new_head: str) -> str:
+def delta_prompt(
+    old_base: str, old_head: str, new_base: str, new_head: str, *, receipt_backed: bool = False
+) -> str:
     return (
         "Review only changes to the PR patch since its previous review. "
         f"Compare `git diff --binary {old_base} {old_head}` with "
@@ -491,7 +493,7 @@ def delta_prompt(old_base: str, old_head: str, new_base: str, new_head: str) -> 
         f"Check concrete interactions with base changes using `git diff {old_base} {new_base}`. "
         "Renames, moves, binaries, deletions and ambiguous alignment need a targeted check. "
         "Preserve prior findings. Report only material correctness defects with a reachable trigger. "
-        "End with `Review result: clean` or `Review result: findings`."
+        + ("" if receipt_backed else "End with `Review result: clean` or `Review result: findings`.")
     )
 
 

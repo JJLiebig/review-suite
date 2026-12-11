@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import sys
+from uuid import UUID
 
 from review_suite_core.reviewer_runtime import ReviewerTurnError, run_reviewer_turn
 
@@ -11,16 +12,14 @@ def main() -> int:
     request = json.load(sys.stdin)
     for key in ("slot_dir", "review_root"):
         request[key] = Path(request[key])
+    request["turn_id"] = UUID(request["turn_id"])
     try:
         result = run_reviewer_turn(**request)
     except ReviewerTurnError as exc:
-        print(json.dumps({
-            "error": str(exc), "session_id": exc.session_id, "turn_dir": str(exc.turn_dir),
-        }))
-        return 1
+        result = {**exc.result, "error": str(exc)}
     result["turn_dir"] = str(result["turn_dir"])
     print(json.dumps(result))
-    return 0
+    return int("error" in result)
 
 
 if __name__ == "__main__":

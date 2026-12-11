@@ -1,6 +1,7 @@
 from contextlib import nullcontext, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,8 +16,10 @@ from review_suite_core import reviewer_runtime
 from review_suite_core.findings_tool import respond
 
 
-@pytest.mark.parametrize(("graded", "omit_receipt"), [(False, False), (True, False), (True, True)])
-def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, omit_receipt):
+@pytest.mark.parametrize(("graded", "omit_receipt", "delta"), [
+    (False, False, False), (True, False, False), (True, True, False), (False, False, True),
+])
+def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, omit_receipt, delta):
     repository = tmp_path / "repo"
     repository.mkdir()
     state_dir = tmp_path / "state"
@@ -24,6 +27,9 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
                  "state": "active"} for key in ("one", "two")]
     roster = {"settings": {}, "variants": variants}
     scope = {"base": "branch-base", "merge_base": "merge-sha", "reviewed_head": "head-sha"}
+    if delta:
+        scope["patch_delta"] = {"reviewed_base": "prior-base", "reviewed_head": "prior-head"}
+    expected_launches = 1 if delta else 2
     finding = {"severity": "P1", "path": "src.py", "line": 42, "text": "Wrong input is accepted."}
     started = []
     launches = []
@@ -51,6 +57,9 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
     def fake_provider(command, *, input, **kwargs):
         assert input.count("mcp__findings__file") == 1
         assert "Review result:" not in input
+        if delta:
+            assert "Review only changes to the PR patch" in input
+            assert "git diff --binary prior-base prior-head" in input
         turn = Path(command[1])
         slot = turn.parent.name
         if not (omit_receipt and slot == "bravo"):
@@ -64,7 +73,8 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
             {"type": "item.completed", "item": {"type": "agent_message", "text": "Review result: clean"}},
             {"type": "turn.completed", "usage": {"output_tokens": 4}},
         ]))
-        return subprocess.CompletedProcess(command, 0, output, "")
+        kwargs["stdout"].write(output.encode())
+        return subprocess.CompletedProcess(command, 0)
 
     def fake_child(**kwargs):
         request = json.loads(kwargs["stdin_text"])
@@ -85,7 +95,7 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
 
     def is_running(pid):
         if pid:
-            assert len(launches) == 2
+            assert len(launches) == expected_launches
         waiting[pid] = waiting.get(pid, 0) + 1
         return pid == 2 and waiting[pid] == 1
 
@@ -102,7 +112,7 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
     )
     round_dir = Path(started[0]["round_state_dir"])
     payload = local.load_round(round_dir, result["round_id"])
-    alpha, bravo = payload["runs"]
+    alpha = payload["runs"][0]
     assert payload["status"] == "completed"
     assert alpha["session_id"] == "session-alpha"
     assert alpha["submissions"] == {"file": [finding]}
@@ -110,15 +120,21 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
     assert alpha["terminal_command"] == "findings"
     assert finding["text"] in alpha["reviewer_output"]
     assert Path(alpha["reviewer_turn_dir"]).is_dir()
-    assert launches[0] != launches[1]
     assert result["needs_grade"] is (graded and not omit_receipt)
     assert result["blocked"] is omit_receipt
-    if omit_receipt:
+    if delta:
+        assert len(payload["runs"]) == 1
+        assert payload["review_scope"]["patch_delta"] == scope["patch_delta"]
+    elif omit_receipt:
+        bravo = payload["runs"][1]
         assert "terminal_command" not in bravo
         assert bravo["grade_blocked"]
         assert bravo["session_id"] == "session-bravo"
+        assert bravo["usage"] == {"output_tokens": 4}
         assert Path(bravo["reviewer_turn_dir"]).is_dir()
     else:
+        bravo = payload["runs"][1]
+        assert launches[0] != launches[1]
         assert bravo["terminal_command"] == "clean"
         assert bravo["submissions"] == {"file": []}
         assert local.usable_output_slots(payload) == {"alpha", "bravo"}
@@ -137,4 +153,38 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
         task_id="task", progress_interval_seconds=30, grading_required=graded,
     )
     assert recovered == result
-    assert len(launches) == 2
+    assert len(launches) == expected_launches
+
+
+def test_receipt_reviewer_stall_uses_live_transport_artifacts(tmp_path):
+    stdout = tmp_path / "stdout.json"
+    stderr = tmp_path / "stderr.txt"
+    stdout.write_text('{"type":"thread.started"}\n')
+    stderr.write_text("ERROR: Reconnecting... 5/5\n")
+    now = 10_000
+    os.utime(stdout, (now, now))
+    os.utime(stderr, (now + 1, now + 1))
+    run = {"reviewer_turn_dir": str(tmp_path)}
+    assert local._transport_stalled(
+        run, now_epoch=now + 1 + local.TRANSPORT_STALL_GRACE_SECONDS,
+    ) == "reconnect_exhausted_no_output"
+    os.utime(stdout, (now + 2, now + 2))
+    assert local._transport_stalled(
+        run, now_epoch=now + 2 + local.TRANSPORT_STALL_GRACE_SECONDS,
+    ) is None
+
+
+def test_arena_reroll_cannot_mix_receipts_from_different_patches(tmp_path, monkeypatch):
+    monkeypatch.setattr(arena, "load_roster", lambda *args, **kwargs: {"variants": []})
+    monkeypatch.setattr(arena, "build_reroll_slot_payload", lambda **kwargs: {})
+    monkeypatch.setattr(arena, "load_round", lambda *args: {
+        "receipt_backed": True, "review_cwd": str(tmp_path),
+        "review_scope": {"base": "main", "merge_base": "original", "reviewed_head": "head"},
+    })
+    monkeypatch.setattr(arena, "merge_base", lambda cwd, base, head: "changed")
+    args = arena.build_parser().parse_args([
+        "reroll-slot", "--round-id", "arena-round", "--slot", "alpha",
+        "--base", "other-branch", "--state-dir", str(tmp_path / "state"),
+    ])
+    with pytest.raises(ValueError, match="Reroll requires the original patch"):
+        arena.cmd_reroll_slot(args)

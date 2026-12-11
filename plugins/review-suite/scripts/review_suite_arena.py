@@ -29,6 +29,7 @@ from review_suite_core import (
     emit_error,
     emit_toon,
     format_command,
+    merge_base,
     record_review_anchor,
     resolve_repo_root,
     utc_now_iso,
@@ -37,6 +38,7 @@ from review_suite_core import (
 )
 from review_suite_core.config import default_state_dir
 from review_suite_core.orchestrator_store import orchestrator_store_lock
+from review_suite_core.patch_identity import delta_prompt
 from review_suite_core.arena_lifecycle import (
     resolve_roster_lifecycle,
     retirement_state_dir,
@@ -1102,12 +1104,18 @@ def run_orchestrator_review_step(
     base = str(review_scope.get("base") or "").strip()
     if not base:
         raise ValueError("review_scope.base is required")
-    request = _orchestrator_review_request(
-        task_class=task_class,
-        review_cwd=review_cwd,
-        base=base,
-        custom_instructions=custom_instructions,
-    )
+    if delta := review_scope.get("patch_delta"):
+        reviewer_count = 1
+        prompt = delta_prompt(
+            delta["reviewed_base"], delta["reviewed_head"],
+            review_scope["merge_base"], review_scope["reviewed_head"], receipt_backed=True,
+        ) + "\n" + (custom_instructions or "")
+    else:
+        request = _orchestrator_review_request(
+            task_class=task_class, review_cwd=review_cwd, base=base,
+            custom_instructions=custom_instructions,
+        )
+        review_scope, prompt = request.review_scope, request.prompt
     return _run_orchestrator_manual_review_step(
         lane=lane,
         task_class=task_class,
@@ -1119,8 +1127,8 @@ def run_orchestrator_review_step(
         review_cwd=review_cwd,
         state_dir=state_dir,
         sqlite_path=sqlite_path,
-        review_scope=request.review_scope,
-        prompt=request.prompt,
+        review_scope=review_scope,
+        prompt=prompt,
         task_id=task_id,
         progress_interval_seconds=progress_interval_seconds,
         allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
@@ -1972,7 +1980,14 @@ def cmd_reroll_slot(args: argparse.Namespace) -> int:
     )
     review_scope = copy.deepcopy(original.get("review_scope") or {})
     if args.base:
-        review_scope["base"] = args.base
+        if original.get("receipt_backed"):
+            # The round's other reviews bind the same comparison as the replacement.
+            if args.base not in {review_scope.get("base"), review_scope.get("requested_base")}:
+                if merge_base(review_cwd, args.base, review_scope["reviewed_head"]) != review_scope["merge_base"]:
+                    raise ValueError("Reroll requires the original patch. Start a new round to review a different base.")
+                review_scope["base"] = args.base
+        else:
+            review_scope["base"] = args.base
     payload["review_scope"] = review_scope
     payload["requested_prompt"] = str(original.get("requested_prompt") or "")
     payload["review_cwd"] = str(review_cwd)

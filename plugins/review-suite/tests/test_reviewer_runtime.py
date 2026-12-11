@@ -69,7 +69,8 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             {"type": "item.completed", "item": {"type": "agent_message", "text": "clean"}},
             {"type": "turn.completed", "usage": {"output_tokens": 4}},
         ]))
-        return subprocess.CompletedProcess(command, 0, output, "")
+        kwargs["stdout"].write(output.encode())
+        return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(reviewer_runtime, "_codex_command_prefix",
                         lambda **kwargs: ["codex", "exec", "-s", "read-only"])
@@ -108,3 +109,26 @@ def test_open_code_close_cleans_local_slot_after_provider_failure(tmp_path, monk
             session_id="native",
         )
     assert not slot.exists()
+
+
+def test_opencode_failure_preserves_structured_capacity_and_existing_filing(tmp_path, monkeypatch):
+    root, slot = tmp_path / "repo", tmp_path / "slot"
+    root.mkdir()
+    monkeypatch.setattr(reviewer_runtime, "_launch", lambda *args: (["opencode"], None, None))
+
+    def run(command, **kwargs):
+        turn = next(slot.iterdir())
+        assert not _call(turn, "file", []).get("isError")
+        event = {"type": "error", "sessionID": "native",
+                 "error": {"name": "APIError", "data": {"message": "429 Too Many Requests"}}}
+        kwargs["stdout"].write((json.dumps(event) + "\n").encode())
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
+    with pytest.raises(reviewer_runtime.ReviewerTurnError) as exc:
+        reviewer_runtime.run_reviewer_turn(
+            slot_dir=slot, review_root=root, model="opencode::opencode-go/glm-5.4",
+            reasoning_effort="low", prompt="Review.",
+        )
+    assert exc.value.result["backend_error"] == "capacity"
+    assert exc.value.result["submissions"] == {"file": []}
