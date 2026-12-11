@@ -2873,9 +2873,11 @@ def test_changed_pr_patch_reuses_id_and_reviews_only_delta(monkeypatch, tmp_path
     assert state["review_patch_history"]
 
 
-def _interaction_cycle(tmp_path: Path) -> tuple[Path, Path, str]:
+def _interaction_cycle(tmp_path: Path, *, shared_path: bool = True) -> tuple[Path, Path, str]:
     repo, state_dir = tmp_path / "repo", tmp_path / "state"
     _init_repo(repo)
+    if not shared_path:
+        _commit_file(repo, "other.py", "value = 2\n", "unrelated base file")
     base = _commit_file(
         repo, "app.py", "def a():\n    return 1\n\ndef b():\n    return 2\n", "base"
     )
@@ -2903,13 +2905,32 @@ def _interaction_cycle(tmp_path: Path) -> tuple[Path, Path, str]:
     _git(repo, "checkout", "main")
     _commit_file(
         repo,
-        "app.py",
-        "def a():\n    return 1\n\ndef b():\n    return 20\n",
+        "app.py" if shared_path else "other.py",
+        "def a():\n    return 1\n\ndef b():\n    return 20\n" if shared_path else "value = 20\n",
         "base changes",
     )
     _git(repo, "checkout", "feature/interaction")
     _git(repo, "rebase", "main")
     return repo, state_dir, state["public_id"]
+
+
+def test_worker_completion_persists_equivalent_head(tmp_path, capsys):
+    repo, state_dir, public_id = _interaction_cycle(tmp_path, shared_path=False)
+    head = _git(repo, "rev-parse", "HEAD")
+    state = _cycle_payload(state_dir, public_id)
+    # The last withdrawal has closed the conversation with the original
+    # patch receipt and the new head already bound and validated.
+    state = review._bind_live_head(state, review._current_cycle_identity_if_compatible(state))
+    state["validation"].update(full_suite="passed", ci="passed", head=head)
+    state = orchestrator_store.save_cycle(state_dir, state)
+    assert not review.recorded_cycle_status(state, state_dir=state_dir)["done"]
+
+    review._render_worker(state, state_dir=state_dir)
+
+    assert capsys.readouterr().out.strip() == f"done: accepted {head[:7]}"
+    saved = _cycle_payload(state_dir, public_id)
+    recorded = review.recorded_cycle_status(saved, state_dir=state_dir)
+    assert recorded["done"] and recorded["accepted_head"] == head
 
 
 def test_equivalent_github_receipt_survives_return_to_original_head(monkeypatch, tmp_path):
