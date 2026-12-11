@@ -1,0 +1,251 @@
+"""Canonical finding ledger. Callers own round completion, session authentication and Git checks."""
+
+from collections import Counter
+from copy import deepcopy
+from datetime import UTC, datetime
+from typing import Any
+
+Ledger = dict[str, Any]
+Comment = dict[str, Any]
+PENDING = {"open", "not_addressed"}
+CLOSED = {"addressed", "withdrawn", "decided_reject", "superseded"}
+BLOCKING = {"P0", "P1"}
+
+
+def new_ledger() -> Ledger:
+    return {"next_id": 1, "items": []}
+
+
+def _text(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be non-empty text")
+    return value.strip()
+
+
+def _array(value: Any) -> list:
+    if not isinstance(value, list):
+        raise ValueError("Expected an array")
+    return value
+
+
+def _event(actor: str, kind: str, **fields: Any) -> dict:
+    return {"actor": actor, "kind": kind, "at": datetime.now(UTC).isoformat(), **fields}
+
+
+def add_round_comments(
+    ledger: Ledger, findings: list, *, round_id: str, step: str,
+    reviewer_slot: str, reviewer_session_id: str, reviewed_head: str,
+) -> list[int]:
+    """File a turn's findings. On resume these must concern introduced regressions.
+
+    Attribution comes from the active slot, not from the reviewer's arguments.
+    """
+    attribution = {
+        "round_id": round_id, "step": step, "reviewer_slot": reviewer_slot,
+        "reviewer_session_id": reviewer_session_id, "reviewed_head": reviewed_head,
+    }
+    items = []
+    for finding in _array(findings):
+        if not isinstance(finding, dict):
+            raise ValueError("Each finding must be an object")
+        severity = finding.get("severity")
+        if severity not in ("P0", "P1", "P2", "P3"):
+            raise ValueError("severity must be P0, P1, P2 or P3")
+        line = finding.get("line")
+        if type(line) is not int or line < 1:
+            raise ValueError("line must be a positive integer")
+        items.append({
+            "id": ledger["next_id"] + len(items), **attribution,
+            "severity": severity, "path": _text(finding.get("path"), "path"),
+            "line": line, "text": _text(finding.get("text"), "text"),
+            "status": "open", "thread": [],
+        })
+    ledger["items"].extend(items)
+    ledger["next_id"] += len(items)
+    return [item["id"] for item in items]
+
+
+def comments_for_session(
+    ledger: Ledger, *, round_id: str, reviewer_slot: str, reviewer_session_id: str,
+) -> list[Comment]:
+    return [
+        item for item in ledger["items"]
+        if item["round_id"] == round_id and item["reviewer_slot"] == reviewer_slot
+        and item["reviewer_session_id"] == reviewer_session_id
+    ]
+
+
+def active_sessions(ledger: Ledger, *, round_id: str) -> set[tuple[str, str]]:
+    return {
+        (item["reviewer_slot"], item["reviewer_session_id"])
+        for item in ledger["items"]
+        if item["round_id"] == round_id and item["status"] not in CLOSED
+    }
+
+
+def _round_items(ledger: Ledger, round_id: str) -> list[Comment]:
+    return [item for item in ledger["items"] if item["round_id"] == round_id]
+
+
+def _match_all(items: list[Comment], payload: list) -> list[tuple[Comment, list]]:
+    """Match exactly the outstanding IDs, rejecting duplicates and foreign IDs."""
+    remaining = {item["id"]: item for item in items}
+    matched = []
+    for row in _array(payload):
+        if not isinstance(row, list) or len(row) < 2 or type(row[0]) is not int:
+            raise ValueError("Expected a finding ID and action")
+        item = remaining.pop(row[0], None)
+        if item is None:
+            raise ValueError(f"Finding #{row[0]} is duplicate or not pending for this turn")
+        matched.append((item, row[1:]))
+    if remaining:
+        raise ValueError(f"Missing replies for findings: {', '.join(map(str, remaining))}")
+    return matched
+
+
+def apply_worker_replies(ledger: Ledger, replies: list, *, round_id: str) -> None:
+    """Answer every pending finding of the completed round in one transaction.
+
+    The caller verifies that each fixed SHA identifies a committed code fix.
+    """
+    items = _round_items(ledger, round_id)
+    if any(item["status"] in ("replied", "deadlock") for item in items):
+        raise ValueError("Resolve outstanding reviewer replies or deadlocks first")
+    updates = []
+    for item, args in _match_all([i for i in items if i["status"] in PENDING], replies):
+        match args:
+            case ["fixed", sha, how]:
+                sha = _text(sha, "fixed SHA")
+                if not 7 <= len(sha) <= 64 or any(c not in "0123456789abcdefABCDEF" for c in sha):
+                    raise ValueError("fixed requires a commit SHA")
+                event = _event("worker", "fixed", sha=sha, text=_text(how, "how"))
+            case ["rejected", reason]:
+                event = _event("worker", "rejected", text=_text(reason, "reason"))
+            case _:
+                raise ValueError("Expected [id, fixed, sha, how] or [id, rejected, reason]")
+        updates.append((item, event))
+    for item, event in updates:
+        item["thread"].append(event)
+        item["status"] = "replied"
+
+
+def apply_confirm_verdicts(
+    ledger: Ledger, verdicts: list, *, round_id: str, reviewer_slot: str,
+    reviewer_session_id: str, reviewed_head: str,
+) -> None:
+    """Settle all replied findings owned by exactly this reviewer session."""
+    items = comments_for_session(
+        ledger, round_id=round_id, reviewer_slot=reviewer_slot,
+        reviewer_session_id=reviewer_session_id,
+    )
+    updates = []
+    for item, args in _match_all([i for i in items if i["status"] == "replied"], verdicts):
+        reply = item["thread"][-1]["kind"]
+        text = ""
+        match args:
+            case ["addressed"] if reply == "fixed":
+                status = "addressed"
+            case ["withdraw"] if reply == "rejected":
+                status = "withdrawn"
+            case ["maintain", reason]:
+                text = _text(reason, "reason")
+                status = "deadlock" if reply == "rejected" else "not_addressed"
+            case _:
+                raise ValueError("Use addressed for a fix, withdraw for a rejection, or maintain with reason")
+        updates.append((item, status, _event(
+            f"reviewer:{reviewer_slot}", args[0], head=reviewed_head, text=text,
+        )))
+    for item, status, event in updates:
+        item["thread"].append(event)
+        item["status"] = status
+
+
+def apply_caller_decision(
+    ledger: Ledger, finding_id: int, decision: str, *, reason: str, by: str,
+) -> None:
+    """Resolve a deadlock; authorization is checked by the caller."""
+    item = next((i for i in ledger["items"] if i["id"] == finding_id), None)
+    if type(finding_id) is not int or item is None or item["status"] != "deadlock":
+        raise ValueError("Caller decisions require a deadlocked finding")
+    if decision not in ("accept", "reject"):
+        raise ValueError("decision must be accept or reject")
+    event = _event(_text(by, "caller"), f"decide_{decision}", text=_text(reason, "reason"))
+    item["thread"].append(event)
+    item["status"] = "open" if decision == "accept" else "decided_reject"
+
+
+def has_accepted_p1_fix(ledger: Ledger, *, round_id: str) -> bool:
+    return any(
+        item["severity"] in BLOCKING and item["status"] == "replied"
+        and item["thread"][-1]["kind"] == "fixed" and item["step"] != "deslop"
+        for item in _round_items(ledger, round_id)
+    )
+
+
+def supersede_round(ledger: Ledger, *, round_id: str) -> None:
+    """Close answered findings only when launching a replacement correctness round."""
+    items = [i for i in _round_items(ledger, round_id) if i["status"] not in CLOSED]
+    if not has_accepted_p1_fix(ledger, round_id=round_id) or any(
+        item["status"] != "replied" for item in items
+    ):
+        raise ValueError("Fresh round requires all pending replies and a P0/P1 code fix")
+    for item in items:
+        item["status"] = "superseded"
+
+
+def has_open_p1(ledger: Ledger) -> bool:
+    return any(
+        item["severity"] in BLOCKING and item["status"] not in CLOSED
+        for item in ledger["items"]
+    )
+
+
+def status_counts(ledger: Ledger) -> dict[str, int]:
+    counts = Counter(item["status"] for item in ledger["items"])
+    return {status: counts[status] for status in sorted(PENDING | CLOSED | {"replied", "deadlock"})}
+
+
+def carry_forward_decisions(ledger: Ledger) -> Ledger:
+    """Copy caller rejections into a successor without reusing their IDs."""
+    return {
+        "next_id": ledger["next_id"],
+        "items": deepcopy([i for i in ledger["items"] if i["status"] == "decided_reject"]),
+    }
+
+
+def _label(item: Comment) -> str:
+    return f"#{item['id']} {item['severity']} {item['path']}:{item['line']} — {item['text']}"
+
+
+def render_findings_list(ledger: Ledger, *, round_id: str) -> str:
+    return "\n".join(
+        _label(item) for item in _round_items(ledger, round_id) if item["status"] in PENDING
+    )
+
+
+def render_ledger_for_prompt(ledger: Ledger) -> str:
+    return "\n".join(
+        "\n".join([
+            f"{_label(item)} [{item['status']}; {item['step']}/{item['reviewer_slot']}]",
+            *(
+                f"  {event['actor']} {event['kind']}"
+                f"{' @' + event['sha'] if 'sha' in event else ''}: {event.get('text', '')}"
+                for event in item["thread"]
+            ),
+        ])
+        for item in ledger["items"]
+    )
+
+
+def render_ledger_markdown(ledger: Ledger) -> str:
+    return "\n\n".join(
+        "\n".join([
+            f"- {_label(item)} **({item['status']})**",
+            *(
+                f"  - {event['actor']}: {event['kind']}"
+                f"{' @' + event['sha'] if 'sha' in event else ''} — {event.get('text', '')}"
+                for event in item["thread"]
+            ),
+        ])
+        for item in ledger["items"]
+    )
