@@ -19,6 +19,14 @@ def _call(turn, name, records):
     })
 
 
+def test_codex_review_target_preserves_named_base_but_shortens_explicit_commit_refs():
+    prompt = lens_runtime.codex_review_stdin_text(prompt="Review the base 20261211.", base="20261211")
+    assert "against base ref `20261211`" in prompt
+    assert "Review the base 20261211." in prompt
+    prompt = lens_runtime.codex_review_stdin_text(prompt="Review.", commit="0123456789ab")
+    assert "introduced by commit `0123456`" in prompt
+
+
 def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
     first, other = tmp_path / "first", tmp_path / "other"
     first.mkdir()
@@ -79,14 +87,19 @@ def test_published_tools_describe_the_records_for_each_turn(tmp_path):
 
 
 def test_github_reads_use_fixed_argv_and_leave_no_submission(tmp_path, monkeypatch):
+    head, reviewed, node_id = "a" * 40, "b" * 40, "c" * 40
     target = tmp_path / "target.json"
-    target.write_text(json.dumps({"root": str(tmp_path)}))
+    target.write_text(json.dumps({"root": str(tmp_path), "head": head}))
     calls = []
     outputs = iter([
-        (0, '{"number":42}', ""), (0, "diff --git a/file b/file", ""),
-        (0, '{"comments":[{"body":"discussion"}],"reviews":[]}', ""),
+        (0, json.dumps({"number": 42, "body": f"commit {head}"}), ""),
+        (0, f"diff --git a/file b/file\n+value = '{head}'", ""),
+        (0, json.dumps({
+            "comments": [{"body": f"discussion of {reviewed}", "id": node_id}],
+            "reviews": [{"body": f"review of {reviewed}", "commit": {"oid": reviewed}}],
+        }), ""),
         (0, '{"nameWithOwner":"Other/Repo","url":"https://github.com/Other/Repo"}', ""),
-        (0, '{"body":"inline\u2028comment","path":"file","line":2}\n', ""),
+        (0, json.dumps({"body": f"inline\u2028comment at {head}", "path": "file", "line": 2}) + "\n", ""),
         (8, '[{"bucket":"pending"}]', ""), (1, '[{"bucket":"fail"}]', ""),
         (0, '{"number":42}', ""), (0, '[{"body":"issue comment"}]', ""),
         (4, "", "sensitive stderr must stay private"),
@@ -123,11 +136,12 @@ def test_github_reads_use_fixed_argv_and_leave_no_submission(tmp_path, monkeypat
         assert not result.get("isError")
         return result["content"][0]["text"]
 
-    assert json.loads(output("pr", argv=["pr", "edit"]))["number"] == 42
-    assert output("pr_diff", repo="Other/Repo").startswith("diff --git")
+    assert json.loads(output("pr", argv=["pr", "edit"])) == {"number": 42, "body": "commit aaaaaaa"}
+    assert output("pr_diff", repo="Other/Repo") == f"diff --git a/file b/file\n+value = '{head}'"
     comments = json.loads(output("pr_comments", repo="Other/Repo"))
-    assert comments["comments"][0]["body"] == "discussion"
-    assert comments["inline"][0]["body"] == "inline\u2028comment"
+    assert comments["comments"][0] == {"body": "discussion of bbbbbbb", "id": node_id}
+    assert comments["reviews"][0] == {"body": "review of bbbbbbb", "commit": {"oid": "bbbbbbb"}}
+    assert comments["inline"][0]["body"] == "inline\u2028comment at aaaaaaa"
     assert "pending" in output("pr_checks")
     assert json.loads(output("pr_checks"))[0]["bucket"] == "fail"
     assert json.loads(output("issue"))["number"] == 42
@@ -373,7 +387,7 @@ def test_missing_provider_executable_is_an_adapter_error(tmp_path, monkeypatch):
 def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     backend, session_id, tmp_path, monkeypatch,
 ):
-    from review_suite_core.patch_identity import interaction_diffs
+    from review_suite_core.patch_identity import interaction_diffs, interaction_prompt
 
     root, slot = tmp_path / "repo", tmp_path / "slot"
     _init_repo(root)
@@ -388,6 +402,12 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
         {"repo": str(root), "reviewed_base": old, "accepted_base": base, "accepted_head": head},
         {"reason": "shared_paths", "paths": ["shared.txt", "deleted.txt"]},
     )
+    prompt = interaction_prompt(
+        {"head": head, "base": base}, {"reason": "shared_paths"}, diffs,
+    )
+    assert f"Current head: {head[:7]}; base: {base[:7]}" in prompt
+    assert all(commit not in prompt for commit in (old, base, head))
+    assert all(f'"{commit[:7]}"' in prompt for commit in (old, base, head))
     original_run = subprocess.run
     calls = []
     codex_home = tmp_path / "codex-config"
@@ -456,7 +476,7 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     ]
     result = reviewer_runtime.run_reviewer_turn(
         slot_dir=slot, review_root=root, model=models[backend], reasoning_effort="low",
-        prompt="Inspect the scoped interaction.", base=base, commit_end=head,
+        prompt=prompt, base=base, commit_end=head,
         interaction_diffs=diffs, session_id=session_id,
     )
     assert result["submissions"] == {"file": findings}

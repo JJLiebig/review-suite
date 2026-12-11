@@ -12,7 +12,9 @@ from urllib.parse import urlsplit
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from review_suite_core.comments import add_round_comments, apply_confirm_verdicts, new_ledger
+from review_suite_core.comments import (
+    add_round_comments, apply_confirm_verdicts, display_commit_mentions, new_ledger, short_commit_ref,
+)
 from review_suite_core.patch_identity import git
 
 
@@ -100,7 +102,8 @@ def github_read(turn: Path, arguments: dict) -> str:
     ):
         raise ValueError("GitHub repository must be owner/repo.")
 
-    root = Path(json.loads((turn / "target.json").read_text(encoding="utf-8"))["root"])
+    target = json.loads((turn / "target.json").read_text(encoding="utf-8"))
+    root = Path(target["root"])
     repo_flag = ("--repo", repo) if repo else ()
     result = _gh(root, *GITHUB_READ_COMMANDS[operation], str(number), *repo_flag)
     output = _gh_output(result, checks=operation == "pr_checks")
@@ -115,7 +118,29 @@ def github_read(turn: Path, arguments: dict) -> str:
             f"repos/{identity['nameWithOwner']}/pulls/{number}/comments",
             "--jq", ".[] | {author: .user.login, body, path, line, original_line, url: .html_url}",
         ))
-        return json.dumps({**json.loads(output), "inline": [json.loads(line) for line in inline.split("\n") if line]})
+        output = json.dumps({**json.loads(output), "inline": [json.loads(line) for line in inline.split("\n") if line]})
+    if operation == "pr_diff":
+        # Preserve source lines and blob IDs in the actual patch.
+        return output
+    data = json.loads(output)
+    commits = [
+        target.get("base"), target.get("head"), target.get("previous_head"),
+        (target.get("base_interaction") or {}).get("old_base"),
+    ]
+    if operation == "pr_comments":
+        for review in data["reviews"]:
+            commit = review.get("commit")
+            if commit and commit.get("oid"):
+                commits.append(commit["oid"])
+                commit["oid"] = short_commit_ref(commit["oid"])
+        records = [*data["comments"], *data["reviews"], *data["inline"]]
+    else:
+        records = data if isinstance(data, list) else [data]
+    for record in records:
+        for field in ("body", "title", "name", "workflow"):
+            if isinstance(record.get(field), str):
+                record[field] = display_commit_mentions(record[field], *commits)
+    output = json.dumps(data, ensure_ascii=False)
     if operation == "pr_checks" and result.returncode == 8:
         return "Checks pending.\n" + output
     return output
@@ -231,7 +256,7 @@ def respond(turn: Path, request: dict) -> dict:
                 result = submit(turn, name, arguments["records"], confirmation)
             return {"content": [{"type": "text", "text": result}]}
         except (KeyError, ValueError) as exc:
-            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+            return {"isError": True, "content": [{"type": "text", "text": display_commit_mentions(str(exc))}]}
     raise ValueError("Method not found")
 
 

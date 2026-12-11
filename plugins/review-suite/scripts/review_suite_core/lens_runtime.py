@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .axi_output import emit_toon
+from .comments import display_commit_mentions, short_commit_ref
 from .codex_runtime import (
     use_unsafe_windows_wsl_fallback,
     validate_codex_runtime,
@@ -280,17 +281,18 @@ def codex_review_stdin_text(
     commit: str | None = None,
     commit_end: str | None = None,
 ) -> str | None:
-    review_prompt = prompt.strip()
     base_ref = str(base or "").strip()
     commit_ref = str(commit or "").strip()
     commit_end_ref = str(commit_end or "").strip()
+    review_prompt = display_commit_mentions(prompt.strip(), base_ref, commit_ref, commit_end_ref)
     if not review_prompt and not commit_end_ref:
         return None
     if commit_end_ref:
         if not base_ref or commit_ref:
             raise ValueError("commit-range review prompt requires base and commit_end")
         target = (
-            f"Review target: review commit range `{base_ref}..{commit_end_ref}`. "
+            f"Review target: review commit range `{short_commit_ref(base_ref, abbreviated=True)}"
+            f"..{short_commit_ref(commit_end_ref, abbreviated=True)}`. "
             "Use local git commands to inspect that bounded range; no inline diff is provided."
         )
     elif bool(base_ref) == bool(commit_ref):
@@ -299,12 +301,12 @@ def codex_review_stdin_text(
         )
     elif base_ref:
         target = (
-            f"Review target: compare the current checkout against base ref `{base_ref}`. "
+            f"Review target: compare the current checkout against base ref `{short_commit_ref(base_ref)}`. "
             "Use local git commands to inspect the diff; no inline diff is provided."
         )
     else:
         target = (
-            f"Review target: review the changes introduced by commit `{commit_ref}`. "
+            f"Review target: review the changes introduced by commit `{short_commit_ref(commit_ref, abbreviated=True)}`. "
             "Use local git commands to inspect the commit; no inline diff is provided."
         )
     message = f"You are running a focused code review. Do not modify files.\n{target}\n"

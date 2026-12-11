@@ -149,35 +149,39 @@ def test_build_local_review_request_keeps_terminal_contract_after_custom_block(
     assert "=== BEGIN DIFF ===" not in request.prompt
 
 
+@pytest.mark.parametrize("length", [12, 40])
 def test_build_local_review_request_linear_commit_range_uses_native_base(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    length: int,
 ) -> None:
+    base, head = "a" * 40, "b" * 40
     monkeypatch.setattr(
         review_suite_local,
         "validated_linear_review_range",
         lambda review_cwd, start, end, label: {
             "start": start,
             "end": end,
-            "resolved_start": "abc123-resolved",
-            "resolved_end": "def456-resolved",
-            "head": "def456-resolved",
+            "resolved_start": base,
+            "resolved_end": head,
+            "head": head,
         },
     )
 
     request = build_local_review_request(
         review_cwd=tmp_path,
         base="main",
-        commit_values=["abc123", "def456"],
+        commit_values=[base[:length], head[:length]],
         instruction_builder=build_base_instructions,
         custom_instructions=None,
     )
 
-    assert request.review_scope["base"] == "abc123"
-    assert request.review_scope["commit"] == "abc123"
-    assert request.review_scope["commit_end"] == "def456"
-    assert request.review_scope["reviewed_head"] == "def456-resolved"
-    assert "commit range `abc123..def456`" in request.prompt
+    assert request.review_scope["base"] == base[:length]
+    assert request.review_scope["commit"] == base[:length]
+    assert request.review_scope["commit_end"] == head[:length]
+    assert request.review_scope["reviewed_head"] == head
+    assert "commit range `aaaaaaa..bbbbbbb`" in request.prompt
+    assert base[:length] not in request.prompt and head[:length] not in request.prompt
     assert "=== BEGIN DIFF ===" not in request.prompt
 
 

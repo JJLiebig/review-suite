@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 from .claude_driver import has_claude_subscription, parse_claude_result
 from .claude_runtime import CLAUDE_AUTH_ENV, CLAUDE_REVIEW_SYSTEM_PROMPT
 from .codex_runtime import effective_execution_cwd, windows_wsl_codex_child_env
+from .comments import display_commit_mentions
 from .findings_tool import RESOLVE_RECORDS_DESCRIPTION
 from .lens_runtime import (
     TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS, _codex_command_prefix,
@@ -288,6 +289,12 @@ def run_reviewer_turn(
         Namespace(base=base, commit=commit, commit_end=commit_end), session_id, service_tier,
         allow_unsafe_windows_wsl_fallback, bool(interaction_diffs),
     )
+    delta = patch_delta or {}
+    prompt = display_commit_mentions(
+        prompt, base, commit, commit_end, head, snapshot_base,
+        delta.get("reviewed_base"), delta.get("reviewed_head"),
+        (snapshot.get("base_interaction") or {}).get("old_base"),
+    )
     if not session_id:
         prompt = "Read the applicable repository instructions, including AGENTS.md where present.\n\n" + prompt
         if backend != "codex":
@@ -300,6 +307,7 @@ def run_reviewer_turn(
             f"\n\nCall `{prefix}resolve` once with all verdicts. {RESOLVE_RECORDS_DESCRIPTION} "
             f"Use `{prefix}file` only for new regressions."
         )
+    prompt += "\nUse seven-character Git commit references in finding text."
     if backend == "codex" and not interaction_diffs and (base or commit or commit_end):
         prompt = codex_review_stdin_text(prompt=prompt, base=base, commit=commit, commit_end=commit_end)
     if patch is not None:

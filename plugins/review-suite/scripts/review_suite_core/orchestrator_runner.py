@@ -18,7 +18,7 @@ from review_suite_local import (
     round_needs_caller_grade,
 )
 
-from .comments import render_ledger_for_prompt
+from .comments import render_ledger_for_prompt, render_review_brief, short_commit_ref
 from .git_reads import git_read_scope, refresh_git_reads
 from .lens_runtime import DEFAULT_PROGRESS_INTERVAL_SECONDS
 from .orchestrator_state import (
@@ -139,13 +139,13 @@ def _review_scope(state: dict[str, Any], cwd: Path) -> dict[str, object]:
         "base": base,
         "merge_base": merge_base_head,
         "reviewed_head": live_head if live_head is not None else _identity_text(state, "head"),
-        "target_label": f"base `{base}`",
+        "target_label": f"base `{short_commit_ref(base)}`",
     }
 
 
 def _review_instructions(state: dict[str, Any]) -> str | None:
     parts: list[str] = []
-    review_brief = str(state.get("review_brief") or "").strip()
+    review_brief = render_review_brief(state).strip()
     if review_brief:
         parts.append(
             "Use the frozen review brief below to interpret intended behavior and "
@@ -397,7 +397,7 @@ def _run_profile_review_once(
     custom_instructions = _review_instructions(state)
     review_prompt = {}
     if _step_kind(step) == "deslop":
-        review_prompt["review_prompt"] = build_deslop_prompt(base=str(scope["base"]))
+        review_prompt["review_prompt"] = build_deslop_prompt(base=short_commit_ref(str(scope["base"])))
     step_position, step_total = _review_step_position(state, step_index)
     running_base_state = state
 

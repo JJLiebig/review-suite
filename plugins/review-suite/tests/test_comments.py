@@ -240,3 +240,25 @@ def test_display_commit_mentions_keeps_non_commit_checksums_and_urls_intact():
     assert comments.display_commit_mentions(text, base, head) == (
         f"Compare aaaaaaa..bbbbbbb and aaaaaaa...bbbbbbb. Expected sha: {checksum}. See {url}."
     )
+
+
+def test_reviewer_prompt_ledger_and_brief_abbreviate_commits_without_changing_records():
+    from review_suite_core.orchestrator_runner import _review_instructions
+
+    ledger = comments.new_ledger()
+    file(ledger, "P2")
+    ledger["items"][0]["text"] = f"Failure at {HEAD}"
+    reply(ledger, [[1, "fixed", FIX, f"Compare {HEAD}..{FIX}"]])
+    base = "d" * 40
+    brief = f"Inspect {HEAD} and {base} and commit {FIX}."
+    state = {"identity": {"head": HEAD, "merge_base": base}, "review_brief": brief, "comments": ledger}
+    prompt = _review_instructions(state)
+    assert f"Failure at {HEAD[:7]}" in prompt
+    assert f"Compare {HEAD[:7]}..{FIX[:7]}" in prompt
+    displayed_brief = f"Inspect {HEAD[:7]} and {base[:7]} and commit {FIX[:7]}."
+    assert displayed_brief in prompt
+    assert comments.render_review_brief(state) == displayed_brief
+    assert HEAD not in prompt and FIX not in prompt and base not in prompt
+    assert state["review_brief"] == brief
+    assert ledger["items"][0]["reviewed_head"] == HEAD
+    assert ledger["items"][0]["thread"][-1]["sha"] == FIX
