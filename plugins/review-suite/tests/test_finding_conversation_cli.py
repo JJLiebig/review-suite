@@ -1,7 +1,6 @@
 import json
 import os
 import re
-import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -9,13 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from cli_commands import assert_grade_command, command_args
 from test_review_orchestrator_cli import _git, _commit_file, _init_repo
 import review as launcher
 import review_orchestrator as review
 import review_suite_runtime_bootstrap
 import review_suite_arena
 import review_suite_local
-from review_suite_core import orchestrator_runner, review_branch_status, reviewer_runtime
+from review_suite_core import format_command, orchestrator_runner, review_branch_status, reviewer_runtime
 from review_suite_core.orchestrator_store import load_cycle_by_public_id
 from review_suite_local import write_round
 
@@ -31,7 +31,7 @@ FINDING = {
 
 @pytest.fixture
 def flow(monkeypatch, tmp_path, capsys):
-    repo = tmp_path / "repo"
+    repo = tmp_path / "review repo"
     _init_repo(repo)
     _commit_file(repo, "base.txt", "base", "base")
     _git(repo, "switch", "-c", "change")
@@ -183,10 +183,10 @@ def flow(monkeypatch, tmp_path, capsys):
             assert review.main() == 0
             return capsys.readouterr().out
 
-    def run_command(command):
-        _, _, *args = shlex.split(command)
+    def run_command(command, **values):
+        _, _, *args = command_args(command)
         with monkeypatch.context() as patch:
-            patch.setattr(sys, "argv", ["review.py", *args])
+            patch.setattr(sys, "argv", ["review.py", *(values.get(arg, arg) for arg in args)])
             assert launcher.main() == 0
         return capsys.readouterr().out
 
@@ -220,6 +220,11 @@ def flow(monkeypatch, tmp_path, capsys):
     }
 
 
+def branch_start_command(flow):
+    value = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
+    return json.loads(value) if value.startswith('"') else value
+
+
 def assert_branch_status(flow, by_id, *fields):
     branch = json.loads(flow["branch_status"]())
     keys = ("status", "next_action", "done", "comments", *fields)
@@ -244,6 +249,7 @@ def test_bare_id_runs_clean_base_deslop_and_signoff_in_one_call(flow, monkeypatc
 
 
 @pytest.mark.orchestrator_cli
+@pytest.mark.windows_cli
 @pytest.mark.parametrize("has_findings", [False, True])
 def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_findings, monkeypatch):
     mirrored = []
@@ -255,7 +261,7 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
 
     monkeypatch.setattr(review.pr_comment, "sync_pr_comment", sync_pr_comment)
     flow["responses"].extend([[[FINDING] if has_findings else [], []], [[]], [[]]])
-    start_command = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
+    start_command = branch_start_command(flow)
     assert "--id" not in start_command
     run_command = flow["run_command"]
     output = run_command(start_command)
@@ -272,7 +278,7 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
         assert mirrored == [public_id]
         flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "withdraw"]]}
         payload = '[[1,"rejected","Outside deployment"]]'
-        output = run_command(reply_command.replace("JSON_ARRAY", shlex.quote(payload)))
+        output = run_command(reply_command, JSON_ARRAY=payload)
 
     _, command = output.splitlines()
     assert "--github" not in output
@@ -285,7 +291,7 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
     live = json.loads(flow["branch_status"]())
     assert live["next_action"] == "validation"
     assert live["done"] is before["done"] is False
-    output = run_command(command.replace("FULL_SUITE_STATUS", "passed").replace("CI_STATUS", "passed"))
+    output = run_command(command, FULL_SUITE_STATUS="passed", CI_STATUS="passed")
     head = _git(flow["repo"], "rev-parse", "HEAD")
     assert output == f"done: accepted {head[:7]}\n"
     after = json.loads(run_command(status_command))
@@ -308,7 +314,7 @@ def test_completed_cycles_prioritize_live_acceptance_and_allow_a_fresh_start(flo
     second_head = _commit_file(repo, "app.txt", "second patch", "second")
     args = [sys.executable, "review.py", "--cd", str(repo), "--base", "main", "--mode", "fast", "--no-arena", "--skip-deslop"]
     run = flow["run_command"]
-    assert run(shlex.join([*args, "--id", "rvw_secondreview"])) == f"done: accepted {second_head[:7]}\n"
+    assert run(format_command([*args, "--id", "rvw_secondreview"])) == f"done: accepted {second_head[:7]}\n"
 
     _git(repo, "reset", "--hard", first_head)
     status = json.loads(flow["branch_status"]())
@@ -324,7 +330,7 @@ def test_completed_cycles_prioritize_live_acceptance_and_allow_a_fresh_start(flo
     assert "before continuing this review" in text_status
     assert "  cmd:" not in text_status
     _git(repo, "restore", "app.txt")
-    assert run(shlex.join(args)) == f"done: accepted {latest_head[:7]}\n"
+    assert run(format_command(args)) == f"done: accepted {latest_head[:7]}\n"
 
 
 def test_deep_review_finishes_with_validation_reply(flow):
@@ -749,14 +755,15 @@ def test_check_only_reply_binds_validation_after_amending_an_accepted_commit(flo
 
 
 @pytest.mark.orchestrator_cli
+@pytest.mark.windows_cli
 def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
     flow["arena"]["enabled"] = True
     flow["responses"].append([[FINDING], []])
-    start_command = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
+    start_command = branch_start_command(flow)
     inspect, note, grade, resume = flow["run_command"](start_command).splitlines()
     public_id = re.search(r"--id (rvw_[a-z0-9]+) --show-findings$", inspect)[1]
     assert "Grade the arena round" in note
-    assert "review_suite_arena.py grade" in grade
+    assert_grade_command(grade)
     assert resume.endswith(f"--id {public_id}")
     state_dir = flow["state_dir"]
     state = load_cycle_by_public_id(state_dir, public_id)

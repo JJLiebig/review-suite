@@ -18,6 +18,7 @@ SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from cli_commands import assert_grade_command
 import review_orchestrator as review
 import review_suite_arena
 import review_suite_local
@@ -966,7 +967,7 @@ def test_decision_action_surfaces_arena_grade_command(tmp_path: Path) -> None:
     action = review._action_payload(state, state_dir=state_dir)
 
     assert action is not None
-    assert "review_suite_arena.py grade" in str(action["cmd"])
+    assert_grade_command(action["cmd"])
     assert "--round-id arena-round-1" in str(action["cmd"])
     assert "--task-id feature/arena" in str(action["cmd"])
     assert "--rating-pool-id arena-deep-gpt-5.6-v1" in str(action["cmd"])
