@@ -227,8 +227,9 @@ def branch_start_command(flow):
 
 def assert_finding(output, finding_id, finding):
     line = next(line for line in output.splitlines() if line.startswith(f"#{finding_id} "))
-    assert finding["severity"] in line
-    assert f"{finding['path']}:{finding['line']}" in line
+    location = f"{finding['path']}:{finding['line']}"
+    for field in (finding["severity"], location):
+        assert re.search(rf"(?<!\S){re.escape(field)}\b", line)
     assert finding["text"] in line
 
 
