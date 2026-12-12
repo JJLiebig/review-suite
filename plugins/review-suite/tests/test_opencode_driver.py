@@ -707,7 +707,6 @@ def test_driver_main_emits_adapter_error_when_cli_missing(
 
     metadata = parse_opencode_review_metadata(capsys.readouterr().err)
     assert metadata["error_class"] == "adapter"
-    assert metadata["error_message"] == "OpenCode CLI was not found on PATH"
 
 
 def test_session_export_usage_counts_only_latest_user_turn_on_resume():

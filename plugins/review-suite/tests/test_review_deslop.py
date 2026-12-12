@@ -243,7 +243,7 @@ def test_standalone_emits_receipt_and_static_finding_records(monkeypatch, tmp_pa
     assert calls[0]["commit_end"] == "HEAD"
     assert brief in calls[0]["prompt"]
     assert output[0]["conformance"] == "MATERIALLY_DRIFTED"
-    assert output[0]["findings"] == [drift, {
-        "severity": "P2", "path": "app.py", "line": 2,
-        "text": "unused variable. Remove the unused variable or mark it intentionally unused.",
-    }]
+    recorded, cleanup = output[0]["findings"]
+    assert recorded == drift
+    assert (cleanup["severity"], cleanup["path"], cleanup["line"]) == ("P2", "app.py", 2)
+    assert "unused variable" in cleanup["text"]

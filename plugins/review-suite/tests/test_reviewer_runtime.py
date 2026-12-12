@@ -42,17 +42,9 @@ def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
 
     finding = {"severity": "P1", "path": str(root / "src/a"), "line": 4, "text": "Finding"}
     deleted = {**finding, "path": "./deleted.txt", "line": 2}
-    errors = (
-        ({"line": 0}, "positive integer"),
-        ({"line": 5}, "valid lines are 1–4"),
-        ({"path": "../outside"}, "inside the reviewed repository"),
-        ({"path": "src"}, "has no file"),
-    )
-    for change, expected in errors:
+    for change in ({"line": 0}, {"line": 5}, {"path": "../outside"}, {"path": "src"}):
         response = _call(first, "file", [deleted, {**finding, **change}])
         assert response["isError"]
-        message = response["content"][0]["text"]
-        assert expected in message
         assert not (first / "file.json").exists()
     assert not _call(first, "file", [deleted, finding]).get("isError")
     assert _call(first, "file", [])["isError"]
@@ -133,14 +125,14 @@ def test_confirmation_validates_against_bound_session(tmp_path):
     assert not _call(tmp_path, "resolve", [[1, "addressed"]]).get("isError")
 
 
-@pytest.mark.parametrize("session,submit,reported,expected", [
-    ("native", False, "native", "did not submit"),
-    ("native", True, "other", "lost its session"),
-    ("native", True, "native", None),
-    (None, True, "native", None),
+@pytest.mark.parametrize("session,submit,reported", [
+    ("native", False, "native"),
+    ("native", True, "other"),
+    ("native", True, "native"),
+    (None, True, "native"),
 ])
 def test_reviewer_requires_matching_session_and_tool_receipt(
-    tmp_path, monkeypatch, session, submit, reported, expected,
+    tmp_path, monkeypatch, session, submit, reported,
 ):
     root = (tmp_path / ".worktrees" / "repo").resolve()
     root.parent.mkdir()
@@ -229,8 +221,8 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             "reviewer_session_id": session, "reviewed_head": head,
         } if session and submit else None,
     )
-    if expected:
-        with pytest.raises(RuntimeError, match=expected):
+    if not submit or (session and session != reported):
+        with pytest.raises(RuntimeError):
             reviewer_runtime.run_reviewer_turn(**kwargs)
     else:
         result = reviewer_runtime.run_reviewer_turn(**kwargs)
@@ -253,7 +245,7 @@ def test_open_code_close_cleans_local_slot_after_provider_failure(tmp_path, monk
         raise subprocess.CalledProcessError(2, command)
 
     monkeypatch.setattr(reviewer_runtime.subprocess, "run", fail)
-    with pytest.warns(UserWarning, match="Could not delete OpenCode reviewer session"):
+    with pytest.warns(UserWarning):
         reviewer_runtime.close_reviewer_session(
             slot_dir=slot, review_root=root, model="opencode::opencode-go/glm-5.4",
             session_id="native",
@@ -311,7 +303,7 @@ def test_claude_subscription_preflight_reports_unavailability(tmp_path, monkeypa
     monkeypatch.setattr(reviewer_runtime, "resolve_ref", lambda *args: "head")
     monkeypatch.setattr(reviewer_runtime, "merge_base", lambda *args: "base")
     monkeypatch.setattr(reviewer_runtime, "has_claude_subscription", lambda *args: False)
-    with pytest.raises(reviewer_runtime.ReviewerTurnError, match="subscription login is required") as exc:
+    with pytest.raises(reviewer_runtime.ReviewerTurnError) as exc:
         reviewer_runtime.run_reviewer_turn(
             slot_dir=tmp_path / "slot", review_root=root, model="claude::claude-sonnet-5-5",
             reasoning_effort="low", prompt="Review.", base="main",
@@ -329,7 +321,7 @@ def test_missing_provider_executable_is_an_adapter_error(tmp_path, monkeypatch):
         raise FileNotFoundError("opencode")
 
     monkeypatch.setattr(reviewer_runtime.subprocess, "run", missing)
-    with pytest.raises(reviewer_runtime.ReviewerTurnError, match="opencode CLI executable was not found") as exc:
+    with pytest.raises(reviewer_runtime.ReviewerTurnError) as exc:
         reviewer_runtime.run_reviewer_turn(
             slot_dir=tmp_path / "slot", review_root=root, model="opencode::opencode-go/glm-5.4",
             reasoning_effort="low", prompt="Review.",

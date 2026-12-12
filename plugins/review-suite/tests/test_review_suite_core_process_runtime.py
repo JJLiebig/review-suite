@@ -83,12 +83,13 @@ def test_wait_for_captured_child_process_keeps_child_stderr_captured(
         stdout_suffix=".txt",
         stderr_suffix=".txt",
     )
+    start, heartbeat = "starting", "running"
     try:
         result = wait_for_captured_child_process(
             process=child.process,
             started_monotonic=child.started_monotonic,
-            start_line="[parent] waiting for child",
-            heartbeat_line=lambda elapsed: f"OK {max(1, elapsed // 60)}m: child",
+            start_line=start,
+            heartbeat_line=lambda elapsed: heartbeat,
             timeout_line=lambda elapsed: f"child timed out after {elapsed}s",
             progress_interval_seconds=0,
             timeout_seconds=0,
@@ -99,8 +100,7 @@ def test_wait_for_captured_child_process_keeps_child_stderr_captured(
         assert result.returncode == 0
         assert "child stdout" in child.stdout_path.read_text(encoding="utf-8")
         assert "child stderr" in child.stderr_path.read_text(encoding="utf-8")
-        assert "[parent] waiting for child" in captured.err
-        assert "OK 1m: child" in captured.err
+        assert start in captured.err and heartbeat in captured.err
         assert "child stderr" not in captured.err
     finally:
         child.stdout_path.unlink(missing_ok=True)

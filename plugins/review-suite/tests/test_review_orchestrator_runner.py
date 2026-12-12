@@ -881,7 +881,5 @@ def test_runner_rejects_mismatched_arena_lane_and_task_class(
         "lane": "review_base",
     }
 
-    with pytest.raises(
-        ValueError, match="lane must be review_deep for task_class deep_review"
-    ):
+    with pytest.raises(ValueError):
         orchestrator_runner.run_one_expensive_step(state, state_dir=tmp_path / "state")

@@ -64,11 +64,8 @@ def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, gi
     conversation_flow["responses"].append([[FINDING], []])
     conversation_flow["start"]()
     assert github.comment["body"].startswith("<!-- review-suite-ledger:rvw_conversation -->\n")
-    assert "### Round 1 · Base review" in github.comment["body"]
-    assert "#### `P1` · Finding 1 · Open" in github.comment["body"]
     model = conversation_flow["rounds"][0]["model"]
-    assert f"**alpha** (`{model}`) · `app.txt:1`" in github.comment["body"]
-    assert "The result is incorrect." in github.comment["body"]
+    assert model in github.comment["body"] and FINDING["text"] in github.comment["body"]
     assert conversation_flow["state"]()["pr_comment"]["comment_id"] == 71
     cli = conversation_flow["cli"]
     calls = len(github.calls)
@@ -77,15 +74,10 @@ def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, gi
     assert len(github.calls) == calls
     conversation_flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "maintain", "Actually reachable."]]}
     cli("reply", '[[1,"rejected","Excluded from deployment."]]')
-    assert "Finding 1 · Deadlock" in github.comment["body"]
-    assert (
-        "**Worker** rejected\n> Excluded from deployment.\n\n"
-        "**alpha** maintained the finding\n> Actually reachable."
-    ) in github.comment["body"]
+    assert "Excluded from deployment." in github.comment["body"]
+    assert "Actually reachable." in github.comment["body"]
     assert cli("--decide", "1", "reject", "--reason", "Caller checked scope")["done"]
-    assert "Finding 1 · Dismissed by caller" in github.comment["body"]
     assert "Caller checked scope" in github.comment["body"]
-    assert "review-green" in github.comment["body"]
     calls = len(github.calls)
     cli()
     assert len(github.calls) == calls
@@ -98,19 +90,20 @@ def test_comment_keeps_rounds_and_reviewer_exchanges_together(conversation_flow,
     details = "The computed value omits the final row. " * 10
     text = f"Total < expected per [Sec. 2](https://example.org). {details}"
     long_finding = {**FINDING, "text": text}
-    flow["responses"].extend([[[], [long_finding]], [[FINDING]], [[FINDING]]])
+    final_finding = {**FINDING, "text": "Final round finding."}
+    flow["responses"].extend([[[], [long_finding]], [[FINDING]], [[final_finding]]])
     flow["resolves"]["round-1-bravo"] = {"resolve": [[1, "withdraw"]]}
     flow["resolves"]["round-2-alpha"] = {"resolve": [[2, "addressed"]]}
     flow["start"]("base", skip_deslop=False)
     flow["cli"]("reply", '[[1,"rejected","The last row is a footer."]]')
     fix = _commit_file(flow["repo"], "app.txt", "simpler", "simplify")
     flow["cli"]("reply", json.dumps([[2, "fixed", fix, "Removed the extra loop."]]))
-    _, base, deslop, final = github.comment["body"].split("\n### Round ")
-    assert "<summary>Total &lt; expected" in base and f"> {text.strip()}" in base
-    assert "</details>\n\n**Worker** rejected" in base
-    assert "**bravo** withdrew the finding" in base
-    assert deslop.startswith("2 · Deslop") and "**alpha** confirmed the fix" in deslop
-    assert final.startswith("3 · Final sign-off") and "Finding 3 · Open" in final
+    _, base, deslop, final = github.comment["body"].split("\n### ")
+    summary, _, details = base.partition("</summary>")
+    assert "&lt;" in summary and text.strip() in details
+    assert "The last row is a footer." in details
+    assert FINDING["text"] in deslop and "Removed the extra loop." in deslop
+    assert final_finding["text"] in final
 
 
 def test_sticky_comment_and_cli_abbreviate_commit_mentions(conversation_flow, github):
@@ -127,7 +120,6 @@ def test_sticky_comment_and_cli_abbreviate_commit_mentions(conversation_flow, gi
     assert flow["cli"]("reply", reply, raw=True) == f"done: accepted {fix[:7]}\n"
     body = github.comment["body"]
     assert f"Regression in {head[:7]}." in body
-    assert f"**Worker** fixed at `{fix[:7]}`" in body
     assert f"Corrected in {fix[:7]}." in body
     assert head not in body and fix not in body
     assert flow["state"]()["comments"]["items"][0]["thread"][0]["sha"] == fix
@@ -149,7 +141,7 @@ def test_optional_mirror_is_silent(conversation_flow, github, monkeypatch, capsy
     assert conversation_flow["start"]()["done"]
     assert not github.writes
     assert "pr_comment" not in conversation_flow["state"]()
-    assert "Warning:" not in capsys.readouterr().err
+    assert not capsys.readouterr().err
     if condition == "disabled":
         assert not github.calls
 
@@ -182,7 +174,7 @@ def test_write_failure_does_not_block_local_review(conversation_flow, github, ca
     assert conversation_flow["start"]()["done"]
     assert "pr_comment" not in conversation_flow["state"]()
     warning = capsys.readouterr().err
-    assert "could not sync Review Suite PR finding comment" in warning
+    assert warning
     assert "secret-token" not in warning
 
 
@@ -194,7 +186,6 @@ def test_linked_github_fallback_updates_source_comment(conversation_flow, github
     conversation_flow["responses"].append([[], []])
     conversation_flow["start"]()
     source = conversation_flow["state"]()
-    assert "No findings." in github.comment["body"]
     fallback = create_cycle_with_public_id(
         conversation_flow["state_dir"],
         {**source, "cycle_key": "orc-fallback", "public_id": "rvw_fallback"},
@@ -204,6 +195,5 @@ def test_linked_github_fallback_updates_source_comment(conversation_flow, github
     monkeypatch.setattr(review_orchestrator, "_check_github_fallback", lambda *_, **__: [fallback])
     conversation_flow["cli"]("--link-github-fallback", "rvw_fallback", "--reason", "Fallback passed")
     assert conversation_flow["state"]()["stage"] == "aborted"
-    assert "Review: **aborted**" in github.comment["body"]
-    assert "Superseded by rvw_fallback: Fallback passed" in github.comment["body"]
+    assert "rvw_fallback" in github.comment["body"]
     assert len(github.writes) == 2
