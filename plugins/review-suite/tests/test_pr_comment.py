@@ -79,8 +79,8 @@ def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, gi
     cli("reply", '[[1,"rejected","Excluded from deployment."]]')
     assert "Finding 1 · Deadlock" in github.comment["body"]
     assert (
-        "> **Worker** rejected<br>\n> Excluded from deployment.\n>\n"
-        "> **alpha** maintained the finding<br>\n> Actually reachable."
+        "**Worker** rejected\n> Excluded from deployment.\n\n"
+        "**alpha** maintained the finding\n> Actually reachable."
     ) in github.comment["body"]
     assert cli("--decide", "1", "reject", "--reason", "Caller checked scope")["done"]
     assert "Finding 1 · Dismissed by caller" in github.comment["body"]
@@ -96,7 +96,8 @@ def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, gi
 def test_comment_keeps_rounds_and_reviewer_exchanges_together(conversation_flow, github):
     flow = conversation_flow
     details = "The computed value omits the final row. " * 10
-    long_finding = {**FINDING, "text": f"Total is too low. {details}"}
+    text = f"Total < expected per [Sec. 2](https://example.org). {details}"
+    long_finding = {**FINDING, "text": text}
     flow["responses"].extend([[[], [long_finding]], [[FINDING]], [[FINDING]]])
     flow["resolves"]["round-1-bravo"] = {"resolve": [[1, "withdraw"]]}
     flow["resolves"]["round-2-alpha"] = {"resolve": [[2, "addressed"]]}
@@ -105,10 +106,10 @@ def test_comment_keeps_rounds_and_reviewer_exchanges_together(conversation_flow,
     fix = _commit_file(flow["repo"], "app.txt", "simpler", "simplify")
     flow["cli"]("reply", json.dumps([[2, "fixed", fix, "Removed the extra loop."]]))
     _, base, deslop, final = github.comment["body"].split("\n### Round ")
-    assert "Total is too low.\n\n<details>" in base and details.strip() in base
-    assert "</details>\n\n> **Worker** rejected" in base
-    assert "> **bravo** withdrew the finding" in base
-    assert deslop.startswith("2 · Deslop") and "> **alpha** confirmed the fix" in deslop
+    assert "<summary>Total &lt; expected" in base and f"> {text.strip()}" in base
+    assert "</details>\n\n**Worker** rejected" in base
+    assert "**bravo** withdrew the finding" in base
+    assert deslop.startswith("2 · Deslop") and "**alpha** confirmed the fix" in deslop
     assert final.startswith("3 · Final sign-off") and "Finding 3 · Open" in final
 
 

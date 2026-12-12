@@ -3,9 +3,11 @@
 from collections import Counter
 from copy import deepcopy
 from datetime import UTC, datetime
+from html import escape
 from os.path import normcase
 from posixpath import normpath
 import re
+from textwrap import shorten
 from typing import Any
 
 Ledger = dict[str, Any]
@@ -335,6 +337,11 @@ def render_ledger_for_prompt(ledger: Ledger) -> str:
     )
 
 
+def _quote(text: str) -> str:
+    # A quote ends even an unclosed code fence before the next speaker or finding.
+    return "\n".join(f"> {part}" for part in text.splitlines())
+
+
 def _markdown_event(item: Comment, event: dict) -> str:
     actor = event["actor"].removeprefix("reviewer:")
     action = {
@@ -348,10 +355,9 @@ def _markdown_event(item: Comment, event: dict) -> str:
         action += f" at `{event['sha'][:7]}`"
     if actor in {"worker", "caller"}:
         actor = actor.capitalize()
-    line = f"> **{actor}** {action}"
+    line = f"**{actor}** {action}"
     if event.get("text"):
-        text = _display_finding_text(item, event["text"])
-        line += "<br>\n" + "\n".join(f"> {part}" for part in text.splitlines())
+        line += "\n" + _quote(_display_finding_text(item, event["text"]))
     return line
 
 
@@ -365,14 +371,14 @@ def render_finding_markdown(item: Comment, model: str | None) -> str:
     if model:
         reviewer += f" (`{model}`)"
     text = _display_finding_text(item, item["text"])
-    summary, _, rest = text.partition(". ")
-    if len(text) > 300 and rest and "\n" not in text and summary.count("`") % 2 == 0:
-        text = f"{summary}.\n\n<details>\n<summary>Details</summary>\n\n{rest}\n\n</details>"
-    parts = [
+    body = _quote(text)
+    if len(text) > 300:
+        first = re.split(r"(?<=[.!?])\s+(?=[A-Z])", text, maxsplit=1)[0]
+        preview = shorten(first, width=160, placeholder="…")
+        body = f"<details>\n<summary>{escape(preview)}</summary>\n\n{body}\n\n</details>"
+    return "\n\n".join([
         f"#### `{item['severity']}` · Finding {item['id']} · {status}",
         f"{reviewer} · `{item['path']}:{item['line']}`",
-        text,
-    ]
-    if item["thread"]:
-        parts.append("\n>\n".join(_markdown_event(item, event) for event in item["thread"]))
-    return "\n\n".join(parts)
+        body,
+        *(_markdown_event(item, event) for event in item["thread"]),
+    ])

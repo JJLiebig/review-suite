@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from review_suite_core import comments
+from review_suite_core import comments, pr_comment
 
 
 ROUND = "round-1"
@@ -223,14 +223,17 @@ def test_rejection_after_maintained_fix_deadlocks_without_another_reviewer_turn(
 def test_markdown_keeps_multiline_finding_and_reply_inside_their_items():
     ledger = comments.new_ledger()
     comments.add_round_comments(
-        ledger, [{"severity": "P1", "path": "a", "line": 1, "text": "Output:\n```\nexample\n```"}],
+        ledger, [{"severity": "P1", "path": "a", "line": 1, "text": "Output:\n```\nexample"}],
         round_id=ROUND, step="base-review", reviewer_slot="alpha",
         reviewer_session_id="session-a", reviewed_head=HEAD,
     )
-    reply(ledger, [[1, "fixed", FIX, "Fixed:\n```\ncorrected\n```"]])
-    markdown = comments.render_finding_markdown(ledger["items"][0], None)
-    assert "**alpha** · `a:1`\n\nOutput:\n```\nexample\n```\n" in markdown
-    assert "> Fixed:\n> ```\n> corrected\n> ```" in markdown
+    file(ledger, "P0")
+    reply(ledger, [[1, "fixed", FIX, "Fixed:\n```\ncorrected"], [2, "rejected", "unrelated"]])
+    markdown = pr_comment.render({
+        "public_id": "rvw_test", "stage": "ready", "comments": ledger, "rounds": [{"round_id": ROUND}],
+    })
+    assert "**alpha** · `a:1`\n\n> Output:\n> ```\n> example\n\n**Worker**" in markdown
+    assert "> Fixed:\n> ```\n> corrected\n\n#### `P0` · Finding 2" in markdown
 
 
 def test_display_commit_mentions_keeps_non_commit_checksums_and_urls_intact():
