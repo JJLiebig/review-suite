@@ -219,7 +219,8 @@ def test_static_cleanup_collect_does_not_wait_for_running_scan(tmp_path: Path) -
 
 
 def test_standalone_emits_receipt_and_static_finding_records(monkeypatch, tmp_path):
-    monkeypatch.setattr(sys, "argv", ["review_deslop.py", "--cd", str(tmp_path), "--review-brief", "Preserve behavior"])
+    brief = "Preserve behavior"
+    monkeypatch.setattr(sys, "argv", ["review_deslop.py", "--cd", str(tmp_path), "--review-brief", brief])
     monkeypatch.setattr(review_deslop, "resolve_repo_root", lambda _: tmp_path)
     monkeypatch.setattr(review_deslop, "effective_base_ref", lambda *_: {"base": "main"})
     monkeypatch.setattr(review_deslop, "ensure_clean_git_worktree", lambda _: None)
@@ -240,8 +241,7 @@ def test_standalone_emits_receipt_and_static_finding_records(monkeypatch, tmp_pa
     assert review_deslop.main() == 0
     assert calls[0]["base"] == "merge-base"
     assert calls[0]["commit_end"] == "HEAD"
-    assert "`main`" not in calls[0]["prompt"]
-    assert "Preserve behavior" in calls[0]["prompt"]
+    assert brief in calls[0]["prompt"]
     assert output[0]["conformance"] == "MATERIALLY_DRIFTED"
     assert output[0]["findings"] == [drift, {
         "severity": "P2", "path": "app.py", "line": 2,

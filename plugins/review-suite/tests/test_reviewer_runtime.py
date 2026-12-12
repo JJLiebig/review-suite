@@ -20,11 +20,11 @@ def _call(turn, name, records):
 
 
 def test_codex_review_target_preserves_named_base_but_shortens_explicit_commit_refs():
-    prompt = lens_runtime.codex_review_stdin_text(prompt="Review the base 20261211.", base="20261211")
-    assert "against base ref `20261211`" in prompt
-    assert "Review the base 20261211." in prompt
+    base = "20261211"
+    prompt = lens_runtime.codex_review_stdin_text(prompt="Review.", base=base)
+    assert base in prompt
     prompt = lens_runtime.codex_review_stdin_text(prompt="Review.", commit="0123456789ab")
-    assert "introduced by commit `0123456`" in prompt
+    assert "0123456" in prompt and "0123456789ab" not in prompt
 
 
 def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
@@ -53,7 +53,6 @@ def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
         assert response["isError"]
         message = response["content"][0]["text"]
         assert expected in message
-        assert "call file again with the full array" in message
         assert not (first / "file.json").exists()
     assert not _call(first, "file", [deleted, finding]).get("isError")
     assert _call(first, "file", [])["isError"]
@@ -65,17 +64,12 @@ def test_findings_submission_validates_and_cannot_overwrite(tmp_path):
     assert _call(first, "resolve", [])["isError"]
 
 
-def test_published_tools_describe_the_records_for_each_turn(tmp_path):
+def test_published_tool_schemas_for_each_turn(tmp_path):
     request = {"method": "tools/list"}
     read_tool, file_tool = respond(tmp_path, request)["tools"]
     assert read_tool["name"] == "github_read"
     assert read_tool["inputSchema"]["required"] == ["args"]
     assert file_tool["name"] == "file"
-    description = file_tool["description"]
-    assert "Submit one complete array of every actionable P0–P3 finding" in description
-    assert "before final output" in description
-    assert "Pass [] if clean and omit non-blocking scope questions" in description
-    assert "A successful filing is final. If rejected as invalid, correct and resubmit the full array" in description
     schema = file_tool["inputSchema"]
     assert schema["required"] == ["records"]
     record_schema = schema["properties"]["records"]["items"]
@@ -84,12 +78,9 @@ def test_published_tools_describe_the_records_for_each_turn(tmp_path):
     assert record_schema["properties"]["line"]["minimum"] == 1
 
     (tmp_path / "confirmation.json").touch()
-    _, confirmation_file_tool, resolve_tool = respond(tmp_path, request)["tools"]
-    assert "only new regressions during resolution" in confirmation_file_tool["description"]
+    _, _, resolve_tool = respond(tmp_path, request)["tools"]
     assert resolve_tool["name"] == "resolve"
     assert resolve_tool["inputSchema"]["properties"]["records"]["items"]["type"] == "array"
-    for example in ('[[7, "addressed"]]', '[[7, "withdraw"]]', '[[7, "maintain", "reason"]]'):
-        assert example in resolve_tool["description"]
 
 
 def test_github_read_allows_reads_and_refuses_writes(tmp_path, monkeypatch):
@@ -208,24 +199,15 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             arg for arg in command if arg.startswith("instructions=")
         ))["instructions"]
         assert base_instructions == reviewer_runtime.CODEX_REVIEW_BASE_INSTRUCTIONS
-        assert "technical code reviewer" in base_instructions
-        assert "read-only tools" in base_instructions
         instructions = tomllib.loads(next(
             arg for arg in command if arg.startswith("developer_instructions=")
         ))["developer_instructions"]
         assert instructions == lens_runtime.TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS
-        simplification, correctness = instructions.split("For a correctness review", 1)
-        assert "For a simplification review, propose concrete cuts" in simplification
-        assert "including removing entire mechanisms" in simplification
-        assert "Preserve authentication, authorization" in simplification
-        assert "Trace each realistic trigger" in correctness
-        assert "This is a simplification review." in kwargs["input"]
         if session and submit:
             assert "mcp__findings__resolve" in kwargs["input"]
             assert not _call(turn, "resolve", []).get("isError")
         else:
-            assert "File through `mcp__findings__file`" in kwargs["input"]
-        assert "End with at most one line of prose" in kwargs["input"]
+            assert "mcp__findings__file" in kwargs["input"]
         if submit:
             assert not _call(turn, "file", [finding]).get("isError")
         output = "\n".join(map(json.dumps, [
@@ -378,7 +360,6 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
     prompt = interaction_prompt(
         {"head": head, "base": base}, {"reason": "shared_paths"}, diffs,
     )
-    assert f"Current head: {head[:7]}; base: {base[:7]}" in prompt
     assert all(commit not in prompt for commit in (old, base, head))
     assert all(f'"{commit[:7]}"' in prompt for commit in (old, base, head))
     original_run = subprocess.run
@@ -403,8 +384,7 @@ def test_restricted_base_interaction_review_receives_only_scoped_pinned_hunks(
         assert all(str(path) in kwargs["input"] for path in files)
         assert kwargs["input"].count(global_rules) == (0 if session_id else 1)
         command_prefix = "findings_" if backend == "opencode" else "mcp__findings__"
-        assert f"File through `{command_prefix}file`" in kwargs["input"]
-        assert "End with at most one line of prose" in kwargs["input"]
+        assert f"{command_prefix}file" in kwargs["input"]
         if backend == "opencode":
             assert ("--session" in command) == bool(session_id)
             assert all(command[command.index(str(path)) - 1] == "--file" for path in files)

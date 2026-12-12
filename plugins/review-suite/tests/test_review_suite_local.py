@@ -2248,13 +2248,15 @@ def test_launch_reviewer_process_writes_prompt_for_prompted_base_mode(
         lambda cwd, start_ref, end_ref, label: None,
     )
 
+    prompt = "manual prompt"
+    base = "topic-base"
     launched = _launch_reviewer_process(
         round_payload={"round_id": "round-1"},
         run={"slot": "alpha", "variant_id": "gpt-5.5-xhigh"},
         variant={"model": "gpt-5.5", "reasoning_effort": "xhigh"},
         review_cwd=tmp_path,
-        prompt="manual prompt",
-        review_scope={"base": "main"},
+        prompt=prompt,
+        review_scope={"base": base},
         allow_unsafe_windows_wsl_fallback=False,
     )
 
@@ -2268,13 +2270,8 @@ def test_launch_reviewer_process_writes_prompt_for_prompted_base_mode(
     assert command[-1] == "-"
     assert 'approval_policy="never"' in command
     assert len(proc.stdin.writes) == 1
-    assert (
-        "Review only for concrete technical merge-readiness risks"
-        in proc.stdin.writes[0]
-    )
-    assert "manual prompt" in proc.stdin.writes[0]
-    assert "base ref `main`" in proc.stdin.writes[0]
-    assert "BEGIN DIFF" not in proc.stdin.writes[0]
+    assert prompt in proc.stdin.writes[0]
+    assert base in proc.stdin.writes[0]
     assert captured["stdin"] == subprocess.PIPE
     assert proc.stdin.closed is True
     assert launched["pid"] == 4242

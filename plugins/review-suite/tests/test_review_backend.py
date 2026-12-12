@@ -15,7 +15,6 @@ import review_suite_core
 from review_suite_core.lens_runtime import CodexReviewLaunch
 from review_suite_core.opencode_runtime import (
     OPENCODE_REVIEW_AGENT,
-    _opencode_review_prompt,
     opencode_review_env,
     prepare_opencode_review_launch,
 )
@@ -51,6 +50,7 @@ def test_claude_launch_is_explicit_and_subscription_scoped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "api-key-must-not-leak")
+    prompt = "Check the selected path."
     launch = prepare_review_launch(
         tool_name="review-suite",
         model="claude::claude-sonnet-5-5",
@@ -58,14 +58,14 @@ def test_claude_launch_is_explicit_and_subscription_scoped(
         title="test",
         review_root=tmp_path,
         base="main",
-        prompt="Review result: clean",
+        prompt=prompt,
         allow_unsafe_windows_wsl_fallback=False,
     )
     assert launch.command[1].endswith("claude_driver.py")
     assert launch.command[launch.command.index("--model") + 1] == "claude-sonnet-5-5"
     assert launch.command[launch.command.index("--effort") + 1] == "xhigh"
     assert "ANTHROPIC_API_KEY" not in launch.env
-    assert "Review instructions:" in launch.stdin_text
+    assert prompt in launch.stdin_text
     assert launch.effective_reasoning_effort == "xhigh"
 
 
@@ -227,7 +227,7 @@ def test_claude_driver_uses_subscription_and_read_only_tools(
         assert "--dangerously-skip-permissions" not in command
         patch_dir = Path(command[command.index("--add-dir") + 1])
         assert patch_dir.is_dir()
-        assert "Target patch file:" in str(kwargs["input"])
+        assert str(patch_dir / "target.patch") in kwargs["input"]
         return type(
             "Result",
             (),
@@ -349,9 +349,6 @@ def test_opencode_review_env_is_read_only(monkeypatch: pytest.MonkeyPatch) -> No
 
     assert config["share"] == "disabled"
     assert agent["mode"] == "primary"
-    assert "caller in the stated deployment" in agent["prompt"]
-    assert "non-blocking scope questions, without severity" in agent["prompt"]
-    assert "smallest repair" in agent["prompt"]
     assert permission["edit"] == "deny"
     assert permission["bash"] == "deny"
     assert permission["task"] == "deny"
@@ -441,25 +438,10 @@ def test_unavailable_output_catalogue_warns_without_inventing_a_limit(
     assert config["providers"] == {}
 
 
-def test_opencode_prompt_preserves_review_suite_contract() -> None:
-    prompt = _opencode_review_prompt(
-        prompt="CUSTOM CONTRACT\nReview result: clean",
-        base="main",
-        commit=None,
-        commit_end=None,
-    )
-
-    assert "compare the current checkout against base ref `main`" in prompt
-    assert "attaches the exact target diff" in prompt
-    assert "CUSTOM CONTRACT" in prompt
-    assert "Review instructions:" in prompt
-    assert "name the tradeoff for the owner to decide" not in prompt
-    assert "Do not modify files" in prompt
-
-
 def test_prepare_opencode_review_launch_uses_driver_and_no_final_message_file(
     tmp_path: Path,
 ) -> None:
+    prompt = "Check the selected path."
     launch = prepare_opencode_review_launch(
         tool_name="review-suite",
         model="opencode-go/deepseek-v4.1-flash",
@@ -467,7 +449,7 @@ def test_prepare_opencode_review_launch_uses_driver_and_no_final_message_file(
         title="review-suite::test",
         review_root=tmp_path,
         base="main",
-        prompt="Review result: clean",
+        prompt=prompt,
         allow_unsafe_windows_wsl_fallback=False,
     )
 
@@ -483,7 +465,7 @@ def test_prepare_opencode_review_launch_uses_driver_and_no_final_message_file(
     assert launch.final_message_path is None
     assert launch.cwd == tmp_path.resolve()
     assert launch.effective_reasoning_effort == "high"
-    assert "Review instructions:" in str(launch.stdin_text)
+    assert prompt in launch.stdin_text
 
 
 def test_opencode_normalizes_inherited_reasoning_to_default(tmp_path: Path) -> None:

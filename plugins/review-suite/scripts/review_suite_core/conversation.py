@@ -259,9 +259,8 @@ def resume_sessions(state, root, record, *, state_dir, head, head_is_current, eq
         )
         scope = {"base": start, "commit_end": head} if start != head else {}
         prompt = (
-            "Verify each fix against its finding. For rejections, check the worker's reason against "
-            "the code and agreed behavior. Withdraw unless you can cite evidence that answers "
-            "the objection and shows the issue remains. "
+            "Verify each fix against its finding. For rejections, withdraw unless you can cite "
+            "evidence that answers the worker's reason and shows the issue remains. "
             "File new findings only for regressions introduced by those fixes. "
             f"Resolve exactly these finding IDs: {ids}. Submit one verdict per ID; no other IDs.\n\n"
             f"<review_brief>\n{comments.render_review_brief(state)}\n</review_brief>\n"

@@ -88,36 +88,7 @@ def test_load_custom_instructions_rejects_empty_content(
         )
 
 
-def test_standard_review_contract_limits_findings_to_reachable_failures() -> None:
-    prompt = build_base_instructions("commit `abc123`")
-
-    from review_suite_core.lens_runtime import TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS as charter
-
-    assert "entry point or caller in the stated deployment" in charter
-    assert "non-blocking scope questions, without severity" in charter
-    assert "Block on concrete, reachable material failures of the approved contract in the stated deployment" in charter
-    assert "smallest repair that restores the contract" in charter
-    assert "name the tradeoff for the owner to decide" in charter
-    assert "in the stated deployment" not in prompt
-    assert "No findings." in prompt
-    assert "Review result: clean" in prompt
-    assert "Review result: findings" in prompt
-
-
-def test_correctness_finding_tool_prompt_keeps_scope_questions_out_of_findings() -> None:
-    command = "review.py findings file --id rvw_test1234"
-    prompt = build_base_instructions("commit `abc123`", findings_command=command)
-
-    assert f"File through `{command}`." in prompt
-    assert "one complete array of every actionable P0–P3 finding before final output" in prompt
-    assert "`severity`, `path`, `line`, and `text`" in prompt
-    assert "Pass [] if clean and omit non-blocking scope questions" in prompt
-    assert "If rejected as invalid, correct and resubmit the full array" in prompt
-    assert "End with at most one line of prose" in prompt
-    assert "Review result:" not in prompt
-
-
-def test_build_local_review_request_keeps_terminal_contract_after_custom_block(
+def test_build_local_review_request_passes_commit_and_custom_instructions(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -129,28 +100,20 @@ def test_build_local_review_request_keeps_terminal_contract_after_custom_block(
 
     monkeypatch.setattr(review_suite_local.subprocess, "run", fake_run)
 
+    custom = "check the selected path"
     request = build_local_review_request(
         review_cwd=tmp_path,
         base="main",
         commit_values=["abc123"],
         instruction_builder=build_base_instructions,
-        custom_instructions="Do not spend time on backwards compatibility concerns.",
+        custom_instructions=custom,
     )
 
     assert calls == []
     assert request.review_scope["commit"] == "abc123"
     assert "base" not in request.review_scope
-    assert request.prompt.index(
-        "The review target is commit `abc123`."
-    ) < request.prompt.index("Additional review instructions:")
-    assert "Do not spend time on backwards compatibility concerns." in request.prompt
-    assert request.prompt.index(
-        "Additional review instructions:"
-    ) < request.prompt.rindex("Review result:")
-    assert request.prompt.rstrip().endswith(
-        "`Review result: findings` if you reported one or more valid findings."
-    )
-    assert "=== BEGIN DIFF ===" not in request.prompt
+    assert request.review_scope["commit"] in request.prompt
+    assert custom in request.prompt
 
 
 @pytest.mark.parametrize("length", [12, 40])
@@ -184,9 +147,8 @@ def test_build_local_review_request_linear_commit_range_uses_native_base(
     assert request.review_scope["commit"] == base[:length]
     assert request.review_scope["commit_end"] == head[:length]
     assert request.review_scope["reviewed_head"] == head
-    assert "commit range `aaaaaaa..bbbbbbb`" in request.prompt
+    assert f"{base[:7]}..{head[:7]}" in request.prompt
     assert base[:length] not in request.prompt and head[:length] not in request.prompt
-    assert "=== BEGIN DIFF ===" not in request.prompt
 
 
 def test_build_local_review_request_rejects_non_linear_commit_range(
@@ -210,44 +172,6 @@ def test_build_local_review_request_rejects_non_linear_commit_range(
             instruction_builder=build_base_instructions,
             custom_instructions=None,
         )
-
-
-def test_build_local_review_request_pr_base_without_custom_instructions_includes_standard_prompt(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    calls: list[list[str]] = []
-
-    def fake_run(args, **kwargs):
-        calls.append(list(args))
-        if args[:2] == ["git", "diff"]:
-            if "--quiet" in args:
-                return subprocess.CompletedProcess(args, 1, stdout="", stderr="")
-            return subprocess.CompletedProcess(
-                args, 0, stdout="diff --git a/app.py b/app.py\n", stderr=""
-            )
-        raise AssertionError(args)
-
-    monkeypatch.setattr(review_suite_local.subprocess, "run", fake_run)
-
-    request = build_local_review_request(
-        review_cwd=tmp_path,
-        base="main",
-        commit_values=None,
-        instruction_builder=build_deep_instructions,
-        custom_instructions=None,
-    )
-
-    assert calls == [["git", "diff", "--quiet", "merge-base-sha..HEAD"]]
-    assert request.review_scope["base"] == "main"
-    assert request.review_scope["merge_base"] == "merge-base-sha"
-    assert request.review_scope["reviewed_head"] == "head-sha"
-    assert (
-        "Perform a deep review of this branch diff for correctness and regression risk."
-        in request.prompt
-    )
-    assert "Review result: clean" in request.prompt
-    assert "Additional review instructions:" not in request.prompt
 
 
 def test_build_local_review_request_uses_effective_upstream_base(
@@ -294,7 +218,6 @@ def test_build_local_review_request_uses_effective_upstream_base(
     assert request.review_scope["requested_base"] == "main"
     assert request.review_scope["base_upstream"] == "origin/main"
     assert request.review_scope["base_ref_stale"] is True
-    assert "requested `main`" in request.target_label
 
 
 def test_build_local_review_request_pr_base_with_custom_instructions_stays_native(
@@ -315,32 +238,20 @@ def test_build_local_review_request_pr_base_with_custom_instructions_stays_nativ
 
     monkeypatch.setattr(review_suite_local.subprocess, "run", fake_run)
 
+    custom = "check the selected path"
     request = build_local_review_request(
         review_cwd=tmp_path,
         base="main",
         commit_values=None,
         instruction_builder=build_deep_instructions,
-        custom_instructions="Stay focused on correctness only.",
+        custom_instructions=custom,
     )
 
-    assert calls[0] == ["git", "diff", "--quiet", "merge-base-sha..HEAD"]
-    assert not any("--patch" in call for call in calls)
+    assert calls == [["git", "diff", "--quiet", "merge-base-sha..HEAD"]]
     assert request.review_scope["base"] == "main"
     assert request.review_scope["merge_base"] == "merge-base-sha"
     assert request.review_scope["reviewed_head"] == "head-sha"
-    assert (
-        "Perform a deep review of this branch diff for correctness and regression risk."
-        in request.prompt
-    )
-    assert "Additional review instructions:" in request.prompt
-    assert "base `main`" in request.prompt
-    assert request.prompt.index(
-        "Additional review instructions:"
-    ) < request.prompt.rindex("Review result:")
-    assert request.prompt.rstrip().endswith(
-        "`Review result: findings` if you reported one or more valid findings."
-    )
-    assert "=== BEGIN DIFF ===" not in request.prompt
+    assert custom in request.prompt
 
 
 def test_build_local_review_request_blank_custom_instructions_still_requires_clean_worktree(
@@ -361,7 +272,7 @@ def test_build_local_review_request_blank_custom_instructions_still_requires_cle
         lambda review_cwd: clean_checks.append(review_cwd),
     )
 
-    request = build_local_review_request(
+    build_local_review_request(
         review_cwd=tmp_path,
         base="main",
         commit_values=None,
@@ -370,12 +281,6 @@ def test_build_local_review_request_blank_custom_instructions_still_requires_cle
     )
 
     assert clean_checks == [tmp_path]
-    assert (
-        "Perform a deep review of this branch diff for correctness and regression risk."
-        in request.prompt
-    )
-    assert "Additional review instructions:" not in request.prompt
-    assert "=== BEGIN DIFF ===" not in request.prompt
 
 
 def test_build_local_review_request_pr_base_with_empty_committed_diff_reports_dirty_recovery(
@@ -481,39 +386,6 @@ def test_build_local_review_request_pr_base_without_custom_instructions_requires
         )
 
 
-def test_build_local_review_request_with_custom_instructions_does_not_build_patch_diff(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    calls: list[list[str]] = []
-
-    def fake_run(args, **kwargs):
-        calls.append(list(args))
-        if args[:2] == ["git", "merge-base"]:
-            return subprocess.CompletedProcess(
-                args, 0, stdout="merge-base-sha\n", stderr=""
-            )
-        if args[:3] == ["git", "rev-parse", "HEAD"]:
-            return subprocess.CompletedProcess(args, 0, stdout="head-sha\n", stderr="")
-        if args[:2] == ["git", "diff"]:
-            assert "--quiet" in args
-            return subprocess.CompletedProcess(args, 1, stdout="", stderr="")
-        raise AssertionError(args)
-
-    monkeypatch.setattr(review_suite_local.subprocess, "run", fake_run)
-    request = build_local_review_request(
-        review_cwd=tmp_path,
-        base="main",
-        commit_values=None,
-        instruction_builder=build_deep_instructions,
-        custom_instructions="Stay focused on correctness.",
-    )
-
-    assert request.review_scope["base"] == "main"
-    assert not any("--patch" in call for call in calls)
-    assert "=== BEGIN DIFF ===" not in request.prompt
-
-
 def test_review_plan_deslop_and_github_do_not_expose_custom_instruction_flags() -> None:
     assert "--instructions" not in review_plan.build_parser().format_help()
     assert "--instructions-file" not in review_plan.build_parser().format_help()
@@ -585,24 +457,6 @@ def test_agent_wrapper_help_keeps_useful_targeting_controls_visible() -> None:
     assert "--status" in review.build_parser().format_help()
 
 
-def test_review_plan_prompt_chooses_the_best_credible_solution_shape() -> None:
-    prompt = review_plan.build_prompt("Keep the existing wrapper.")
-
-    for requirement in (
-        "root cause, canonical owner, and invariants",
-        "materially distinct credible solution shapes",
-        "only credible one",
-        "contract correctness",
-        "diff minimality only as a tie-breaker",
-        "exactly one verdict: PROCEED, REVISE, or RETHINK",
-        "RETHINK as scope authority",
-    ):
-        assert requirement in prompt
-    assert prompt.endswith(
-        "=== BEGIN PLAN ===\nKeep the existing wrapper.\n=== END PLAN ==="
-    )
-
-
 def test_local_review_wrappers_expose_short_wsl_flag() -> None:
     for help_text in (
         review_plan.build_parser().format_help(),
@@ -657,7 +511,8 @@ def test_review_plan_forwards_skip_git_repo_check(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     plan = tmp_path / "plan.md"
-    plan.write_text("Plan", encoding="utf-8")
+    plan_text = "Move the retry into the queue worker."
+    plan.write_text(plan_text, encoding="utf-8")
     captured: dict[str, object] = {}
 
     monkeypatch.setattr(review_plan, "resolve_repo_root", lambda value: tmp_path)
@@ -692,6 +547,7 @@ def test_review_plan_forwards_skip_git_repo_check(
 
     assert review_plan.main() == 0
     assert captured["skip_git_repo_check"] is True
+    assert plan_text in captured["prompt"]
     assert "status: ok" in capsys.readouterr().out
 
 

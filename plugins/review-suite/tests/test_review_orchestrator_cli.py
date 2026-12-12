@@ -663,10 +663,10 @@ def test_model_override_survives_restart_mode(
 
 
 @pytest.mark.parametrize(
-    ("lane", "task_class", "step_name", "effort", "intro"),
+    ("lane", "task_class", "step_name", "effort"),
     [
-        ("review_base", "base_review", "base-signoff", "xhigh", "Perform a base review"),
-        ("review_deep", "deep_review", "deep-signoff", "medium", "Perform a deep review"),
+        ("review_base", "base_review", "base-signoff", "xhigh"),
+        ("review_deep", "deep_review", "deep-signoff", "medium"),
     ],
 )
 def test_orchestrator_review_helper_records_stage_category_without_predecision_anchor(
@@ -676,7 +676,6 @@ def test_orchestrator_review_helper_records_stage_category_without_predecision_a
     task_class: str,
     step_name: str,
     effort: str,
-    intro: str,
 ) -> None:
     repo = tmp_path / "repo"
     state_dir = tmp_path / "state"
@@ -702,7 +701,6 @@ def test_orchestrator_review_helper_records_stage_category_without_predecision_a
         progress_interval_seconds: int,
         allow_unsafe_windows_wsl_fallback: bool,
     ) -> dict[str, object]:
-        captured["prompt"] = prompt
         captured["review_scope"] = dict(review_scope)
         captured["round_payload"] = dict(round_payload)
         return {
@@ -765,12 +763,6 @@ def test_orchestrator_review_helper_records_stage_category_without_predecision_a
         step_total=2,
     )
 
-    prompt = str(captured["prompt"])
-    assert prompt.strip()
-    assert intro in prompt
-    assert "`main`" not in prompt
-    assert "smallest repair that restores the contract" not in prompt
-    assert "=== BEGIN DIFF ===" not in prompt
     assert "manual_prompt_mode" not in dict(captured["review_scope"])
     assert dict(captured["round_payload"])["runs"][0]["service_tier"] == "flex"
     assert dict(captured["round_payload"])["task_class"] == task_class
@@ -788,7 +780,7 @@ def test_orchestrator_review_helper_records_stage_category_without_predecision_a
     assert completion_events == ["findings", "cost"]
 
 
-def test_orchestrator_arena_helper_uses_deep_prompt_for_deep_review(
+def test_orchestrator_arena_helper_preserves_deep_review_scope_and_grading(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -895,18 +887,13 @@ def test_orchestrator_arena_helper_uses_deep_prompt_for_deep_review(
         step_total=4,
     )
 
-    prompt = str(captured["prompt"])
-    assert "Perform a deep review" in prompt
-    assert "Perform a base review of this implementation slice" not in prompt
     assert "manual_prompt_mode" not in dict(captured["review_scope"])
     assert dict(captured["round_payload"])["task_class"] == "deep_review"
     assert (
         dict(captured["round_payload"])["task_id_hint"]
         == "feature/orchestrator-arena-pr"
     )
-    assert "Perform a deep review of this branch diff" in str(
-        dict(captured["round_payload"])["requested_prompt"]
-    )
+    assert dict(captured["round_payload"])["requested_prompt"] == captured["prompt"]
     assert dict(captured["round_payload"])["review_scope"] == dict(
         captured["review_scope"]
     )

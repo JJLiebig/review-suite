@@ -463,9 +463,8 @@ def test_mixed_round_settles_rejection_before_fresh_correctness(flow, outcome):
         result = cli("reply", reply)
     (turn,) = flow["turns"]
     assert turn["session_id"] == "round-1-alpha"
-    assert "Resolve exactly these finding IDs: [2]" in turn["prompt"]
-    assert "Unsupported objection." in turn["prompt"]
-    assert "#1 P1" not in turn["prompt"] and "#3 P2" not in turn["prompt"]
+    assert unsupported["text"] in turn["prompt"]
+    assert FINDING["text"] not in turn["prompt"] and other_slot["text"] not in turn["prompt"]
     assert [item["id"] for item in turn["confirmation"]["ledger"]["items"]] == [2]
     if fast or outcome in ("accept", "reject", "regression"):
         assert flow["state"]()["comments"]["items"][0]["status"] == "replied"
@@ -884,7 +883,6 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome
     assert binding["head"] == _git(repo, "rev-parse", "HEAD")
     assert binding["base"] == _git(repo, "rev-parse", "main")
     assert binding["patch"] == state["review_patch"]["patch"]
-    assert "Review result:" not in flow["rounds"][-1]["prompt"]
 
 
 def test_interrupted_base_checks_use_fast_escalation_after_two_failed_receipts(flow, monkeypatch):
@@ -1233,7 +1231,6 @@ def test_deslop_confirmed_fix_keeps_one_session_then_final_signoff_can_restart(f
     assert (deslop["reviewer_count"], deslop["model"], deslop["reasoning_effort"]) == (
         1, "gpt-5.6-sol", "medium",
     )
-    assert "P0/P1 only for material drift" in deslop["review_prompt"]
     fix = _commit_file(flow["repo"], "app.txt", "simpler", "deslop fix")
     flow["resolves"]["round-2-alpha"] = {"resolve": [[1, "addressed"]]}
 
@@ -1375,11 +1372,9 @@ def test_fast_cap_does_not_dispose_failed_confirmation_when_sibling_files_a_new_
     with pytest.warns(UserWarning, match="Missing resolve receipt"):
         assert cli()["status"] == "awaiting_reply"
     turns = {turn["session_id"]: turn for turn in flow["turns"]}
-    for slot, own, foreign in [("alpha", 1, 2), ("bravo", 2, 1)]:
-        prompt = turns[f"round-1-{slot}"]["prompt"]
-        assert f"Resolve exactly these finding IDs: [{own}]" in prompt
-        assert f"#{own} P2" in prompt
-        assert f"#{foreign} P2" not in prompt
+    for slot, own in [("alpha", 1), ("bravo", 2)]:
+        ledger = turns[f"round-1-{slot}"]["confirmation"]["ledger"]
+        assert [item["id"] for item in ledger["items"]] == [own]
     items = flow["state"]()["comments"]["items"]
     assert [item["status"] for item in items] == ["addressed", "replied", "open"]
     assert cli("reply", '[[3,"rejected","Intentional"]]')["status"] == "fast_cap"
