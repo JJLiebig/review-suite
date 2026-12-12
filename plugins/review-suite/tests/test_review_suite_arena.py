@@ -34,7 +34,7 @@ from review_suite_arena import (
     resume_orchestrator_review_step,
     run_benchmarked_round,
 )
-from review_costs import ReviewCostRow, format_compact_number, update_review_cost_row_cache
+from review_costs import ReviewCostRow, update_review_cost_row_cache
 from review_state_prune import prune_review_state
 from review_suite_local import public_round_result, write_round
 
@@ -455,12 +455,10 @@ def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
     data_row = next(line for line in report.splitlines() if row.branch in line)
     cells = [cell.strip() for cell in data_row.strip("|").split("|")]
     assert cells[1:5] == [row.folder, row.branch, row.pr_number, row.worker_model]
-    assert cells[5:7] == [format_compact_number(row.implementation_tokens), f"${row.implementation_cost_usd:.2f}"]
-    assert cells[-3:] == [
-        format_compact_number(row.tokens),
-        f"${row.cost_usd:.2f}",
-        f"${row.implementation_cost_usd + row.cost_usd:.2f}",
-    ]
+    assert cells[5:7] == ["1k", f"${row.implementation_cost_usd:.2f}"]
+    assert int(cells[-3]) == row.tokens
+    assert cells[-2] == f"${row.cost_usd:.2f}"
+    assert cells[-1] == f"${row.implementation_cost_usd + row.cost_usd:.2f}"
     assert "rows: 1" in captured.out
     assert "total_tokens: 456" in captured.out
     assert "total_cost_usd: 0.012345" in captured.out
