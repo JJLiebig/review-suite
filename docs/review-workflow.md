@@ -6,13 +6,13 @@ Shipped defaults, without personal overrides. Arena is optional and **disabled b
 
 ```text
 Review Fast:
-Base review (2x gpt-6.2-sol medium) -> Done
+Base review (2x gpt-6.3-astra medium) -> Done
 
 Review Base:
-Optional Arena (45 variants / 13 loops) -> Base review (2x gpt-6.2-sol medium) -> Deslop (1x gpt-6.3-astra high) -> Final sign-off (1x gpt-6.3-astra xhigh) -> Done
+Optional Arena (45 variants / 13 loops) -> Base review (2x gpt-6.3-astra medium) -> Deslop (1x gpt-6.3-astra high) -> Final sign-off (1x gpt-6.3-astra xhigh) -> Done
 
 Review Deep:
-Base review (2x gpt-6.2-sol medium) -> Optional Arena (63 variants / 13 loops) -> Deep review (2x gpt-6.3-astra high) -> Deslop (1x gpt-6.3-astra high) -> Final sign-off (1x gpt-6.3-astra xhigh) -> Done
+Base review (2x gpt-6.3-astra medium) -> Optional Arena (63 variants / 13 loops) -> Deep review (2x gpt-6.3-astra high) -> Deslop (1x gpt-6.3-astra high) -> Final sign-off (1x gpt-6.3-astra xhigh) -> Done
 
 ```
 

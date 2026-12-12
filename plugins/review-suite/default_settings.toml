@@ -2,7 +2,7 @@
 # Jobs inherit from base except deep_signoff, which inherits from deep.
 
 [base]
-model = "gpt-6.2-sol"
+model = "gpt-6.3-astra"
 reasoning = "medium"
 
 [deep]
