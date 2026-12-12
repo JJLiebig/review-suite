@@ -179,8 +179,9 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
         assert kwargs["cwd"] == root
         projects = tomllib.loads(next(arg for arg in command if arg.startswith("projects=")))
         assert projects == {"projects": {str(root): {"trust_level": "untrusted"}}}
-        turn = next(slot.iterdir()).resolve()
         servers = tomllib.loads(next(arg for arg in command if arg.startswith("mcp_servers=")))
+        turn = Path(servers["mcp_servers"]["findings"]["args"][1])
+        assert turn.parent == slot.resolve()
         assert servers == {"mcp_servers": {"findings": {
             "command": sys.executable,
             "args": [str(Path(reviewer_runtime.__file__).with_name("findings_tool.py")), str(turn)],
@@ -234,6 +235,45 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
             slot_dir=slot, review_root=root, model="gpt-6.2-sol", session_id="native",
         )
         assert not slot.exists()
+
+
+def test_reviewer_that_ends_in_prose_is_asked_once_to_submit(tmp_path, monkeypatch):
+    root = (tmp_path / ".worktrees" / "repo").resolve()
+    root.parent.mkdir()
+    source = tmp_path / "source"
+    _init_repo(source)
+    head = _commit_file(source, "src.py", "line\n", "reviewed")
+    _git(source, "worktree", "add", "--detach", str(root), head)
+    original_run = subprocess.run
+    prompts = []
+
+    def run(command, **kwargs):
+        if command[0] == "git":
+            return original_run(command, **kwargs)
+        prompts.append(kwargs["input"])
+        servers = tomllib.loads(next(arg for arg in command if arg.startswith("mcp_servers=")))
+        turn = Path(servers["mcp_servers"]["findings"]["args"][1])
+        if len(prompts) == 2:
+            assert command[-3:] == ["resume", "native", "-"]
+            assert not _call(turn, "file", []).get("isError")
+        kwargs["stdout"].write("\n".join(map(json.dumps, [
+            {"type": "thread.started", "thread_id": "native"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "No findings."}},
+            {"type": "turn.completed", "usage": {"output_tokens": 4}},
+        ])).encode())
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(lens_runtime, "validate_codex_runtime", lambda **kwargs: None)
+    monkeypatch.setattr(lens_runtime, "_isolated_runtime_user_config_args", lambda: [])
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
+    result = reviewer_runtime.run_reviewer_turn(
+        slot_dir=tmp_path / "slot", review_root=root, model="gpt-6.3-astra", reasoning_effort="low",
+        prompt=build_deslop_prompt(), base=head,
+    )
+    assert len(prompts) == 2
+    assert prompts[1].startswith(reviewer_runtime.SUBMISSION_REMINDER)
+    assert result["submissions"] == {"file": []}
+    assert result["usage"] == {"output_tokens": 8}
 
 
 def test_open_code_close_cleans_local_slot_after_provider_failure(tmp_path, monkeypatch):

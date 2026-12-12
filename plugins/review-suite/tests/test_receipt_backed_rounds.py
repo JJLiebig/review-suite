@@ -71,9 +71,10 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
 
     def fake_provider(command, *, input, **kwargs):
         assert input.count("mcp__findings__file") == 1
-        assert f"{base[:7]}..{head[:7]}" in input
+        reminder = input.startswith(reviewer_runtime.SUBMISSION_REMINDER)
+        assert reminder or f"{base[:7]}..{head[:7]}" in input
         assert base not in input and head not in input
-        if delta:
+        if delta and not reminder:
             assert f"git diff --binary {base[:7]} {previous_head[:7]}" in input
             assert previous_head not in input
         turn = Path(command[1])
@@ -150,7 +151,8 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
         assert "terminal_command" not in bravo
         assert bravo["grade_blocked"]
         assert bravo["session_id"] == "session-bravo"
-        assert bravo["usage"] == {"output_tokens": 4}
+        # The original turn and its one submission reminder.
+        assert bravo["usage"] == {"output_tokens": 8}
         assert Path(bravo["reviewer_turn_dir"]).is_dir()
     else:
         bravo = payload["runs"][1]
