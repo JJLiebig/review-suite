@@ -14,6 +14,7 @@ SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from cli_commands import assert_grade_command
 import review_suite_core.workflow_state as workflow_state_module
 import review_orchestrator as review
 import review_suite_core.review_branch_status as review_state
@@ -874,7 +875,7 @@ def test_review_state_status_surfaces_grade_before_structured_verdict(
         state_dir=state_dir,
     )
 
-    assert "review_suite_arena.py grade" in str(action["cmd"])
+    assert_grade_command(action["cmd"])
     assert "--round-id arena-round-1" in str(action["cmd"])
     assert "--task-id feature/arena" in str(action["cmd"])
     assert "--rating-pool-id discovery-phase-gpt-5.6-v1" in str(action["cmd"])

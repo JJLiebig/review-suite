@@ -16,6 +16,7 @@ SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from cli_commands import assert_grade_command
 import review_orchestrator as review
 import review_suite_arena
 import review_suite_runtime_bootstrap as runtime_bootstrap
@@ -362,7 +363,7 @@ def test_reply_command_uses_launcher_script_path_after_reexec(
 def test_action_command_helpers_use_launcher_paths_after_reexec(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    launcher_script = tmp_path / "install" / "scripts" / "review.py"
+    launcher_script = tmp_path / "review install" / "scripts" / "review.py"
     monkeypatch.setenv(runtime_bootstrap.LAUNCHER_SCRIPT_ENV, str(launcher_script))
 
     commands = [
@@ -375,7 +376,7 @@ def test_action_command_helpers_use_launcher_paths_after_reexec(
 
     assert str(launcher_script.parent).replace("\\", "/") in command_text
     assert str(SCRIPT_DIR).replace("\\", "/") not in command_text
-    assert "review_suite_arena.py grade" in command_text
+    assert_grade_command(commands[0])
 
 
 def test_runtime_loads_split_settings_with_existing_user_overrides(
