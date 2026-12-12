@@ -410,13 +410,13 @@ def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
         branch="feat/costs",
         pr_number="42",
         worker_model="gpt-5.5 medium",
-        implementation_tokens=1000,
+        implementation_tokens=875,
         implementation_cost_usd=0.024,
         caller_threads=(),
         latest_review="2026-04-27T10:00:00Z",
         lane_sessions={
             "review_base": 2,
-            "review_deep": 0,
+            "review_deep": 1,
             "review_followup": 0,
         },
         review_seconds=123.0,
@@ -454,15 +454,17 @@ def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
     report = output.read_text(encoding="utf-8")
     data_row = next(line for line in report.splitlines() if row.branch in line)
     cells = [cell.strip() for cell in data_row.strip("|").split("|")]
-    assert cells[1:5] == [row.folder, row.branch, row.pr_number, row.worker_model]
-    assert cells[5:7] == ["1k", f"${row.implementation_cost_usd:.2f}"]
+    assert cells[:5] == [row.latest_review[:10], row.folder, row.branch, row.pr_number, row.worker_model]
+    assert int(cells[5]) == row.implementation_tokens
+    assert cells[6] == f"${row.implementation_cost_usd:.2f}"
+    assert [int(cell) for cell in cells[7:9]] == [row.lane_sessions["review_base"], row.lane_sessions["review_deep"]]
     assert int(cells[-3]) == row.tokens
     assert cells[-2] == f"${row.cost_usd:.2f}"
     assert cells[-1] == f"${row.implementation_cost_usd + row.cost_usd:.2f}"
     assert "rows: 1" in captured.out
     assert "total_tokens: 456" in captured.out
     assert "total_cost_usd: 0.012345" in captured.out
-    assert "total_implementation_tokens: 1000" in captured.out
+    assert f"total_implementation_tokens: {row.implementation_tokens}" in captured.out
     assert f"total_implementation_cost_usd: {row.implementation_cost_usd}" in captured.out
     assert (state_dir / ".locks" / "review-cost-accounting.lock").is_file()
 

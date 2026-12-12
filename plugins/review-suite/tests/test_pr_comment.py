@@ -61,15 +61,17 @@ def github(monkeypatch):
 
 
 def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, github):
-    conversation_flow["responses"].append([[FINDING], []])
+    finding = {**FINDING, "text": "Compare `P1` at `app.txt:1` with `P2` at `app.txt:10`."}
+    conversation_flow["responses"].append([[finding], []])
     conversation_flow["start"]()
     body = github.comment["body"]
     assert body.startswith("<!-- review-suite-ledger:rvw_conversation -->\n")
     model = conversation_flow["rounds"][0]["model"]
-    assert model in body and "alpha" in body
-    assert f"`{FINDING['severity']}`" in body
-    assert f"`{FINDING['path']}:{FINDING['line']}`" in body
-    assert FINDING["text"] in body
+    heading, metadata, quoted = [line for line in body.split("#### ", 1)[1].splitlines() if line]
+    assert f"`{finding['severity']}`" in heading
+    assert model in metadata and "alpha" in metadata
+    assert f"`{finding['path']}:{finding['line']}`" in metadata
+    assert quoted == f"> {finding['text']}"
     assert conversation_flow["state"]()["pr_comment"]["comment_id"] == 71
     cli = conversation_flow["cli"]
     calls = len(github.calls)
@@ -198,7 +200,8 @@ def test_linked_github_fallback_updates_source_comment(conversation_flow, github
     )
     # The link's validation is independent of the post-save mirror.
     monkeypatch.setattr(review_orchestrator, "_check_github_fallback", lambda *_, **__: [fallback])
-    conversation_flow["cli"]("--link-github-fallback", "rvw_fallback", "--reason", "Fallback passed")
+    reason = "Fallback passed"
+    conversation_flow["cli"]("--link-github-fallback", "rvw_fallback", "--reason", reason)
     assert conversation_flow["state"]()["stage"] == "aborted"
-    assert "rvw_fallback" in github.comment["body"]
+    assert "rvw_fallback" in github.comment["body"] and reason in github.comment["body"]
     assert len(github.writes) == 2

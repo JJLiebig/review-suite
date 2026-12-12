@@ -1518,28 +1518,30 @@ def test_print_transport_events_streams_reconnect_lines_once(
         "2026-04-23T22:59:35Z WARN codex_core::client: falling back to HTTP",
     ]
     stderr.write_text("noise\n" + "\n".join(events) + "\n", encoding="utf-8")
-    run = {"slot": "bravo", "stderr_path": str(stderr)}
-
-    assert _print_transport_events([run]) is True
-    assert _print_transport_events([run]) is False
+    other = tmp_path / "other.stderr"
+    other_event = "ERROR: Reconnecting... 4/5"
+    other.write_text(other_event + "\n", encoding="utf-8")
+    runs = [{"slot": "bravo", "stderr_path": str(stderr)}, {"slot": "alpha", "stderr_path": str(other)}]
+    assert _print_transport_events(runs) is True
+    assert _print_transport_events(runs) is False
 
     forwarded = capsys.readouterr().err
     assert "noise" not in forwarded
-    for event, line in zip(events, forwarded.splitlines(), strict=True):
-        assert run["slot"] in line
-        assert event in line
+    expected = [("bravo", event) for event in events] + [("alpha", other_event)]
+    for (slot, event), line in zip(expected, forwarded.splitlines(), strict=True):
+        assert slot in line and event in line
 
 
 def test_collect_round_results_stops_transport_stalled_live_reviewer(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     stdout = tmp_path / "review.stdout"
     stderr = tmp_path / "review.stderr"
     stdout.write_text("", encoding="utf-8")
-    stderr.write_text(
-        "ERROR: Reconnecting... 5/5\nfalling back to HTTP\n", encoding="utf-8"
-    )
+    reconnect = "ERROR: Reconnecting... 5/5"
+    stderr.write_text(f"{reconnect}\nfalling back to HTTP\n", encoding="utf-8")
     old_time = 1000.0
     __import__("os").utime(stdout, (old_time, old_time))
     __import__("os").utime(stderr, (old_time, old_time))
@@ -1591,6 +1593,7 @@ def test_collect_round_results_stops_transport_stalled_live_reviewer(
         wait=True,
     )
 
+    assert any("bravo" in line and reconnect in line for line in capsys.readouterr().err.splitlines())
     assert result["runs"][0]["review_status"] == "transport_stalled"
     assert result["runs"][0]["grade_block_reason"] == "review_transport_stalled"
     assert killed == {123}
