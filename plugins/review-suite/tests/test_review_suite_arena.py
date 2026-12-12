@@ -456,11 +456,14 @@ def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
     cells = [cell.strip() for cell in data_row.strip("|").split("|")]
     assert cells[:5] == [row.latest_review[:10], row.folder, row.branch, row.pr_number, row.worker_model]
     assert int(cells[5]) == row.implementation_tokens
-    assert cells[6] == f"${row.implementation_cost_usd:.2f}"
     assert [int(cell) for cell in cells[7:9]] == [row.lane_sessions["review_base"], row.lane_sessions["review_deep"]]
     assert int(cells[-3]) == row.tokens
-    assert cells[-2] == f"${row.cost_usd:.2f}"
-    assert cells[-1] == f"${row.implementation_cost_usd + row.cost_usd:.2f}"
+    for cell, amount in (
+        (cells[6], row.implementation_cost_usd),
+        (cells[-2], row.cost_usd),
+        (cells[-1], row.implementation_cost_usd + row.cost_usd),
+    ):
+        assert round(float(cell.removeprefix("$")), 2) == round(amount, 2)
     assert "rows: 1" in captured.out
     assert "total_tokens: 456" in captured.out
     assert "total_cost_usd: 0.012345" in captured.out

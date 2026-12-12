@@ -921,16 +921,16 @@ def test_classify_review_result_maps_opencode_capacity_error() -> None:
 
 
 def test_classify_review_result_maps_opencode_unavailable_error() -> None:
+    detail = "provider-detail-427"
     classification = _classify_review_result(
         reviewer_output="",
-        stderr_text=_opencode_error_stderr(
-            "unavailable", error_message="model not found"
-        ),
+        stderr_text=_opencode_error_stderr("unavailable", error_message=detail),
         session_id="ses_opencode",
         thread_id=None,
     )
 
     assert classification["review_status"] == "opencode_unavailable"
+    assert detail in classification["status_summary"]
     assert classification["grade_blocked"] is True
     assert classification["grade_block_reason"] == "selected_model_unavailable"
 
@@ -2248,7 +2248,7 @@ def test_print_live_completed_run_omits_review_content(capsys) -> None:
     )
 
     captured = capsys.readouterr()
-    assert captured.err
+    assert "Alpha" in captured.err and "completed" in captured.err
     assert "summary only" not in captured.err
     assert "Full review" not in captured.err
 
@@ -3664,5 +3664,6 @@ def test_write_reports_match_history_uses_configured_k_factor(tmp_path: Path) ->
     leaderboard = (state_dir / "leaderboard.md").read_text(encoding="utf-8")
     escaped_pool = "pool\\|v1 next &lt;!-- &amp; --&gt;"
     assert f"| review_base | repo-k | {escaped_pool} |" in leaderboard
+    assert "v1\nnext" not in leaderboard and "<!-- & -->" not in leaderboard
     assert "gpt-5.5-medium 1500.0 -> 1505.0 (+5.0)" in leaderboard
     assert "gpt-5.3-codex-medium 1500.0 -> 1495.0 (-5.0)" in leaderboard

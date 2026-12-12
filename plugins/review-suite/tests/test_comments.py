@@ -118,11 +118,16 @@ def test_maintained_fix_and_regression_return_to_worker_then_close():
     ledger = comments.new_ledger()
     file(ledger, "P2")
     reply(ledger, [[1, "fixed", FIX, "first fix"]])
-    resolve(ledger, [[1, "maintain", "still fails"]])
+    reason = "still fails"
+    resolve(ledger, [[1, "maintain", reason]])
     assert file(ledger, "P3", head=FIX) == [2]  # new regression in the fix diff
     assert comments.status_counts(ledger)["not_addressed"] == 1
     assert ledger["items"][1]["reviewer_session_id"] == "session-a"
     assert ledger["items"][1]["reviewed_head"] == FIX
+    pending = comments.render_findings_list(ledger, round_id=ROUND)
+    assert reason in pending
+    for item in ledger["items"]:
+        assert f"#{item['id']}" in pending and item["text"] in pending
     reply(ledger, [[1, "fixed", "c" * 40, "second fix"], [2, "rejected", "not introduced"]])
     resolve(ledger, [[1, "addressed"], [2, "withdraw"]])
     assert not comments.active_sessions(ledger, round_id=ROUND)

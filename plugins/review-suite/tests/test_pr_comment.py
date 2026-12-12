@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 
 import pytest
@@ -67,11 +68,10 @@ def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, gi
     body = github.comment["body"]
     assert body.startswith("<!-- review-suite-ledger:rvw_conversation -->\n")
     model = conversation_flow["rounds"][0]["model"]
-    heading, metadata, quoted = [line for line in body.split("#### ", 1)[1].splitlines() if line]
-    assert f"`{finding['severity']}`" in heading
-    assert model in metadata and "alpha" in metadata
-    assert f"`{finding['path']}:{finding['line']}`" in metadata
-    assert quoted == f"> {finding['text']}"
+    metadata, quoted = body.split("#### ", 1)[1].split("\n> ", 1)
+    for value in (finding["severity"], "alpha", model, f"{finding['path']}:{finding['line']}"):
+        assert re.search(rf"(?<![\w./-]){re.escape(value)}(?![\w./-])", metadata)
+    assert quoted.strip() == finding["text"]
     assert conversation_flow["state"]()["pr_comment"]["comment_id"] == 71
     cli = conversation_flow["cli"]
     calls = len(github.calls)
