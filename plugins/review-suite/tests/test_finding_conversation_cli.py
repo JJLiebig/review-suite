@@ -184,7 +184,12 @@ def flow(monkeypatch, tmp_path, capsys):
             return capsys.readouterr().out
 
     def run_command(command):
-        _, _, *args = shlex.split(command)
+        tokens = shlex.shlex(command, posix=True)
+        tokens.whitespace_split = True
+        tokens.commenters = ""
+        if os.name == "nt":
+            tokens.escape = ""  # Preserve backslashes in Windows paths.
+        _, _, *args = tokens
         with monkeypatch.context() as patch:
             patch.setattr(sys, "argv", ["review.py", *args])
             assert launcher.main() == 0
@@ -220,6 +225,11 @@ def flow(monkeypatch, tmp_path, capsys):
     }
 
 
+def branch_start_command(flow):
+    value = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
+    return json.loads(value) if value.startswith('"') else value
+
+
 def assert_branch_status(flow, by_id, *fields):
     branch = json.loads(flow["branch_status"]())
     keys = ("status", "next_action", "done", "comments", *fields)
@@ -244,6 +254,7 @@ def test_bare_id_runs_clean_base_deslop_and_signoff_in_one_call(flow, monkeypatc
 
 
 @pytest.mark.orchestrator_cli
+@pytest.mark.windows_cli
 @pytest.mark.parametrize("has_findings", [False, True])
 def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_findings, monkeypatch):
     mirrored = []
@@ -255,7 +266,7 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
 
     monkeypatch.setattr(review.pr_comment, "sync_pr_comment", sync_pr_comment)
     flow["responses"].extend([[[FINDING] if has_findings else [], []], [[]], [[]]])
-    start_command = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
+    start_command = branch_start_command(flow)
     assert "--id" not in start_command
     run_command = flow["run_command"]
     output = run_command(start_command)
@@ -749,10 +760,11 @@ def test_check_only_reply_binds_validation_after_amending_an_accepted_commit(flo
 
 
 @pytest.mark.orchestrator_cli
+@pytest.mark.windows_cli
 def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
     flow["arena"]["enabled"] = True
     flow["responses"].append([[FINDING], []])
-    start_command = re.search(r"^  cmd: (.+)$", flow["branch_status"](as_json=False), re.M)[1]
+    start_command = branch_start_command(flow)
     inspect, note, grade, resume = flow["run_command"](start_command).splitlines()
     public_id = re.search(r"--id (rvw_[a-z0-9]+) --show-findings$", inspect)[1]
     assert "Grade the arena round" in note
