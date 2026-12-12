@@ -205,7 +205,7 @@ def test_print_findings_prints_final_reviewer_output(capsys) -> None:
                     "review_status": "completed",
                     "status_summary": "No findings.",
                     "grade_blocked": False,
-                    "reviewer_output": "Bravo body",
+                    "reviewer_output": "second body",
                 },
             ],
         }
@@ -213,8 +213,8 @@ def test_print_findings_prints_final_reviewer_output(capsys) -> None:
 
     captured = capsys.readouterr()
     assert captured.err == ""
-    assert "full body" in captured.out
-    assert "Bravo body" in captured.out
+    out = captured.out
+    assert out.index("Alpha") < out.index("full body") < out.index("Bravo") < out.index("second body")
 
 
 def test_cmd_dismiss_round_removes_reviewer_artifacts(
@@ -374,7 +374,7 @@ def test_cmd_show_round_prints_stored_reviewer_outputs(tmp_path: Path, capsys) -
                     "slot": "alpha",
                     "variant_id": "alpha-model",
                     "review_status": "completed",
-                    "reviewer_output": "Alpha finding",
+                    "reviewer_output": "Stored finding",
                 },
                 {
                     "slot": "bravo",
@@ -393,8 +393,8 @@ def test_cmd_show_round_prints_stored_reviewer_outputs(tmp_path: Path, capsys) -
     captured = capsys.readouterr()
     assert result == 0
     assert "round_id: round-1" in captured.out
-    assert "Alpha finding" in captured.out
-    assert "No findings." in captured.out
+    out = captured.out
+    assert out.index("alpha") < out.index("Stored finding") < out.index("bravo") < out.index("No findings.")
 
 
 def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
@@ -1431,6 +1431,7 @@ def test_run_benchmarked_round_warns_for_deep_review_without_model_names(
 ) -> None:
     emitted: list[dict[str, object]] = []
 
+    monkeypatch.setattr("review_suite_arena._print_round_banner", lambda **kwargs: None)
     monkeypatch.setattr(
         "review_suite_arena._ensure_no_pending_grades", lambda **kwargs: None
     )

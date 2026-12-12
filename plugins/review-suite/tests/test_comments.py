@@ -226,8 +226,13 @@ def test_markdown_keeps_multiline_finding_and_reply_inside_their_items():
     markdown = pr_comment.render({
         "public_id": "rvw_test", "stage": "ready", "comments": ledger, "rounds": [{"round_id": ROUND}],
     })
-    assert "**alpha** · `a:1`\n\n> Output:\n> ```\n> example\n\n**Worker**" in markdown
-    assert "> Fixed:\n> ```\n> corrected\n\n#### `P0` · Finding 2" in markdown
+    _, first, second = markdown.split("\n#### ")
+    finding, reply_body = first.split("> Output:\n> ```\n> example")
+    assert "alpha" in finding and "a:1" in finding
+    assert not reply_body.strip().startswith(">")
+    assert "> Fixed:\n> ```\n> corrected" in reply_body
+    heading = second.splitlines()[0]
+    assert "P0" in heading and "2" in heading.split()
 
 
 def test_display_commit_mentions_keeps_non_commit_checksums_and_urls_intact():
