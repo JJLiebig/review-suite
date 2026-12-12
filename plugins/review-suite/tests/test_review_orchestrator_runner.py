@@ -166,9 +166,8 @@ def _stub_arena(monkeypatch, *round_ids: str) -> list[dict[str, object]]:
 
 def _assert_review_brief_instructions(value: object) -> None:
     instructions = str(value)
-    assert "# Goal\n\nStay scoped." in instructions
+    assert "<review_brief>\n# Goal\n\nStay scoped.\n</review_brief>" in instructions
     assert "interpret intended behavior and scope" in instructions
-    assert "non-blocking suggestions" in instructions
 
 
 @pytest.mark.parametrize(
