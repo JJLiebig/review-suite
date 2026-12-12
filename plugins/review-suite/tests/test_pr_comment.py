@@ -63,9 +63,13 @@ def github(monkeypatch):
 def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, github):
     conversation_flow["responses"].append([[FINDING], []])
     conversation_flow["start"]()
-    assert github.comment["body"].startswith("<!-- review-suite-ledger:rvw_conversation -->\n")
+    body = github.comment["body"]
+    assert body.startswith("<!-- review-suite-ledger:rvw_conversation -->\n")
     model = conversation_flow["rounds"][0]["model"]
-    assert model in github.comment["body"] and FINDING["text"] in github.comment["body"]
+    assert model in body and "alpha" in body
+    assert f"`{FINDING['severity']}`" in body
+    assert f"`{FINDING['path']}:{FINDING['line']}`" in body
+    assert FINDING["text"] in body
     assert conversation_flow["state"]()["pr_comment"]["comment_id"] == 71
     cli = conversation_flow["cli"]
     calls = len(github.calls)
@@ -99,9 +103,10 @@ def test_comment_keeps_rounds_and_reviewer_exchanges_together(conversation_flow,
     fix = _commit_file(flow["repo"], "app.txt", "simpler", "simplify")
     flow["cli"]("reply", json.dumps([[2, "fixed", fix, "Removed the extra loop."]]))
     _, base, deslop, final = github.comment["body"].split("\n### ")
-    summary, _, details = base.partition("</summary>")
-    assert "&lt;" in summary and f"> {text.strip()}" in details
-    assert "> The last row is a footer." in details
+    details, reply = base.split("<details>")[1].split("</details>")
+    summary, quoted = details.split("</summary>")
+    assert "&lt;" in summary and f"> {text.strip()}" in quoted
+    assert "> The last row is a footer." in reply
     assert f"> {FINDING['text']}" in deslop and "> Removed the extra loop." in deslop
     assert f"> {final_finding['text']}" in final
 

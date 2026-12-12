@@ -1526,6 +1526,7 @@ def test_print_transport_events_streams_reconnect_lines_once(
     forwarded = capsys.readouterr().err
     assert "noise" not in forwarded
     for event, line in zip(events, forwarded.splitlines(), strict=True):
+        assert run["slot"] in line
         assert event in line
 
 

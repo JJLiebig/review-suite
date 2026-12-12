@@ -133,7 +133,8 @@ def test_deadlock_and_caller_decisions_are_durable():
     ledger = comments.new_ledger()
     file(ledger, "P1", "P0")
     reply(ledger, [[1, "rejected", "outside scope"], [2, "rejected", "not reachable"]])
-    resolve(ledger, [[1, "maintain", "scope includes this"], [2, "maintain", "reachable"]])
+    reason = "The export calls it."
+    resolve(ledger, [[1, "maintain", "scope includes this"], [2, "maintain", reason]])
     assert comments.status_counts(ledger)["deadlock"] == 2
     assert comments.has_open_p1(ledger)
     with pytest.raises(ValueError):
@@ -144,7 +145,7 @@ def test_deadlock_and_caller_decisions_are_durable():
         comments.apply_caller_decision(ledger, 1, "accept", reason="changed mind", by="user")
     assert comments.has_open_p1(ledger)
     pending = comments.render_findings_list(ledger, round_id=ROUND)
-    assert "verified failure" in pending
+    assert reason in pending and "verified failure" in pending
     with pytest.raises(ValueError):
         reply(ledger, [[2, "rejected", "same objection"]])
     reply(ledger, [[2, "fixed", FIX[:4], "corrected"]])

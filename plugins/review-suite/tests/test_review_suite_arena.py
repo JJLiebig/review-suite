@@ -34,7 +34,7 @@ from review_suite_arena import (
     resume_orchestrator_review_step,
     run_benchmarked_round,
 )
-from review_costs import ReviewCostRow, update_review_cost_row_cache
+from review_costs import ReviewCostRow, format_compact_number, update_review_cost_row_cache
 from review_state_prune import prune_review_state
 from review_suite_local import public_round_result, write_round
 
@@ -411,7 +411,7 @@ def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
         pr_number="42",
         worker_model="gpt-5.5 medium",
         implementation_tokens=1000,
-        implementation_cost_usd=0.004,
+        implementation_cost_usd=0.024,
         caller_threads=(),
         latest_review="2026-04-27T10:00:00Z",
         lane_sessions={
@@ -453,15 +453,19 @@ def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
     assert output.exists()
     report = output.read_text(encoding="utf-8")
     data_row = next(line for line in report.splitlines() if row.branch in line)
-    tokens, cost, total = data_row.strip("|").split("|")[-3:]
-    assert int(tokens) == row.tokens
-    assert cost.strip() == f"${row.cost_usd:.2f}"
-    assert total.strip() == f"${row.implementation_cost_usd + row.cost_usd:.2f}"
+    cells = [cell.strip() for cell in data_row.strip("|").split("|")]
+    assert cells[1:5] == [row.folder, row.branch, row.pr_number, row.worker_model]
+    assert cells[5:7] == [format_compact_number(row.implementation_tokens), f"${row.implementation_cost_usd:.2f}"]
+    assert cells[-3:] == [
+        format_compact_number(row.tokens),
+        f"${row.cost_usd:.2f}",
+        f"${row.implementation_cost_usd + row.cost_usd:.2f}",
+    ]
     assert "rows: 1" in captured.out
     assert "total_tokens: 456" in captured.out
     assert "total_cost_usd: 0.012345" in captured.out
     assert "total_implementation_tokens: 1000" in captured.out
-    assert "total_implementation_cost_usd: 0.004" in captured.out
+    assert f"total_implementation_cost_usd: {row.implementation_cost_usd}" in captured.out
     assert (state_dir / ".locks" / "review-cost-accounting.lock").is_file()
 
 
