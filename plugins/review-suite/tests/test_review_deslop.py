@@ -239,6 +239,8 @@ def test_standalone_emits_receipt_and_static_finding_records(monkeypatch, tmp_pa
     monkeypatch.setattr(review_deslop, "emit_toon", output.append)
     assert review_deslop.main() == 0
     assert calls[0]["base"] == "merge-base"
+    assert calls[0]["commit_end"] == "HEAD"
+    assert "`main`" not in calls[0]["prompt"]
     assert "Preserve behavior" in calls[0]["prompt"]
     assert output[0]["conformance"] == "MATERIALLY_DRIFTED"
     assert output[0]["findings"] == [drift, {

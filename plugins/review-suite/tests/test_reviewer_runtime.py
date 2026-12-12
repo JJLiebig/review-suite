@@ -241,7 +241,7 @@ def test_reviewer_requires_matching_session_and_tool_receipt(
     monkeypatch.setattr(reviewer_runtime.subprocess, "run", run)
     kwargs = dict(
         slot_dir=slot, review_root=root, model="gpt-6.2-sol", reasoning_effort="low",
-        prompt=build_deslop_prompt(base="main"), session_id=session,
+        prompt=build_deslop_prompt(), session_id=session,
         confirmation={
             "ledger": {"items": []}, "round_id": "round", "reviewer_slot": "slot",
             "reviewer_session_id": session, "reviewed_head": head,

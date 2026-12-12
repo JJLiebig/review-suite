@@ -148,9 +148,8 @@ def _review_instructions(state: dict[str, Any]) -> str | None:
     review_brief = render_review_brief(state).strip()
     if review_brief:
         parts.append(
-            "Use the frozen review brief below to interpret intended behavior and "
-            "scope. Report unrelated repository observations only as non-blocking "
-            f"suggestions.\n<review_brief>\n{review_brief}\n</review_brief>"
+            "Use the frozen review brief below to interpret intended behavior and scope.\n"
+            f"<review_brief>\n{review_brief}\n</review_brief>"
         )
     if state["comments"]["items"]:
         parts.append(
@@ -397,7 +396,7 @@ def _run_profile_review_once(
     custom_instructions = _review_instructions(state)
     review_prompt = {}
     if _step_kind(step) == "deslop":
-        review_prompt["review_prompt"] = build_deslop_prompt(base=short_commit_ref(str(scope["base"])))
+        review_prompt["review_prompt"] = build_deslop_prompt()
     step_position, step_total = _review_step_position(state, step_index)
     running_base_state = state
 
