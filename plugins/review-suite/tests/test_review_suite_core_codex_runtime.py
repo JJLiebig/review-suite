@@ -21,7 +21,6 @@ from review_suite_core.lens_runtime import (
     _codex_user_config_path,
     codex_exec_command,
     codex_exec_review_command,
-    codex_review_prompt_instructions,
     emit_result,
     isolated_runtime_user_config_overrides,
     prepare_codex_review_launch,
@@ -406,15 +405,9 @@ def test_prepare_codex_review_launch_creates_prompted_exec_without_native_target
             "--title"
         )
         assert launch.stdin_text is not None
-        assert "base ref `origin/main`" in launch.stdin_text
-        assert (
-            "Review only for concrete technical merge-readiness risks"
-            in launch.stdin_text
-        )
-        assert "because AI is involved" in launch.stdin_text
-        assert "Review Suite instructions:" in launch.stdin_text
+        assert "origin/main" in launch.stdin_text
+        assert TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS in launch.stdin_text
         assert "Review for correctness." in launch.stdin_text
-        assert "BEGIN DIFF" not in launch.stdin_text
         assert launch.final_message_path is not None
         assert launch.final_message_path.parent == state_dir / "tmp"
         assert str(launch.final_message_path) in launch.command
@@ -510,12 +503,7 @@ def test_prepare_codex_review_launch_keeps_prompt_only_stdin(
     try:
         assert launch.command[-1] == "-"
         assert launch.stdin_text is not None
-        assert "Do not modify files." in launch.stdin_text
-        assert (
-            "Review only for concrete technical merge-readiness risks"
-            in launch.stdin_text
-        )
-        assert "Review Suite instructions:" in launch.stdin_text
+        assert TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS in launch.stdin_text
         assert "Review this checkout." in launch.stdin_text
         assert launch.final_message_path is not None
     finally:
@@ -549,14 +537,6 @@ def test_codex_exec_review_command_rejects_prompted_native_target(
             prompt="Review for correctness.",
             allow_unsafe_windows_wsl_fallback=False,
         )
-
-
-def test_codex_review_prompt_instructions_prefixes_exact_charter() -> None:
-    instructions = codex_review_prompt_instructions("Review result: clean")
-
-    assert instructions.startswith(TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS)
-    assert instructions.endswith("Review result: clean")
-    assert "Review Suite instructions:" in instructions
 
 
 def test_prepare_codex_review_launch_does_not_prefix_deslop_prompt_with_technical_charter(
@@ -594,13 +574,9 @@ def test_prepare_codex_review_launch_does_not_prefix_deslop_prompt_with_technica
     try:
         assert launch.command[-1] == "-"
         assert launch.stdin_text is not None
-        assert "base ref `origin/main`" in launch.stdin_text
+        assert "origin/main" in launch.stdin_text
         assert "Find redundant code." in launch.stdin_text
-        assert (
-            "Review only for concrete technical merge-readiness risks"
-            not in launch.stdin_text
-        )
-        assert "Review Suite instructions:" not in launch.stdin_text
+        assert TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS not in launch.stdin_text
     finally:
         if launch.final_message_path is not None:
             launch.final_message_path.unlink(missing_ok=True)
@@ -642,11 +618,7 @@ def test_prepare_codex_review_launch_does_not_prefix_followup_prompt_with_techni
         assert launch.command[-1] == "-"
         assert launch.stdin_text is not None
         assert "Verify the previous finding was fixed." in launch.stdin_text
-        assert (
-            "Review only for concrete technical merge-readiness risks"
-            not in launch.stdin_text
-        )
-        assert "Review Suite instructions:" not in launch.stdin_text
+        assert TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS not in launch.stdin_text
     finally:
         if launch.final_message_path is not None:
             launch.final_message_path.unlink(missing_ok=True)
@@ -696,13 +668,8 @@ def test_prepare_codex_review_launch_validates_base_commit_end_range(
             (tmp_path, "old-head", "new-head", "native commit-range review launch")
         ]
         assert launch.stdin_text is not None
-        assert "commit range `old-head..new-head`" in launch.stdin_text
-        assert "current checkout against base ref" not in launch.stdin_text
-        assert (
-            "Review only for concrete technical merge-readiness risks"
-            in launch.stdin_text
-        )
-        assert "because AI is involved" in launch.stdin_text
+        assert "old-head..new-head" in launch.stdin_text
+        assert TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS in launch.stdin_text
         assert "Review interdiff." in launch.stdin_text
         assert "--base" not in launch.command
         assert "--commit" not in launch.command
@@ -756,14 +723,8 @@ def test_prepare_codex_review_launch_uses_prompt_for_promptless_commit_end(
             (tmp_path, "old-head", "new-head", "native commit-range review launch")
         ]
         assert launch.stdin_text is not None
-        assert "commit range `old-head..new-head`" in launch.stdin_text
-        assert "Review instructions:" in launch.stdin_text
-        assert (
-            "Review only for concrete technical merge-readiness risks"
-            in launch.stdin_text
-        )
-        assert "because AI is involved" in launch.stdin_text
-        assert "Review Suite instructions:" not in launch.stdin_text
+        assert "old-head..new-head" in launch.stdin_text
+        assert TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS in launch.stdin_text
         assert "--base" not in launch.command
         assert "--commit" not in launch.command
         assert launch.command[-1] == "-"

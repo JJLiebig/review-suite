@@ -254,8 +254,7 @@ def build_base_instructions(
 ) -> str:
     return (
         "Perform a base review of this implementation slice for correctness and regression risk.\n"
-        f"The review target is {target_label}.\n"
-        f"{build_correctness_review_contract(findings_command=findings_command, receipt_backed=receipt_backed)}"
+        + build_correctness_review_contract(target_label, findings_command=findings_command, receipt_backed=receipt_backed)
     )
 
 
@@ -264,8 +263,7 @@ def build_deep_instructions(
 ) -> str:
     return (
         "Perform a deep review of this branch diff for correctness and regression risk.\n"
-        f"The review target is {target_label}.\n"
-        f"{build_correctness_review_contract(findings_command=findings_command, receipt_backed=receipt_backed)}"
+        + build_correctness_review_contract(target_label, findings_command=findings_command, receipt_backed=receipt_backed)
     )
 
 
@@ -277,14 +275,15 @@ def terminal_review_result_instruction() -> str:
 
 
 def build_correctness_review_contract(
-    *, findings_command: str | None = None, receipt_backed: bool = False
+    target_label: str, *, findings_command: str | None = None, receipt_backed: bool = False
 ) -> str:
     if receipt_backed:
         return ""
+    target = f"The review target is {target_label}.\n"
     if findings_command:
-        return findings_file_instruction(findings_command)
+        return target + findings_file_instruction(findings_command)
     return (
-        "Give severity, file and line for each finding when available. "
+        f"{target}Give severity, file and line for each finding when available. "
         "If there are no findings, say 'No findings.'\n"
         f"{terminal_review_result_instruction()}"
     )

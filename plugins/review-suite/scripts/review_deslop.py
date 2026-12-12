@@ -105,7 +105,6 @@ def normalize_commit_spec(
 
 def build_prompt(
     *,
-    base: str | None = None,
     commit: str | None = None,
     commit_end: str | None = None,
     focus: str | None = None,
@@ -127,23 +126,23 @@ def build_prompt(
             "Inspect that commit and adjacent touched paths, not the whole branch diff.\n\n"
         )
     else:
-        target_block = (
-            f"Review the current repository changes against base branch `{base}`.\n\n"
-        )
+        target_block = ""
     brief = (
         f"Compare the implementation with the frozen review brief:\n<review_brief>\n{review_brief.strip()}\n</review_brief>\n"
         if review_brief else ""
     )
     cleanup = (
-        "Is this change over-engineered or carrying garbage or slop? Identify concrete cuts, including entire mechanisms "
-        "or simpler ownership, that still meet the brief and preserve required behavior. "
-        "Focus on simplification. For each cut, say what goes and what, if anything, takes its place. Skip style-only comments. "
+        "Is this change over-engineered or carrying garbage or slop? "
+        "Hunt for concrete cuts, including whole mechanisms and simpler ownership. "
+        "Check callers and consumers. For each cut, say what goes, what replaces it if needed "
+        "and cite where the code shows required behavior survives. Skip style preferences and guesses. "
+        "If no cut holds up, report none. "
         "For over-validation, name the valid input it rejects from its entry point or the guarantee it duplicates. "
         "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n"
     )
     return (
         "This is a simplification review.\n\n" + target_block + brief + cleanup + focus_block
-        + "\nFile P0/P1 only for material drift from the frozen brief or required behavior. "
+        + "\nFile P0/P1 only for material drift from required behavior or a supplied brief. "
         "File useful simplification cuts that preserve required behavior as P2/P3."
     )
 
@@ -428,7 +427,7 @@ def main() -> int:
                     commit=None if commit_end else commit,
                     commit_end=commit_end or ("HEAD" if base else None),
                     prompt=build_prompt(
-                        base=base, commit=commit, commit_end=commit_end,
+                        commit=commit, commit_end=commit_end,
                         focus=args.focus, review_brief=args.review_brief,
                     ),
                     reasoning_effort=model.reasoning_effort,

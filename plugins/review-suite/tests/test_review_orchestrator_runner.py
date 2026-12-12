@@ -164,13 +164,6 @@ def _stub_arena(monkeypatch, *round_ids: str) -> list[dict[str, object]]:
     return calls
 
 
-def _assert_review_brief_instructions(value: object) -> None:
-    instructions = str(value)
-    assert "# Goal\n\nStay scoped." in instructions
-    assert "interpret intended behavior and scope" in instructions
-    assert "non-blocking suggestions" in instructions
-
-
 @pytest.mark.parametrize(
     ("mode", "expected"),
     [
@@ -259,7 +252,7 @@ def test_runner_walks_profile_steps_after_clean_decisions(
     assert review_calls[0]["step_name"] == "broad-discovery"
     assert review_calls[0]["step_position"] == 1
     assert review_calls[0]["step_total"] == 2
-    _assert_review_brief_instructions(review_calls[0]["custom_instructions"])
+    assert state["review_brief"] in review_calls[0]["custom_instructions"]
 
     queued = record_clean_decision(
         first.state,
@@ -402,7 +395,7 @@ def test_runner_executes_arena_step_with_configured_lane(
     assert arena_calls[0]["variant_ids"] == ["a", "b", "c", "d", "e"]
     assert arena_calls[0]["step_position"] == 1
     assert arena_calls[0]["step_total"] == 3
-    _assert_review_brief_instructions(arena_calls[0]["custom_instructions"])
+    assert state["review_brief"] in arena_calls[0]["custom_instructions"]
     assert result.state["pending_action"] == {
         "kind": "decision",
         "round_id": "pr_review-round-1",
