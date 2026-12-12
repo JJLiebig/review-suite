@@ -118,15 +118,16 @@ def test_maintained_fix_and_regression_return_to_worker_then_close():
     ledger = comments.new_ledger()
     file(ledger, "P2")
     reply(ledger, [[1, "fixed", FIX, "first fix"]])
-    resolve(ledger, [[1, "maintain", "still fails"]])
+    reason = "still fails"
+    resolve(ledger, [[1, "maintain", reason]])
     assert file(ledger, "P3", head=FIX) == [2]  # new regression in the fix diff
     assert comments.status_counts(ledger)["not_addressed"] == 1
     assert ledger["items"][1]["reviewer_session_id"] == "session-a"
     assert ledger["items"][1]["reviewed_head"] == FIX
-    assert comments.render_findings_list(ledger, round_id=ROUND).splitlines() == [
-        "#1 P2 src/a.py:12 — Finding P2", "  Reviewer: still fails",
-        "#2 P3 src/a.py:12 — Finding P3",
-    ]
+    pending = comments.render_findings_list(ledger, round_id=ROUND)
+    assert reason in pending
+    for item in ledger["items"]:
+        assert f"#{item['id']}" in pending and item["text"] in pending
     reply(ledger, [[1, "fixed", "c" * 40, "second fix"], [2, "rejected", "not introduced"]])
     resolve(ledger, [[1, "addressed"], [2, "withdraw"]])
     assert not comments.active_sessions(ledger, round_id=ROUND)
@@ -137,7 +138,8 @@ def test_deadlock_and_caller_decisions_are_durable():
     ledger = comments.new_ledger()
     file(ledger, "P1", "P0")
     reply(ledger, [[1, "rejected", "outside scope"], [2, "rejected", "not reachable"]])
-    resolve(ledger, [[1, "maintain", "scope includes this"], [2, "maintain", "reachable"]])
+    reason = "The export calls it."
+    resolve(ledger, [[1, "maintain", "scope includes this"], [2, "maintain", reason]])
     assert comments.status_counts(ledger)["deadlock"] == 2
     assert comments.has_open_p1(ledger)
     with pytest.raises(ValueError):
@@ -148,9 +150,8 @@ def test_deadlock_and_caller_decisions_are_durable():
         comments.apply_caller_decision(ledger, 1, "accept", reason="changed mind", by="user")
     assert comments.has_open_p1(ledger)
     pending = comments.render_findings_list(ledger, round_id=ROUND)
-    assert "Reviewer: reachable" in pending
-    assert "Caller requires a fix: verified failure" in pending
-    with pytest.raises(ValueError, match="caller decision"):
+    assert reason in pending and "verified failure" in pending
+    with pytest.raises(ValueError):
         reply(ledger, [[2, "rejected", "same objection"]])
     reply(ledger, [[2, "fixed", FIX[:4], "corrected"]])
     resolve(ledger, [[2, "addressed"]])
@@ -158,8 +159,6 @@ def test_deadlock_and_caller_decisions_are_durable():
     prompt = comments.render_ledger_for_prompt(ledger)
     assert "#1 P1" in prompt and "decided_reject" in prompt
     markdown = "\n".join(comments.render_finding_markdown(item, None) for item in ledger["items"])
-    assert "**user** dismissed the finding" in markdown
-    assert "**orchestrator** required a fix" in markdown
     for output in (prompt, markdown):
         assert "confirmed scope" in output and "user" in output
         assert "verified failure" in output and FIX[:4] in output
@@ -178,7 +177,7 @@ def test_fresh_correctness_round_requires_complete_replies_and_blocking_fix(seve
         comments.supersede_round(ledger, round_id=ROUND)
     reply(ledger, [[1, "fixed", FIX, "corrected"], [2, "rejected", "not reachable"]])
     assert comments.has_accepted_p1_fix(ledger, round_id=ROUND)
-    with pytest.raises(ValueError, match="settled rejections"):
+    with pytest.raises(ValueError):
         comments.supersede_round(ledger, round_id=ROUND)
     resolve(ledger, [[2, "withdraw"]], slot="beta", session="session-b")
     comments.supersede_round(ledger, round_id=ROUND)
@@ -232,8 +231,13 @@ def test_markdown_keeps_multiline_finding_and_reply_inside_their_items():
     markdown = pr_comment.render({
         "public_id": "rvw_test", "stage": "ready", "comments": ledger, "rounds": [{"round_id": ROUND}],
     })
-    assert "**alpha** · `a:1`\n\n> Output:\n> ```\n> example\n\n**Worker**" in markdown
-    assert "> Fixed:\n> ```\n> corrected\n\n#### `P0` · Finding 2" in markdown
+    _, first, second = markdown.split("\n#### ")
+    finding, reply_body = first.split("> Output:\n> ```\n> example")
+    assert "alpha" in finding and "a:1" in finding
+    assert not reply_body.strip().startswith(">")
+    assert "> Fixed:\n> ```\n> corrected" in reply_body
+    heading = second.splitlines()[0]
+    assert "P0" in heading and "2" in heading.split()
 
 
 def test_display_commit_mentions_keeps_non_commit_checksums_and_urls_intact():

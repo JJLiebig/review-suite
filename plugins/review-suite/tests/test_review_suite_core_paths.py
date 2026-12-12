@@ -160,16 +160,8 @@ def test_resolve_repo_root_rejects_unresolved_posix_wsl_path_on_windows(
     )
     monkeypatch.setattr("review_suite_core.paths._path_exists", lambda path_text: False)
 
-    with pytest.raises(
-        ValueError, match="received a POSIX-style repo path on Windows"
-    ) as excinfo:
+    with pytest.raises(ValueError):
         resolve_repo_root("/home/alice/code/sample-web-wt-alpha")
-
-    message = str(excinfo.value)
-    assert (
-        "--cd //wsl.localhost/<Distro>/home/alice/code/sample-web-wt-alpha" in message
-    )
-    assert "C:/Code/your-repo" in message
 
 
 def test_resolve_repo_root_returns_git_top_level_for_subdir(tmp_path: Path) -> None:

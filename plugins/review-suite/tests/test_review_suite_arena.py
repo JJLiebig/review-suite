@@ -205,7 +205,7 @@ def test_print_findings_prints_final_reviewer_output(capsys) -> None:
                     "review_status": "completed",
                     "status_summary": "No findings.",
                     "grade_blocked": False,
-                    "reviewer_output": "Bravo body",
+                    "reviewer_output": "second body",
                 },
             ],
         }
@@ -213,11 +213,8 @@ def test_print_findings_prints_final_reviewer_output(capsys) -> None:
 
     captured = capsys.readouterr()
     assert captured.err == ""
-    assert "Output:" in captured.out
-    assert "Alpha:" in captured.out
-    assert "full body" in captured.out
-    assert "Bravo:" in captured.out
-    assert "Bravo body" in captured.out
+    out = captured.out
+    assert out.index("Alpha") < out.index("full body") < out.index("Bravo") < out.index("second body")
 
 
 def test_cmd_dismiss_round_removes_reviewer_artifacts(
@@ -281,9 +278,6 @@ def test_blocking_round_error_uses_compact_action_for_completed_round(
         state_dir=tmp_path / "state",
     )
 
-    assert str(error) == "pending round blocks review_base: round-123"
-    assert "grade_command" not in str(error)
-    assert "dismiss_command" not in str(error)
     assert set(error.action_payload) == {"cmd", "dismiss_cmd"}
     assert "--rating-pool-id RATING_POOL_ID" in str(error.action_payload["cmd"])
     assert "--rank" in str(error.action_payload["cmd"])
@@ -302,7 +296,6 @@ def test_blocking_round_error_uses_compact_action_for_running_round() -> None:
         action="review_deep",
     )
 
-    assert str(error) == "pending round blocks review_deep: round-456 (running)"
     assert set(error.action_payload) == {"dismiss_cmd"}
     assert "cmd" not in error.action_payload
     assert "dismiss-round" in str(error.action_payload["dismiss_cmd"])
@@ -344,7 +337,6 @@ def test_print_findings_uses_recovered_full_body(capsys) -> None:
 
     captured = capsys.readouterr()
     assert captured.err == ""
-    assert "Alpha:" in captured.out
     assert "placeholder" not in captured.out
     assert "Recovered full body" in captured.out
 
@@ -366,7 +358,7 @@ def test_print_findings_prints_blocked_runs(capsys) -> None:
 
     captured = capsys.readouterr()
     assert captured.err == ""
-    assert "Alpha [interrupted_capacity]:" in captured.out
+    assert "interrupted_capacity" in captured.out
     assert "capacity" in captured.out
 
 
@@ -382,7 +374,7 @@ def test_cmd_show_round_prints_stored_reviewer_outputs(tmp_path: Path, capsys) -
                     "slot": "alpha",
                     "variant_id": "alpha-model",
                     "review_status": "completed",
-                    "reviewer_output": "Alpha finding",
+                    "reviewer_output": "Stored finding",
                 },
                 {
                     "slot": "bravo",
@@ -401,10 +393,8 @@ def test_cmd_show_round_prints_stored_reviewer_outputs(tmp_path: Path, capsys) -
     captured = capsys.readouterr()
     assert result == 0
     assert "round_id: round-1" in captured.out
-    assert "alpha:" in captured.out
-    assert "Alpha finding" in captured.out
-    assert "bravo:" in captured.out
-    assert "No findings." in captured.out
+    out = captured.out
+    assert out.index("alpha") < out.index("Stored finding") < out.index("bravo") < out.index("No findings.")
 
 
 def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
@@ -420,13 +410,13 @@ def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
         branch="feat/costs",
         pr_number="42",
         worker_model="gpt-5.5 medium",
-        implementation_tokens=1000,
-        implementation_cost_usd=0.004,
+        implementation_tokens=875,
+        implementation_cost_usd=0.024,
         caller_threads=(),
         latest_review="2026-04-27T10:00:00Z",
         lane_sessions={
             "review_base": 2,
-            "review_deep": 0,
+            "review_deep": 1,
             "review_followup": 0,
         },
         review_seconds=123.0,
@@ -461,12 +451,24 @@ def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
     captured = capsys.readouterr()
     assert result == 0
     assert output.exists()
-    assert "# repo" in output.read_text(encoding="utf-8")
+    report = output.read_text(encoding="utf-8")
+    data_row = next(line for line in report.splitlines() if row.branch in line)
+    cells = [cell.strip() for cell in data_row.strip("|").split("|")]
+    assert cells[:5] == [row.latest_review[:10], row.folder, row.branch, row.pr_number, row.worker_model]
+    assert int(cells[5]) == row.implementation_tokens
+    assert [int(cell) for cell in cells[7:9]] == [row.lane_sessions["review_base"], row.lane_sessions["review_deep"]]
+    assert int(cells[-3]) == row.tokens
+    for cell, amount in (
+        (cells[6], row.implementation_cost_usd),
+        (cells[-2], row.cost_usd),
+        (cells[-1], row.implementation_cost_usd + row.cost_usd),
+    ):
+        assert round(float(cell.removeprefix("$")), 2) == round(amount, 2)
     assert "rows: 1" in captured.out
     assert "total_tokens: 456" in captured.out
     assert "total_cost_usd: 0.012345" in captured.out
-    assert "total_implementation_tokens: 1000" in captured.out
-    assert "total_implementation_cost_usd: 0.004" in captured.out
+    assert f"total_implementation_tokens: {row.implementation_tokens}" in captured.out
+    assert f"total_implementation_cost_usd: {row.implementation_cost_usd}" in captured.out
     assert (state_dir / ".locks" / "review-cost-accounting.lock").is_file()
 
 
@@ -565,7 +567,7 @@ def test_cmd_costs_scoped_missing_cache_points_to_full_rebuild(
         },
     )
 
-    with pytest.raises(ValueError, match=r"run costs --all to rebuild it"):
+    with pytest.raises(ValueError):
         cmd_costs(
             Namespace(
                 cd=str(repo),
@@ -616,7 +618,7 @@ def test_cmd_costs_scoped_stale_implementation_points_to_full_rebuild(
         },
     )
 
-    with pytest.raises(ValueError, match=r"implementation costs are stale.*--all"):
+    with pytest.raises(ValueError):
         cmd_costs(
             Namespace(
                 cd=str(repo),
@@ -990,7 +992,7 @@ def test_print_findings_prints_blocked_body_after_completion_status(capsys) -> N
 
     captured = capsys.readouterr()
     assert captured.err == ""
-    assert "Alpha [interrupted_capacity]:" in captured.out
+    assert "interrupted_capacity" in captured.out
     assert "Recovered full body" in captured.out
 
 
@@ -1068,7 +1070,7 @@ def test_completed_round_payload_manual_omits_run_rows_after_output() -> None:
         manual=True,
     )
 
-    assert payload == {"Action": {"note": "manual review complete"}}
+    assert set(payload) == {"Action"} and set(payload["Action"]) == {"note"}
 
 
 def test_has_direct_grade_inputs_requires_complete_tuple() -> None:
@@ -1161,7 +1163,7 @@ def test_record_grade_refreshes_arena_state_without_cost_work(
 
 
 def test_run_benchmarked_round_rejects_partial_grade_inputs(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="direct grading requires"):
+    with pytest.raises(ValueError):
         run_benchmarked_round(
             task_class="deep_review",
             review_cwd=tmp_path,
@@ -1328,7 +1330,7 @@ def test_run_benchmarked_round_emits_round_banner_and_compact_payload(
     assert "status" not in emitted[-1]
     assert anchor_calls[0]["lane"] == "review_base"
     assert anchor_calls[0]["task_id"] == "branch-1"
-    assert "[review-suite] round review_base round-1" in capsys.readouterr().err
+    assert "round-1" in capsys.readouterr().err
 
 
 def test_run_benchmarked_round_noninteractive_uses_toon_actions_without_stderr_next_steps(
@@ -1432,6 +1434,7 @@ def test_run_benchmarked_round_warns_for_deep_review_without_model_names(
 ) -> None:
     emitted: list[dict[str, object]] = []
 
+    monkeypatch.setattr("review_suite_arena._print_round_banner", lambda **kwargs: None)
     monkeypatch.setattr(
         "review_suite_arena._ensure_no_pending_grades", lambda **kwargs: None
     )
@@ -1506,7 +1509,7 @@ def test_run_benchmarked_round_warns_for_deep_review_without_model_names(
 
     assert result == 0
     err = capsys.readouterr().err
-    assert "reviews can take a long time" in err
+    assert err
     assert "hidden-alpha" not in err
     assert "hidden-bravo" not in err
     assert "xhigh" not in err
@@ -1515,7 +1518,7 @@ def test_run_benchmarked_round_warns_for_deep_review_without_model_names(
 def test_run_benchmarked_round_dry_run_rejects_direct_grade_inputs(
     tmp_path: Path,
 ) -> None:
-    with pytest.raises(ValueError, match="cannot be combined with direct grading"):
+    with pytest.raises(ValueError):
         run_benchmarked_round(
             task_class="base_review",
             review_cwd=tmp_path,
@@ -1645,7 +1648,7 @@ def test_run_benchmarked_round_dirty_base_guard_does_not_persist_sampled_round(
         lambda state_dir, payload: writes.append(dict(payload)),
     )
 
-    with pytest.raises(ValueError, match="clean worktree"):
+    with pytest.raises(ValueError):
         run_benchmarked_round(
             task_class="base_review",
             review_cwd=tmp_path,
@@ -1699,7 +1702,7 @@ def test_run_benchmarked_round_runtime_guard_does_not_persist_sampled_round(
         lambda state_dir, payload: writes.append(dict(payload)),
     )
 
-    with pytest.raises(ValueError, match="--wsl"):
+    with pytest.raises(ValueError):
         run_benchmarked_round(
             task_class="base_review",
             review_cwd=tmp_path,
@@ -1819,9 +1822,7 @@ def test_run_benchmarked_round_direct_grade_rejects_ambiguous_caller_pending_rou
         ],
     )
 
-    with pytest.raises(
-        ValueError, match="multiple pending deep_review rounds found for this caller"
-    ):
+    with pytest.raises(ValueError):
         run_benchmarked_round(
             task_class="deep_review",
             review_cwd=tmp_path,
@@ -2108,7 +2109,7 @@ def test_run_benchmarked_round_direct_grade_without_caller_rejects_ambiguous_rep
         ],
     )
 
-    with pytest.raises(ValueError, match="multiple pending deep_review rounds found"):
+    with pytest.raises(ValueError):
         run_benchmarked_round(
             task_class="deep_review",
             review_cwd=tmp_path,

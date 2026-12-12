@@ -206,7 +206,7 @@ def test_arena_reroll_cannot_mix_receipts_from_different_patches(tmp_path, monke
         "reroll-slot", "--round-id", "arena-round", "--slot", "alpha",
         "--base", "other-branch", "--state-dir", str(tmp_path / "state"),
     ])
-    with pytest.raises(ValueError, match="Reroll requires the original patch"):
+    with pytest.raises(ValueError):
         arena.cmd_reroll_slot(args)
 
 

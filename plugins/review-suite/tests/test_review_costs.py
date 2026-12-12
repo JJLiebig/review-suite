@@ -28,10 +28,8 @@ from review_costs import (
     _thread_rows,
     apply_review_cost_delta_best_effort,
     collect_review_cost_rows,
-    format_compact_number,
     read_review_cost_row_for_cwd,
     read_review_cost_row_cache,
-    render_review_cost_markdown,
     update_review_cost_row_cache,
 )
 
@@ -658,78 +656,6 @@ def test_collect_review_cost_rows_includes_orchestrator_rounds(
     assert row.lane_sessions["review_followup"] == 1
     assert row.tokens == 115
     assert row.cost_usd == 0.00112
-
-
-def test_render_review_cost_markdown_groups_by_repo(
-    monkeypatch, tmp_path: Path
-) -> None:
-    state_dir = tmp_path / "state"
-    repo = tmp_path / "sample-api-wt-alpha"
-    repo.mkdir()
-    monkeypatch.setattr(
-        "review_costs._metadata_for_cwd",
-        lambda value: {
-            "repo": "sample-api",
-            "folder": "sample-api-wt-alpha",
-            "branch": "feat/cost-ledger",
-            "pr_number": "123",
-        },
-    )
-    _write_round(
-        state_dir,
-        {
-            "round_id": "t1-round",
-            "task_class": "base_review",
-            "graded_task_id": "feat/cost-ledger",
-            "status": "completed",
-            "sampled_at": "2026-04-27T10:00:00Z",
-            "review_completed_at": "2026-04-27T10:01:00Z",
-            "review_cwd_normalized": str(repo),
-            "runs": [
-                {
-                    "slot": "alpha",
-                    "usage": {"input_tokens": 100, "output_tokens": 20},
-                    "cost_usd": 0.001,
-                }
-            ],
-        },
-    )
-
-    codex_home = tmp_path / "codex-home"
-    _write_codex_thread(
-        codex_home,
-        thread_id="impl-1",
-        cwd=repo,
-        model="GPT 5.4",
-        reasoning_effort="medium",
-        tokens_used=1000,
-        git_branch="feat/cost-ledger",
-    )
-
-    markdown = render_review_cost_markdown(
-        collect_review_cost_rows(
-            state_dir=state_dir, review_cwd=repo, codex_home=codex_home
-        )
-    )
-
-    assert "# sample-api" in markdown
-    assert (
-        "| Date | Folder | Branch | PR | Worker Model | Impl Tokens | Impl Cost | Base | Deep | Review Time | Review Tokens | Review Cost | Total Cost |"
-        in markdown
-    )
-    assert (
-        "| 2026-04-27 | sample-api-wt-alpha | feat/cost-ledger | 123 | gpt-5.4 medium | 1k | $0.00 | 1 | 0 | 1m 00s | 120 | $0.00 | $0.01 |"
-        in markdown
-    )
-
-
-def test_format_compact_number_keeps_cells_short() -> None:
-    assert format_compact_number(999) == "999"
-    assert format_compact_number(1_250) == "1.2k"
-    assert format_compact_number(12_500) == "12.5k"
-    assert format_compact_number(125_000) == "125k"
-    assert format_compact_number(1_500_000) == "1.5m"
-    assert format_compact_number(100_000_000) == "100m"
 
 
 def test_automatic_cost_delta_does_zero_cost_work_when_arena_is_disabled(

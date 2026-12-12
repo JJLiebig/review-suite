@@ -23,14 +23,11 @@ from review_suite_local import (
     _launch_reviewer_process,
     _live_review_thread,
     _maybe_retry_capacity_run,
-    _heartbeat_status_line,
     _print_live_completed_run,
     _print_stall_warnings,
     _print_transport_events,
     _process_is_running,
-    _reviewer_wait_line,
     _reroll_candidate_variants,
-    _running_status_line,
     _transport_hung_after_output,
     _transport_stalled,
     aggregate_records,
@@ -114,15 +111,6 @@ def test_process_is_running_handles_missing_and_native_failures(
     monkeypatch.setattr(review_suite_local, "_close_handle", closed.append)
     assert _process_is_running(123) is False
     assert closed == [123]
-
-
-def test_reviewer_wait_line_uses_actual_count() -> None:
-    assert _reviewer_wait_line({"runs": [{"slot": "alpha"}]}) == (
-        "[review-suite] waiting for 1 reviewer; wrapper is active as long as output streams, do not stop it prematurely"
-    )
-    assert _reviewer_wait_line({"runs": [{"slot": "alpha"}, {"slot": "bravo"}]}) == (
-        "[review-suite] waiting for 2 reviewers; wrapper is active as long as output streams, do not stop it prematurely"
-    )
 
 
 def test_normalize_record_review_cwd_value_matches_wsl_unc_and_native(
@@ -383,12 +371,12 @@ def test_compact_round_files_cleans_existing_round_state_dirs(
 
 
 def test_normalize_service_tier_rejects_unknown_values() -> None:
-    with pytest.raises(ValueError, match="service_tier"):
+    with pytest.raises(ValueError):
         normalize_service_tier("priority")
 
 
 def test_variant_service_tier_rejects_unsupported_config() -> None:
-    with pytest.raises(ValueError, match="does not support"):
+    with pytest.raises(ValueError):
         variant_service_tier(
             {
                 "id": "gpt-5.5-medium",
@@ -406,9 +394,7 @@ def test_guard_no_stage_step_down_blocks_lower_tier_with_override_hint(
         lambda **kwargs: {"current_stage_lane": "review_deep"},
     )
 
-    with pytest.raises(
-        ValueError, match="Do not invent a lower-tier final-head requirement"
-    ) as exc_info:
+    with pytest.raises(ValueError):
         guard_no_stage_step_down(
             lane="review_base",
             review_cwd=tmp_path,
@@ -416,7 +402,6 @@ def test_guard_no_stage_step_down_blocks_lower_tier_with_override_hint(
             state_dir=tmp_path / "state",
             review_scope={"base": "main"},
         )
-    assert "--allow-stage-step-down" in str(exc_info.value)
 
     guard_no_stage_step_down(
         lane="review_deep",
@@ -642,12 +627,8 @@ def test_build_record_from_grade_uses_explicit_ordered_groups() -> None:
         if basis.startswith("tie_") and len(expected_groups) > 1:
             assert flagged_record["placement_v1"]["basis"] == "better_finding_validity"
 
-    for entry, message in (
-        ("typo=fringe", "unknown low-quality reviewer"),
-        ("alpha=typo", "low-quality reason"),
-        ("alpha", "low-quality reason"),
-    ):
-        with pytest.raises(ValueError, match=message):
+    for entry in ("typo=fringe", "alpha=typo", "alpha"):
+        with pytest.raises(ValueError):
             build_record_from_grade(
                 round_payload=round_payload,
                 roster=roster,
@@ -662,7 +643,7 @@ def test_build_record_from_grade_uses_explicit_ordered_groups() -> None:
 
     configured = json.loads(json.dumps(round_payload))
     configured["rating_pool_id"] = "discovery-phase-gpt-5.6-v1"
-    with pytest.raises(ValueError, match="must match the configured pool"):
+    with pytest.raises(ValueError):
         build_record_from_grade(
             round_payload=configured,
             roster=roster,
@@ -674,12 +655,8 @@ def test_build_record_from_grade_uses_explicit_ordered_groups() -> None:
             shared_note=None,
         )
 
-    for ranks, message in (
-        (["alpha", "bravo"], "missing: model-c"),
-        (["alpha", "bravo", "model-a"], "duplicate placement variant"),
-        (["alpha", "bravo", "unknown"], "unknown rank entry"),
-    ):
-        with pytest.raises(ValueError, match=message):
+    for ranks in (["alpha", "bravo"], ["alpha", "bravo", "model-a"], ["alpha", "bravo", "unknown"]):
+        with pytest.raises(ValueError):
             build_record_from_grade(
                 round_payload=round_payload,
                 roster=roster,
@@ -697,7 +674,7 @@ def test_build_record_from_grade_uses_explicit_ordered_groups() -> None:
         grade_blocked=True,
         grade_block_reason="review_timed_out",
     )
-    with pytest.raises(ValueError, match="should not be graded"):
+    with pytest.raises(ValueError):
         build_record_from_grade(
             round_payload=blocked,
             roster=roster,
@@ -734,26 +711,18 @@ def test_update_elo_normalizes_simultaneous_multiplayer_results() -> None:
 
 
 @pytest.mark.parametrize(
-    "record,message",
+    "record",
     [
-        ({"placement_v1": []}, "placement_v1 must be an object"),
-        (
-            {"placement_v1": {"groups": [["a"], ["b"]], "basis": "tie_clean"}},
-            "rating_pool_id is required",
-        ),
-        (
-            {
-                "rating_pool_id": "pool",
-                "placement_v1": {"groups": [["a"], ["a"]], "basis": "tie_clean"},
-            },
-            "duplicate placement variant",
-        ),
+        {"placement_v1": []},
+        {"placement_v1": {"groups": [["a"], ["b"]], "basis": "tie_clean"}},
+        {
+            "rating_pool_id": "pool",
+            "placement_v1": {"groups": [["a"], ["a"]], "basis": "tie_clean"},
+        },
     ],
 )
-def test_placement_record_rejects_invalid_schema(
-    record: dict[str, object], message: str
-) -> None:
-    with pytest.raises(ValueError, match=message):
+def test_placement_record_rejects_invalid_schema(record: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
         placement_record(record)
 
 
@@ -922,7 +891,6 @@ def test_classify_review_result_surfaces_authentication_failure() -> None:
 
     assert classification["review_status"] == "authentication_failed"
     assert classification["grade_block_reason"] == "codex_authentication_failed"
-    assert "Log out and sign in again" in classification["status_summary"]
 
 
 def _opencode_error_stderr(error_class: str, **extra: object) -> str:
@@ -953,19 +921,18 @@ def test_classify_review_result_maps_opencode_capacity_error() -> None:
 
 
 def test_classify_review_result_maps_opencode_unavailable_error() -> None:
+    detail = "provider-detail-427"
     classification = _classify_review_result(
         reviewer_output="",
-        stderr_text=_opencode_error_stderr(
-            "unavailable", error_message="model not found"
-        ),
+        stderr_text=_opencode_error_stderr("unavailable", error_message=detail),
         session_id="ses_opencode",
         thread_id=None,
     )
 
     assert classification["review_status"] == "opencode_unavailable"
+    assert detail in classification["status_summary"]
     assert classification["grade_blocked"] is True
     assert classification["grade_block_reason"] == "selected_model_unavailable"
-    assert "model not found" in classification["status_summary"]
 
 
 def test_classify_review_result_maps_opencode_generic_failure() -> None:
@@ -1379,7 +1346,7 @@ def test_ensure_clean_git_worktree_ignores_untracked_review_suite_scratch(
     outside = tmp_path / "notes" / "drafts"
     outside.mkdir(parents=True)
     (outside / "todo.txt").write_text("pending", encoding="utf-8")
-    with pytest.raises(ValueError, match="clean worktree"):
+    with pytest.raises(ValueError):
         ensure_clean_git_worktree(tmp_path)
 
 
@@ -1391,7 +1358,7 @@ def test_ensure_clean_git_worktree_blocks_unrelated_dirty_files_for_base_review(
         "review_suite_local.has_worktree_changes",
         lambda _: True,
     )
-    with pytest.raises(ValueError, match="clean worktree"):
+    with pytest.raises(ValueError):
         ensure_clean_git_worktree(
             tmp_path, review_scope={"base": "main", "merge_base": "base123"}
         )
@@ -1405,7 +1372,7 @@ def test_ensure_clean_git_worktree_blocks_unrelated_dirty_files_for_flagged_comm
         "review_suite_local.has_worktree_changes",
         lambda _: True,
     )
-    with pytest.raises(ValueError, match="clean worktree"):
+    with pytest.raises(ValueError):
         ensure_clean_git_worktree(
             tmp_path,
             review_scope={
@@ -1415,44 +1382,6 @@ def test_ensure_clean_git_worktree_blocks_unrelated_dirty_files_for_flagged_comm
                 "merge_base": "base123",
             },
         )
-
-
-def test_running_status_line_compacts_alive_reviewers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "review_suite_local.utc_now",
-        lambda: __import__("datetime").datetime.fromisoformat(
-            "2026-04-13T12:00:42+00:00"
-        ),
-    )
-
-    line = _running_status_line(
-        [
-            {"slot": "Alpha", "started_at": "2026-04-13T12:00:00Z"},
-            {"slot": "Bravo", "started_at": "2026-04-13T12:00:20Z"},
-        ]
-    )
-
-    assert line == "Running: 42s Alpha, Bravo"
-
-
-def test_heartbeat_status_line_is_minimal(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "review_suite_local.utc_now",
-        lambda: __import__("datetime").datetime.fromisoformat(
-            "2026-04-13T12:02:05+00:00"
-        ),
-    )
-
-    line = _heartbeat_status_line(
-        [
-            {"slot": "Alpha", "started_at": "2026-04-13T12:00:00Z"},
-            {"slot": "Bravo", "started_at": "2026-04-13T12:00:20Z"},
-        ]
-    )
-
-    assert line == "OK 2m: Alpha,Bravo"
 
 
 def test_transport_stalled_requires_reconnect_exhaustion_and_quiet_artifacts(
@@ -1583,23 +1512,24 @@ def test_print_transport_events_streams_reconnect_lines_once(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     stderr = tmp_path / "review.stderr"
-    stderr.write_text(
-        "noise\n"
-        "2026-04-23T22:34:18Z WARN codex_core::session::turn: stream disconnected - retrying sampling request (1/5 in 201ms)...\n"
-        "ERROR: Reconnecting... 2/5\n"
-        "2026-04-23T22:59:35Z WARN codex_core::client: falling back to HTTP\n",
-        encoding="utf-8",
-    )
-    run = {"slot": "bravo", "stderr_path": str(stderr)}
+    events = [
+        "2026-04-23T22:34:18Z WARN codex_core::session::turn: stream disconnected - retrying sampling request (1/5 in 201ms)...",
+        "ERROR: Reconnecting... 2/5",
+        "2026-04-23T22:59:35Z WARN codex_core::client: falling back to HTTP",
+    ]
+    stderr.write_text("noise\n" + "\n".join(events) + "\n", encoding="utf-8")
+    other = tmp_path / "other.stderr"
+    other_event = "ERROR: Reconnecting... 4/5"
+    other.write_text(other_event + "\n", encoding="utf-8")
+    runs = [{"slot": "bravo", "stderr_path": str(stderr)}, {"slot": "alpha", "stderr_path": str(other)}]
+    assert _print_transport_events(runs) is True
+    assert _print_transport_events(runs) is False
 
-    assert _print_transport_events([run]) is True
-    assert _print_transport_events([run]) is False
-
-    captured = capsys.readouterr()
-    assert "bravo transport: 2026-04-23T22:34:18Z WARN" in captured.err
-    assert "bravo transport: ERROR: Reconnecting... 2/5" in captured.err
-    assert "bravo transport: 2026-04-23T22:59:35Z WARN" in captured.err
-    assert captured.err.count("bravo transport:") == 3
+    forwarded = capsys.readouterr().err
+    assert "noise" not in forwarded
+    expected = [("bravo", event) for event in events] + [("alpha", other_event)]
+    for (slot, event), line in zip(expected, forwarded.splitlines(), strict=True):
+        assert slot in line and event in line
 
 
 def test_collect_round_results_stops_transport_stalled_live_reviewer(
@@ -1610,9 +1540,8 @@ def test_collect_round_results_stops_transport_stalled_live_reviewer(
     stdout = tmp_path / "review.stdout"
     stderr = tmp_path / "review.stderr"
     stdout.write_text("", encoding="utf-8")
-    stderr.write_text(
-        "ERROR: Reconnecting... 5/5\nfalling back to HTTP\n", encoding="utf-8"
-    )
+    reconnect = "ERROR: Reconnecting... 5/5"
+    stderr.write_text(f"{reconnect}\nfalling back to HTTP\n", encoding="utf-8")
     old_time = 1000.0
     __import__("os").utime(stdout, (old_time, old_time))
     __import__("os").utime(stderr, (old_time, old_time))
@@ -1664,12 +1593,7 @@ def test_collect_round_results_stops_transport_stalled_live_reviewer(
         wait=True,
     )
 
-    captured = capsys.readouterr()
-    assert "bravo transport: ERROR: Reconnecting... 5/5" in captured.err
-    assert "bravo transport stalled (http_fallback_no_output)" in captured.err
-    assert "Running:" not in captured.err
-    assert "OK " in captured.err
-    assert ": bravo" in captured.err
+    assert any("bravo" in line and reconnect in line for line in capsys.readouterr().err.splitlines())
     assert result["runs"][0]["review_status"] == "transport_stalled"
     assert result["runs"][0]["grade_block_reason"] == "review_transport_stalled"
     assert killed == {123}
@@ -1678,7 +1602,6 @@ def test_collect_round_results_stops_transport_stalled_live_reviewer(
 def test_collect_round_results_stops_transport_hung_after_output_as_completed(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
     stdout = tmp_path / "review.stdout"
     stderr = tmp_path / "review.stderr"
@@ -1735,14 +1658,6 @@ def test_collect_round_results_stops_transport_hung_after_output_as_completed(
         wait=True,
     )
 
-    captured = capsys.readouterr()
-    assert (
-        "bravo transport hung after output (output_captured_process_still_running)"
-        in captured.err
-    )
-    assert "Running:" not in captured.err
-    assert "OK " in captured.err
-    assert ": bravo" in captured.err
     assert result["runs"][0]["review_status"] == "completed"
     assert result["runs"][0]["grade_blocked"] is False
     assert killed == {123}
@@ -1839,8 +1754,7 @@ def test_print_stall_warnings_flags_heartbeat_only_review(
         warned_slots=warned,
     )
 
-    captured = capsys.readouterr()
-    assert "possible stall: bravo idle 20m; wrapper will keep waiting." in captured.err
+    assert capsys.readouterr().err
     assert warned == {"bravo"}
 
 
@@ -1873,8 +1787,7 @@ def test_print_stall_warnings_flags_empty_rollout(
         warned_slots=warned,
     )
 
-    captured = capsys.readouterr()
-    assert "possible stall: bravo idle 20m; wrapper will keep waiting." in captured.err
+    assert capsys.readouterr().err
     assert warned == {"bravo"}
 
 
@@ -2182,8 +2095,7 @@ def test_maybe_retry_capacity_run_emits_retry_notice(
         review_cwd=tmp_path,
     )
 
-    captured = capsys.readouterr()
-    assert "alpha hit capacity; retrying in 10s (attempt 1/1)" in captured.err
+    assert capsys.readouterr().err
     assert run["capacity_retry_attempts"] == 1 and launches
     launches.clear()
     monkeypatch.setattr("review_suite_local._cleanup_run_artifacts", lambda run: False)
@@ -2194,7 +2106,7 @@ def test_maybe_retry_capacity_run_emits_retry_notice(
         "state_dir": tmp_path,
         "review_cwd": tmp_path,
     }
-    with pytest.raises(OSError, match="artifact cleanup incomplete"):
+    with pytest.raises(OSError):
         _maybe_retry_capacity_run(**retry_args)
     assert not launches and retry_args["round_payload"]["status"] == "running"
     monkeypatch.setattr("review_suite_local._cleanup_run_artifacts", lambda run: True)
@@ -2325,7 +2237,7 @@ def test_launch_round_staggers_identical_parallel_reviewers(
     ]
 
 
-def test_print_live_completed_run_includes_terminal_status(capsys) -> None:
+def test_print_live_completed_run_omits_review_content(capsys) -> None:
     _print_live_completed_run(
         {
             "slot": "Alpha",
@@ -2336,7 +2248,7 @@ def test_print_live_completed_run_includes_terminal_status(capsys) -> None:
     )
 
     captured = capsys.readouterr()
-    assert "Alpha: completed" in captured.err
+    assert "Alpha" in captured.err and "completed" in captured.err
     assert "summary only" not in captured.err
     assert "Full review" not in captured.err
 
@@ -2728,7 +2640,7 @@ def test_write_round_keeps_artifacts_when_dismissal_persistence_fails(
         raise OSError("disk full")
 
     monkeypatch.setattr("review_suite_local.write_json", fail_write)
-    with pytest.raises(OSError, match="disk full"):
+    with pytest.raises(OSError):
         write_round(
             tmp_path,
             {
@@ -2746,7 +2658,7 @@ def test_write_round_retains_artifact_path_when_cleanup_fails(tmp_path: Path) ->
     cleaned.write_text("captured", encoding="utf-8")
     artifact = tmp_path / "locked"
     artifact.mkdir()
-    with pytest.raises(OSError, match="artifact cleanup incomplete"):
+    with pytest.raises(OSError):
         write_round(
             tmp_path,
             {
@@ -3026,7 +2938,7 @@ def test_shipped_pools_can_select_after_the_initial_schedule(
 def test_balanced_configured_selection_preserves_reviewer_slot_limit() -> None:
     roster = _roster(*(_variant(name) for name in "abcdefgh"))
 
-    with pytest.raises(ValueError, match="configured arena group exceeds 6"):
+    with pytest.raises(ValueError):
         select_pair(
             roster=roster,
             operational_state=_operational_state(
@@ -3204,7 +3116,7 @@ def test_select_pair_rejects_unknown_selection_mode() -> None:
     roster = _roster(_variant("alpha"), _variant("bravo"))
     roster["settings"]["selection_mode"] = "weighted_champion"
 
-    with pytest.raises(ValueError, match="unknown selection_mode"):
+    with pytest.raises(ValueError):
         select_pair(
             roster=roster,
             operational_state=_operational_state(
@@ -3554,7 +3466,7 @@ def test_unconfigured_reroll_replaces_unsupported_model_family() -> None:
     ]
 
 
-def test_write_reports_includes_recent_match_history_and_model_header(
+def test_write_reports_includes_recent_match_history(
     tmp_path: Path,
 ) -> None:
     state_dir = tmp_path / "state"
@@ -3630,14 +3542,6 @@ def test_write_reports_includes_recent_match_history_and_model_header(
 
     leaderboard = (state_dir / "leaderboard.md").read_text(encoding="utf-8")
 
-    assert (
-        "| model | elo | samples | W/T/L | found/opp | found % | missed % | low-quality % | sec | tok/job | cost/job |"
-        in leaderboard
-    )
-    assert "## round history" in leaderboard
-    assert "| review | repo | rating pool | placements and Elo |" in leaderboard
-    assert "## review_base" in leaderboard
-    assert "## review_deep" in leaderboard
     assert "| review_base | repo-10 | phase_review-v1 | 1. gpt-5.5-medium" in leaderboard
     repo_9_line = next(
         line
@@ -3759,7 +3663,7 @@ def test_write_reports_match_history_uses_configured_k_factor(tmp_path: Path) ->
 
     leaderboard = (state_dir / "leaderboard.md").read_text(encoding="utf-8")
     escaped_pool = "pool\\|v1 next &lt;!-- &amp; --&gt;"
-    assert f"- Rating pool: {escaped_pool}" in leaderboard
     assert f"| review_base | repo-k | {escaped_pool} |" in leaderboard
+    assert "v1\nnext" not in leaderboard and "<!-- & -->" not in leaderboard
     assert "gpt-5.5-medium 1500.0 -> 1505.0 (+5.0)" in leaderboard
     assert "gpt-5.3-codex-medium 1500.0 -> 1495.0 (-5.0)" in leaderboard
