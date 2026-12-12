@@ -42,6 +42,11 @@ CODEX_REVIEW_BASE_INSTRUCTIONS = (
     "when resumed, assess the worker's replies against the original findings and new evidence."
 )
 
+SUBMISSION_REMINDER = (
+    "Your turn ended without the required submission. Submit your existing result now "
+    "without reviewing again; an empty records list is valid when you have nothing to report."
+)
+
 
 class ReviewerTurnError(RuntimeError):
     def __init__(self, message: str, result: dict):
@@ -266,6 +271,7 @@ def run_reviewer_turn(
     turn_id: UUID | None = None,
     patch_delta: dict[str, str] | None = None,
     interaction_diffs: dict[str, list[str]] | None = None,
+    submission_reminder: bool = False,
 ) -> dict:
     """Return provider metadata and independently submitted records for one review turn.
 
@@ -328,28 +334,31 @@ def run_reviewer_turn(
             f"\n\nCall `{prefix}resolve` once with all verdicts. {RESOLVE_RECORDS_DESCRIPTION} "
             f"Use `{prefix}file` if you find new regressions."
         )
-    prompt += f"\nUse seven-character Git commit references in finding text. {FINAL_PROSE_INSTRUCTION}"
-    if backend == "codex" and not interaction_diffs and (base or commit or commit_end):
-        prompt = codex_review_stdin_text(prompt=prompt, base=base, commit=commit, commit_end=commit_end)
-    if patch is not None:
-        prompt += f"\n\nTarget patch: {patch}. Read it first."
-        if patch_delta is not None:
-            old_base = patch_delta["reviewed_base"]
-            for label, start, end in (
-                ("Previously reviewed patch", old_base, patch_delta["reviewed_head"]),
-                ("Base changes", old_base, base),
-            ):
-                attachment = _write_target_patch(Namespace(base=start, commit=None, commit_end=end), root, patch.parent)
-                prompt += f"\n{label}: {attachment}."
+    if submission_reminder:
+        prompt = SUBMISSION_REMINDER + prompt
+    else:
+        prompt += f"\nUse seven-character Git commit references in finding text. {FINAL_PROSE_INSTRUCTION}"
+        if backend == "codex" and not interaction_diffs and (base or commit or commit_end):
+            prompt = codex_review_stdin_text(prompt=prompt, base=base, commit=commit, commit_end=commit_end)
+        if patch is not None:
+            prompt += f"\n\nTarget patch: {patch}. Read it first."
+            if patch_delta is not None:
+                old_base = patch_delta["reviewed_base"]
+                for label, start, end in (
+                    ("Previously reviewed patch", old_base, patch_delta["reviewed_head"]),
+                    ("Base changes", old_base, base),
+                ):
+                    attachment = _write_target_patch(Namespace(base=start, commit=None, commit_end=end), root, patch.parent)
+                    prompt += f"\n{label}: {attachment}."
+                    if backend == "opencode":
+                        command += ["--file", str(attachment)]
+        if backend != "codex" and interaction_diffs:
+            for index, (label, argv) in enumerate(interaction_diffs.items(), 1):
+                attachment = _patch_directory(backend, turn) / f"interaction-{index}.patch"
+                attachment.write_bytes(git(root, *argv))
+                prompt += f"\n{label} attachment: {attachment}"
                 if backend == "opencode":
                     command += ["--file", str(attachment)]
-    if backend != "codex" and interaction_diffs:
-        for index, (label, argv) in enumerate(interaction_diffs.items(), 1):
-            attachment = _patch_directory(backend, turn) / f"interaction-{index}.patch"
-            attachment.write_bytes(git(root, *argv))
-            prompt += f"\n{label} attachment: {attachment}"
-            if backend == "opencode":
-                command += ["--file", str(attachment)]
     cwd = effective_execution_cwd(root, allow_unsafe_windows_wsl_fallback) if backend == "codex" else root
     stdout_path, stderr_path = turn / "stdout.json", turn / "stderr.txt"
     with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
@@ -374,11 +383,36 @@ def run_reviewer_turn(
         turn_result["session_id"] = session_id or reported
         raise ReviewerTurnError(f"{backend} reviewer turn failed or lost its session{cause}", turn_result)
     required = "resolve" if confirmation is not None else "file"
+    if required not in turn_result["submissions"] and not submission_reminder:
+        # Some models end a clean review in prose without submitting; ask the same session once.
+        try:
+            reminded = run_reviewer_turn(
+                slot_dir=slot_dir, review_root=review_root, model=model_spec, reasoning_effort=reasoning_effort,
+                prompt="", base=base, commit=commit, commit_end=commit_end, session_id=reported,
+                confirmation=confirmation, service_tier=service_tier,
+                allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
+                patch_delta=patch_delta, interaction_diffs=interaction_diffs, submission_reminder=True,
+            )
+        except ReviewerTurnError as exc:
+            _add_turn_spend(exc.result, turn_result)
+            raise
+        return _add_turn_spend(reminded, turn_result)
     if required not in turn_result["submissions"]:
         turn_result["missing_receipt"] = True
         raise ReviewerTurnError(f"{backend} did not submit required findings {required} records{cause}", turn_result)
     turn_result["turn_dir"] = turn
     return turn_result
+
+
+def _add_turn_spend(result: dict, earlier: dict) -> dict:
+    usage = dict(result.get("usage") or {})
+    for key, value in (earlier.get("usage") or {}).items():
+        if isinstance(value, (int, float)) and isinstance(usage.get(key, 0), (int, float)):
+            usage[key] = usage.get(key, 0) + value
+    result["usage"] = usage
+    if result.get("cost_usd") is not None and earlier.get("cost_usd") is not None:
+        result["cost_usd"] += earlier["cost_usd"]
+    return result
 
 
 def _first_stderr_error(path: Path) -> str:
