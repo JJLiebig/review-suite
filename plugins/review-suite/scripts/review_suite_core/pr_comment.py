@@ -10,10 +10,21 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .comments import render_ledger_markdown
+from .comments import render_finding_markdown
 from .config import load_config
+from .orchestrator_profiles import step_label
 from .paths import cwd_path_from_normalized
+from .round_store import load_round
 from .workflow_state import current_branch
+
+
+def _reviewer_models(record: dict) -> dict:
+    # The cycle summary omits models. The round stores the actual run for each session.
+    try:
+        runs = load_round(Path(record["round_state_dir"]), record["round_id"])["runs"]
+    except (KeyError, ValueError, OSError):
+        runs = record.get("runs", [])
+    return {(run["slot"], run.get("session_id")): run.get("model") for run in runs}
 
 
 def render(state: dict) -> str:
@@ -25,7 +36,21 @@ def render(state: dict) -> str:
     ]
     if successor := (state.get("superseded_by") or {}).get("review"):
         lines.append(f"Superseded by {successor}: {state['superseded_by']['reason']}")
-    lines.extend(["", render_ledger_markdown(state["comments"]) or "No findings."])
+    groups = {}
+    for item in state["comments"]["items"]:
+        groups.setdefault(item["round_id"], []).append(item)
+    if not groups:
+        return "\n".join(lines) + "\n\nNo findings.\n"
+    rounds = {record["round_id"]: (i, record) for i, record in enumerate(state["rounds"], 1)}
+    for round_id, items in groups.items():
+        number, record = rounds.get(round_id, (None, {}))
+        label = f"Round {number}" if number else "Previous review"
+        title = step_label(items[0]["step"]).capitalize()
+        lines.extend(["", f"### {label} · {title}"])
+        models = _reviewer_models(record)
+        for item in items:
+            model = models.get((item["reviewer_slot"], item["reviewer_session_id"]))
+            lines.extend(["", render_finding_markdown(item, model)])
     return "\n".join(lines) + "\n"
 
 

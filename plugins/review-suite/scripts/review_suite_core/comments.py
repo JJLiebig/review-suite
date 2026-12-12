@@ -335,21 +335,44 @@ def render_ledger_for_prompt(ledger: Ledger) -> str:
     )
 
 
-def _indent(text: str, spaces: int) -> str:
-    return "\n".join(" " * spaces + line if line else "" for line in text.splitlines())
+def _markdown_event(item: Comment, event: dict) -> str:
+    actor = event["actor"].removeprefix("reviewer:")
+    action = {
+        "addressed": "confirmed the fix",
+        "withdraw": "withdrew the finding",
+        "maintain": "maintained the finding",
+        "decide_accept": "required a fix",
+        "decide_reject": "dismissed the finding",
+    }.get(event["kind"], event["kind"])
+    if "sha" in event:
+        action += f" at `{event['sha'][:7]}`"
+    if actor in {"worker", "caller"}:
+        actor = actor.capitalize()
+    line = f"> **{actor}** {action}"
+    if event.get("text"):
+        text = _display_finding_text(item, event["text"])
+        line += "<br>\n" + "\n".join(f"> {part}" for part in text.splitlines())
+    return line
 
 
-def render_ledger_markdown(ledger: Ledger) -> str:
-    return "\n\n".join(
-        "\n\n".join([
-            f"- {_location(item)} **({item['status']})**",
-            _indent(_display_finding_text(item, item["text"]), 2),
-            *(
-                f"  - {event['actor']}: {event['kind']}"
-                f"{' @' + event['sha'][:7] if 'sha' in event else ''}"
-                + ("\n\n" + _indent(_display_finding_text(item, event["text"]), 4) if event.get("text") else "")
-                for event in item["thread"]
-            ),
-        ])
-        for item in ledger["items"]
-    )
+def render_finding_markdown(item: Comment, model: str | None) -> str:
+    status = {
+        "decided_reject": "Dismissed by caller",
+        "not_addressed": "Needs changes",
+        "replied": "Awaiting review",
+    }.get(item["status"], item["status"].capitalize())
+    reviewer = f"**{item['reviewer_slot']}**"
+    if model:
+        reviewer += f" (`{model}`)"
+    text = _display_finding_text(item, item["text"])
+    summary, _, rest = text.partition(". ")
+    if len(text) > 300 and rest and "\n" not in text and summary.count("`") % 2 == 0:
+        text = f"{summary}.\n\n<details>\n<summary>Details</summary>\n\n{rest}\n\n</details>"
+    parts = [
+        f"#### `{item['severity']}` · Finding {item['id']} · {status}",
+        f"{reviewer} · `{item['path']}:{item['line']}`",
+        text,
+    ]
+    if item["thread"]:
+        parts.append("\n>\n".join(_markdown_event(item, event) for event in item["thread"]))
+    return "\n\n".join(parts)
