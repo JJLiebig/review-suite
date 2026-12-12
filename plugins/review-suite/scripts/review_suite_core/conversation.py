@@ -107,7 +107,7 @@ def round_items(state, record):
     ]
 
 
-def reply(state, replies, *, root, head, equivalent_head=None):
+def reply(state, replies, *, root, head, equivalent_head=None, new_base=None):
     record = current_round(state)
     # Validate tuple shape and coverage before inspecting any supplied SHAs.
     ledger = deepcopy(state["comments"])
@@ -129,7 +129,8 @@ def reply(state, replies, *, root, head, equivalent_head=None):
         )
         if not (
             sha.startswith(event["sha"].lower())
-            and is_ancestor(root, start, sha)
+            # After a rebase the fix descends from the new base instead of the reviewed head.
+            and (is_ancestor(root, start, sha) or (new_base and not is_ancestor(root, sha, new_base)))
             and is_ancestor(root, sha, head)
             and has_committed_diff(root, start, sha)
             and has_committed_diff(root, start, head)

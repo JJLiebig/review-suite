@@ -991,9 +991,18 @@ def test_fast_cap_accepts_only_the_head_with_recorded_low_severity_fixes(flow):
     assert not flow["turns"]
 
 
-def _merge_main_with_fix(repo, *, conflict):
+def _merge_main_with_fix(repo, *, conflict, rebase=False):
     _git(repo, "switch", "main")
     _commit_file(repo, "base.txt", "unrelated update", "base change")
+    if rebase:
+        # main takes the name the branch used, so the rebased patch must change too.
+        _commit_file(repo, "app.txt", "new default", "add default")
+        _git(repo, "switch", "change")
+        with pytest.raises(AssertionError):
+            _git(repo, "rebase", "main")
+        _commit_file(repo, "app.txt", "renumbered", "resolve")
+        _git(repo, "-c", "core.editor=true", "rebase", "--continue")
+        return _commit_file(repo, "app.txt", "corrected", "fix")
     if conflict:
         _commit_file(repo, "app.txt", "new default", "add default")
     _git(repo, "switch", "change")
@@ -1007,14 +1016,14 @@ def _merge_main_with_fix(repo, *, conflict):
     return fix
 
 
-@pytest.mark.parametrize("conflict", [True, False])
-def test_reply_after_merging_main_confirms_fix_at_merge_head(flow, conflict):
+@pytest.mark.parametrize("conflict,rebase", [(True, False), (False, False), (True, True)])
+def test_reply_after_merging_main_confirms_fix_at_merge_head(flow, conflict, rebase):
     repo = flow["repo"]
     flow["responses"].extend([[[{**FINDING, "severity": "P2"}], []], [[]]])
     flow["start"]()
     reviewed = _git(repo, "rev-parse", "HEAD")
     old_base = _git(repo, "rev-parse", "main")
-    fix = _merge_main_with_fix(repo, conflict=conflict)
+    fix = _merge_main_with_fix(repo, conflict=conflict, rebase=rebase)
     base = _git(repo, "rev-parse", "main")
     head = _git(repo, "rev-parse", "HEAD")
     flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "addressed"]]}

@@ -1322,12 +1322,12 @@ def _current_cycle_identity_if_compatible(
                 state.get("stage") in {STAGE_DECISION_PENDING, *conversation.STAGES}
                 and not str(base_drift.get("equivalent_reviewed_head") or "").strip()
             ):
-                # A merge keeps the reviewed history even when the resolution
-                # itself fixes the finding and no equivalent patch exists.
+                # A merge or rebase onto newer main can change the patch itself
+                # (conflict resolution, a renumbered migration). Replies stay valid;
+                # confirmation compares the old and new patch and checks base changes.
                 if not (
                     search_fix_ancestors and state["stage"] == "awaiting_reply"
                     and is_ancestor(review_root, expected_merge_base, current_merge_base)
-                    and is_ancestor(review_root, identity["head"], head)
                     and not is_ancestor(review_root, identity["head"], current_merge_base)
                 ):
                     return None
@@ -2382,9 +2382,13 @@ def _reply_cli(argv):
             root = cwd_path_from_normalized(state["identity"]["cwd"])
             equivalent = (live.get("base_drift") or {}).get("equivalent_reviewed_head")
             previous = equivalent or state["identity"]["head"]
-            if live["head"] != previous and not is_ancestor(root, previous, live["head"]):
+            moved = (live.get("base_drift") or {}).get("status") == "merged"
+            if live["head"] != previous and not moved and not is_ancestor(root, previous, live["head"]):
                 raise ValueError("The current head must descend from the reviewed head")
-            conversation.reply(state, replies, root=root, head=live["head"], equivalent_head=equivalent)
+            conversation.reply(
+                state, replies, root=root, head=live["head"], equivalent_head=equivalent,
+                new_base=live["merge_base"] if moved else None,
+            )
             state = _bind_live_head(state, live)
             if equivalent:
                 conversation.current_round(state)["equivalent_reviewed_head"] = equivalent
