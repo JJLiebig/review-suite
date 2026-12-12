@@ -74,8 +74,8 @@ def test_sticky_comment_follows_the_persisted_conversation(conversation_flow, gi
     assert len(github.calls) == calls
     conversation_flow["resolves"]["round-1-alpha"] = {"resolve": [[1, "maintain", "Actually reachable."]]}
     cli("reply", '[[1,"rejected","Excluded from deployment."]]')
-    assert "Excluded from deployment." in github.comment["body"]
-    assert "Actually reachable." in github.comment["body"]
+    lines = github.comment["body"].splitlines()
+    assert lines.index("> Excluded from deployment.") < lines.index("> Actually reachable.")
     assert cli("--decide", "1", "reject", "--reason", "Caller checked scope")["done"]
     assert "Caller checked scope" in github.comment["body"]
     calls = len(github.calls)
@@ -100,10 +100,10 @@ def test_comment_keeps_rounds_and_reviewer_exchanges_together(conversation_flow,
     flow["cli"]("reply", json.dumps([[2, "fixed", fix, "Removed the extra loop."]]))
     _, base, deslop, final = github.comment["body"].split("\n### ")
     summary, _, details = base.partition("</summary>")
-    assert "&lt;" in summary and text.strip() in details
-    assert "The last row is a footer." in details
-    assert FINDING["text"] in deslop and "Removed the extra loop." in deslop
-    assert final_finding["text"] in final
+    assert "&lt;" in summary and f"> {text.strip()}" in details
+    assert "> The last row is a footer." in details
+    assert f"> {FINDING['text']}" in deslop and "> Removed the extra loop." in deslop
+    assert f"> {final_finding['text']}" in final
 
 
 def test_sticky_comment_and_cli_abbreviate_commit_mentions(conversation_flow, github):

@@ -225,6 +225,13 @@ def branch_start_command(flow):
     return json.loads(value) if value.startswith('"') else value
 
 
+def assert_finding(output, finding_id, finding):
+    line = next(line for line in output.splitlines() if line.startswith(f"#{finding_id} "))
+    assert finding["severity"] in line
+    assert f"{finding['path']}:{finding['line']}" in line
+    assert finding["text"] in line
+
+
 def assert_branch_status(flow, by_id, *fields):
     branch = json.loads(flow["branch_status"]())
     keys = ("status", "next_action", "done", "comments", *fields)
@@ -268,7 +275,7 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
 
     if has_findings:
         finding, reply_command = output.splitlines()
-        assert finding == "#1 P1 app.txt:1 — The result is incorrect."
+        assert_finding(finding, 1, FINDING)
         public_id = re.search(r"reply --id (rvw_[a-z0-9]+)", reply_command)[1]
         assert len(flow["rounds"]) == 1
         assert mirrored == []
@@ -365,7 +372,7 @@ def test_combined_round_waits_and_only_comment_bearing_slot_resumes(flow):
     flow["responses"].append([[], [FINDING]])
     listed = flow["start"](raw=True)
     assert flow["closed"] == ["round-1-alpha"]
-    assert "#1 P1 app.txt:1" in listed
+    assert_finding(listed, 1, FINDING)
     assert "reply --id" in listed
     status = json.loads(cli("--show-status", "--json"))
     assert (status["status"], status["done"], status["comments"]["open"]) == (
@@ -377,7 +384,6 @@ def test_combined_round_waits_and_only_comment_bearing_slot_resumes(flow):
     assert_branch_status(flow, status)
     flow["resolves"]["round-1-bravo"] = {"resolve": [[1, "withdraw"]]}
     head = _git(flow["repo"], "rev-parse", "HEAD")
-    assert listed.splitlines()[0] == "#1 P1 app.txt:1 — The result is incorrect."
     assert len(listed.splitlines()) == 2
     assert cli("reply", '[[1,"rejected","This code is outside the deployed path."]]', raw=True) == (
         f"done: accepted {head[:7]}\n"
@@ -388,17 +394,17 @@ def test_combined_round_waits_and_only_comment_bearing_slot_resumes(flow):
 
 def test_grouped_cross_slot_fix_is_atomic_and_findings_keep_independent_ids(flow):
     cli = flow["cli"]
+    other = {**FINDING, "text": "A different defect."}
     flow["responses"].extend([
         [[{**FINDING, "path": "aaa.py"}, {**FINDING, "line": 10}],
-         [{**FINDING, "path": str(flow["repo"] / FINDING["path"])},
-          {**FINDING, "text": "A different defect."}]],
+         [{**FINDING, "path": str(flow["repo"] / FINDING["path"])}, other]],
         [[], []],
     ])
     listed = flow["start"](raw=True)
     assert [line.split()[0] for line in listed.splitlines() if line.startswith("#")] == [
         "#1", "#3", "#4", "#2",
     ]
-    assert "#4 P1 app.txt:1 — A different defect." in listed
+    assert_finding(listed, 4, other)
     before = flow["state"]()
     fix = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
     for ids, sha in [
@@ -577,12 +583,13 @@ def test_fast_cap_requires_escalation_for_blocking_fixes_and_retains_mixed_rejec
     assert_branch_status(flow, status)
     listed = cli(raw=True)
     assert listed == cli("--show-findings")
-    assert f"#2 P1 app.txt:1 — {FINDING['text']}" in listed
+    assert_finding(listed, 2, FINDING)
     assert "Outside the deployment" in listed
-    assert f"#3 P1 app.txt:1 — {FINDING['text']}" in listed
+    assert_finding(listed, 3, FINDING)
     assert second_fix[:7] in listed and "Correct second result" in listed
     assert "#1 " not in listed
-    assert "#4 P2 app.txt:1" in listed and "Intentional behavior" in listed
+    assert_finding(listed, 4, low)
+    assert "Intentional behavior" in listed
     assert "reply --id" not in listed and "--restart-mode base" in listed
     cli("--restart-brief", "Replace the brief", "--reason", "Try again", code=2)
     result = cli()
@@ -793,7 +800,7 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome
         result = cli("reply", "[]", "--full-suite", "passed", "--ci", "passed")
     elif outcome == "finding":
         output = cli(raw=True).splitlines()
-        assert output[0] == "#1 P1 app.txt:1 — The result is incorrect."
+        assert_finding(output[0], 1, FINDING)
         assert len(output) == 2 and f"reply --id {REVIEW_ID}" in output[1]
         result = cli("--show-status")
     else:
@@ -1112,7 +1119,8 @@ def test_confirming_status_and_resume_cost_receipt(flow):
 
 def test_fast_cap_leaves_unrelated_tip_unaccepted(flow):
     cli = flow["cli"]
-    flow["responses"].extend([[[FINDING], []], [[{**FINDING, "severity": "P2"}], []]])
+    low = {**FINDING, "severity": "P2"}
+    flow["responses"].extend([[[FINDING], []], [[low], []]])
     flow["start"]()
     before = _commit_file(flow["repo"], "app.txt", "first fix", "first fix")
     cli("reply", json.dumps([[1, "fixed", before, "First fix"]]))
@@ -1127,7 +1135,7 @@ def test_fast_cap_leaves_unrelated_tip_unaccepted(flow):
     status = json.loads(cli("--show-status", "--json"))
     assert not status["done"] and status.get("accepted_head") != unrelated
     listed = cli(raw=True)
-    assert "#2 P2 app.txt:1" in listed
+    assert_finding(listed, 2, low)
     assert fix[:7] in listed and "Second fix" in listed
 
 

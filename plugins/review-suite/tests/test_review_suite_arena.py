@@ -451,7 +451,12 @@ def test_cmd_costs_uses_cache_and_ignores_stale_legacy_lock(
     captured = capsys.readouterr()
     assert result == 0
     assert output.exists()
-    assert "# repo" in output.read_text(encoding="utf-8")
+    report = output.read_text(encoding="utf-8")
+    data_row = next(line for line in report.splitlines() if row.branch in line)
+    tokens, cost, total = data_row.strip("|").split("|")[-3:]
+    assert int(tokens) == row.tokens
+    assert cost.strip() == f"${row.cost_usd:.2f}"
+    assert total.strip() == f"${row.implementation_cost_usd + row.cost_usd:.2f}"
     assert "rows: 1" in captured.out
     assert "total_tokens: 456" in captured.out
     assert "total_cost_usd: 0.012345" in captured.out

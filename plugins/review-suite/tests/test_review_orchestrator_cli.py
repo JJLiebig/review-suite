@@ -3003,6 +3003,7 @@ def test_base_interaction_override_reason_and_status(monkeypatch, tmp_path, caps
         sys, "argv", ["review.py", *_without_state_dir_args(monkeypatch, args)]
     )
     assert review.main() != 0
+    capsys.readouterr()
     code, _ = _run_review(monkeypatch, [*args, "--reason", "Owner approved"])
     assert code == 0
     monkeypatch.setattr(

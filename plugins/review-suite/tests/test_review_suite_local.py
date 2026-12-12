@@ -1512,19 +1512,21 @@ def test_print_transport_events_streams_reconnect_lines_once(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     stderr = tmp_path / "review.stderr"
-    stderr.write_text(
-        "noise\n"
-        "2026-04-23T22:34:18Z WARN codex_core::session::turn: stream disconnected - retrying sampling request (1/5 in 201ms)...\n"
-        "ERROR: Reconnecting... 2/5\n"
-        "2026-04-23T22:59:35Z WARN codex_core::client: falling back to HTTP\n",
-        encoding="utf-8",
-    )
+    events = [
+        "2026-04-23T22:34:18Z WARN codex_core::session::turn: stream disconnected - retrying sampling request (1/5 in 201ms)...",
+        "ERROR: Reconnecting... 2/5",
+        "2026-04-23T22:59:35Z WARN codex_core::client: falling back to HTTP",
+    ]
+    stderr.write_text("noise\n" + "\n".join(events) + "\n", encoding="utf-8")
     run = {"slot": "bravo", "stderr_path": str(stderr)}
 
     assert _print_transport_events([run]) is True
     assert _print_transport_events([run]) is False
 
-    assert len(capsys.readouterr().err.splitlines()) == 3
+    forwarded = capsys.readouterr().err
+    assert "noise" not in forwarded
+    for event, line in zip(events, forwarded.splitlines(), strict=True):
+        assert event in line
 
 
 def test_collect_round_results_stops_transport_stalled_live_reviewer(
