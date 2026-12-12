@@ -3,9 +3,11 @@
 from collections import Counter
 from copy import deepcopy
 from datetime import UTC, datetime
+from html import escape
 from os.path import normcase
 from posixpath import normpath
 import re
+from textwrap import shorten
 from typing import Any
 
 Ledger = dict[str, Any]
@@ -335,21 +337,48 @@ def render_ledger_for_prompt(ledger: Ledger) -> str:
     )
 
 
-def _indent(text: str, spaces: int) -> str:
-    return "\n".join(" " * spaces + line if line else "" for line in text.splitlines())
+def _quote(text: str) -> str:
+    # A quote ends even an unclosed code fence before the next speaker or finding.
+    return "\n".join(f"> {part}" for part in text.splitlines())
 
 
-def render_ledger_markdown(ledger: Ledger) -> str:
-    return "\n\n".join(
-        "\n\n".join([
-            f"- {_location(item)} **({item['status']})**",
-            _indent(_display_finding_text(item, item["text"]), 2),
-            *(
-                f"  - {event['actor']}: {event['kind']}"
-                f"{' @' + event['sha'][:7] if 'sha' in event else ''}"
-                + ("\n\n" + _indent(_display_finding_text(item, event["text"]), 4) if event.get("text") else "")
-                for event in item["thread"]
-            ),
-        ])
-        for item in ledger["items"]
-    )
+def _markdown_event(item: Comment, event: dict) -> str:
+    actor = event["actor"].removeprefix("reviewer:")
+    action = {
+        "addressed": "confirmed the fix",
+        "withdraw": "withdrew the finding",
+        "maintain": "maintained the finding",
+        "decide_accept": "required a fix",
+        "decide_reject": "dismissed the finding",
+    }.get(event["kind"], event["kind"])
+    if "sha" in event:
+        action += f" at `{event['sha'][:7]}`"
+    if actor in {"worker", "caller"}:
+        actor = actor.capitalize()
+    line = f"**{actor}** {action}"
+    if event.get("text"):
+        line += "\n" + _quote(_display_finding_text(item, event["text"]))
+    return line
+
+
+def render_finding_markdown(item: Comment, model: str | None) -> str:
+    status = {
+        "decided_reject": "Dismissed by caller",
+        "not_addressed": "Needs changes",
+        "replied": "Awaiting review",
+    }.get(item["status"], item["status"].capitalize())
+    reviewer = f"**{item['reviewer_slot']}**"
+    if model:
+        reviewer += f" (`{model}`)"
+    text = _display_finding_text(item, item["text"])
+    body = _quote(text)
+    if len(text) > 300:
+        first = re.split(r"(?<=[.!?])\s+(?=[A-Z])", text, maxsplit=1)[0]
+        preview = shorten(first, width=160, placeholder="…")
+        body = f"<details>\n<summary>{escape(preview)}</summary>\n\n{body}\n\n</details>"
+    return "\n\n".join([
+        f"#### `{item['severity']}` · Finding {item['id']} · {status}",
+        f"{reviewer} · `{item['path']}:{item['line']}`",
+        body,
+        *(_markdown_event(item, event) for event in item["thread"]),
+    ])
