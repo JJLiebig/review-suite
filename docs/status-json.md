@@ -68,8 +68,25 @@ The `comments` object counts findings
 by status. Its keys are `open`, `replied`, `not_addressed`, `deadlock`,
 `addressed`, `withdrawn`, and `decided_reject`.
 
-An unsuperseded decided `reslice` or `replan` cycle reports `done: false` and `next_action: "restart_brief"` in
-both status modes. Use the linked-successor command shown in text status.
+After three distinct blocking fix heads, status enters `convergence_pause`
+with `done` set to `false`, `next_action` set to `caller_decision`, and
+`convergence.recommendations` set to `["CONTINUE"]`. The caller can grant one
+`CONTINUE` so a fourth fix receives normal verification. When further blocking
+findings remain after that fourth fix, the pause keeps `next_action` at
+`caller_decision`, allows disputes by reply, and offers `["EXCEPTION"]`.
+Split or redesign outside review or grant one corrective revision and verification
+via `--convergence-decision exception --reason "<one concrete change and why>"`.
+Any subsequent convergence pause sets `next_action` to `split_or_redesign`
+with no `convergence.recommendations`.
+
+While `status` is `convergence_pause`, `convergence.paused_head` contains the
+full recorded commit SHA. Once a decision is made, `convergence.decisions`
+accumulates entries with `decision` (`CONTINUE` or `EXCEPTION`), `review`
+(review ID at the pause), `head` (full paused SHA), and `reason` (present only
+for `EXCEPTION`). The `convergence` object records `accepted_findings_heads`
+(count), `continue_used`, `exception_used`, and `exception_reason` when granted,
+persisting them across linked brief or mode restarts and acceptance.
+
 For any supported `--restart-brief`, the current head and merge-base must
 equal or descend from the corresponding recorded commits.
 

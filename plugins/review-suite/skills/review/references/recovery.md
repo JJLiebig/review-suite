@@ -21,10 +21,15 @@ Use the existing review id. Here, `review.py` means
   Acceptance returns the finding for a fix.
 - At the fast cap, use `--restart-mode base --reason "<why>"` if findings
   still require review. Use `deep` for stricter review.
-- At convergence, the caller records `--convergence-decision continue`,
-  `replan` or `reslice`. Continue grants one extra round when offered.
-  After an approved replan or reslice, use
-  `--restart-brief "<new brief>" --reason "<why>"` for the linked successor.
+- After three distinct blocking fixes, check what approved requirement would
+  fail without the change and whether it could be simpler. The caller can grant
+  one more fix with `--convergence-decision continue`.
+- Verify that fix normally. Dispute unsupported findings by reply. For another
+  real blocker, split or redesign outside review, or have the caller grant one
+  corrective revision with `--convergence-decision exception --reason "<change and why>"`.
+  Verify it normally. Further blockers require a split or redesign.
+- For a changed brief use `--restart-brief "<new brief>" --reason "<why>"`.
+  Linked brief and mode changes keep the fix count and prior decisions.
   Keep the same clean worktree, branch and base ref. HEAD and merge-base must
   equal or descend from the recorded commits.
 - Recover an older cycle with the emitted `--restart-brief` or

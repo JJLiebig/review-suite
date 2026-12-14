@@ -6,7 +6,7 @@ from hashlib import blake2s
 from pathlib import Path
 from typing import Any
 
-from .comments import has_open_p1, new_ledger
+from .comments import PENDING, has_open_p1, new_ledger, requires_correctness_review
 from .cycle_status import (
     CONVERGENCE_DECISIONS as CONVERGENCE_DECISIONS,
     DEFAULT_ACCEPTED_FINDINGS_LIMIT as DEFAULT_ACCEPTED_FINDINGS_LIMIT,
@@ -281,34 +281,26 @@ def _set_stage(
 
 
 def record_convergence_decision(
-    state: dict[str, Any], *, decision: str
+    state: dict[str, Any], *, decision: str, reason: str | None = None
 ) -> dict[str, Any]:
     resolved = _required_text(decision, field="decision").upper()
-    if resolved not in CONVERGENCE_DECISIONS:
-        raise ValueError(
-            f"convergence decision must be one of: {', '.join(sorted(CONVERGENCE_DECISIONS))}"
-        )
+    if state.get("stage") != "convergence_pause" or resolved not in convergence_summary(state).get("recommendations", []):
+        raise ValueError(f"{resolved} is not available at this stage")
     next_state = _copy_state(state)
     convergence = _convergence(next_state)
-    if (
-        convergence.get("status") == "DECIDED"
-        and convergence.get("decision") == resolved
-    ):
-        return next_state
-    if convergence.get("status") != "DECISION_REQUIRED":
-        raise ValueError("no convergence decision is required")
-    if resolved == "CONTINUE" and convergence.get("continue_used"):
-        raise ValueError("CONTINUE is available once per review cycle")
-    convergence["decisions"].append(
-        {"decision": resolved, "reason": convergence.get("reason")}
-    )
-    convergence["decision"] = resolved
-    if resolved == "CONTINUE":
-        convergence.update(status="ACTIVE", continue_used=True, continue_pending=True)
-        next_state["stage"] = "ready"
+    pending = [item for item in state["comments"]["items"] if item["status"] in PENDING]
+    if resolved == "EXCEPTION":
+        convergence["exception_reason"] = _required_text(reason, field="--reason")
+        convergence["exception_used"] = True
+        convergence["exception_findings"] = [item["id"] for item in pending if requires_correctness_review(item)]
     else:
-        convergence["status"] = "DECIDED"
-        _set_stage(next_state, "convergence-decided")
+        convergence["continue_used"] = True
+    convergence["decisions"].append(_compact({
+        "decision": resolved, "review": state["public_id"], "head": state["identity"]["head"],
+        "reason": convergence.get("exception_reason"),
+    }))
+    convergence.update(status="ACTIVE", decision=resolved, reason=None)
+    next_state["stage"] = "awaiting_reply" if pending else "ready"
     return next_state
 
 
@@ -807,7 +799,6 @@ def record_clean_decision(
         command=DECISION_CLEAN,
     )
     next_state.setdefault("review_heads", {})["last_reviewed_head"] = head
-    _convergence(next_state).pop("continue_pending", None)
     completed_profile_step = False
     profile_step = _profile_step_for_round(next_state, round_id)
     if profile_step:

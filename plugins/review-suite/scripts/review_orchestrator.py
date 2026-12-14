@@ -52,7 +52,7 @@ from review_suite_core.orchestrator_profiles import (
     resolve_orchestrator_profile,
 )
 from review_suite_core.review_backend import split_review_backend_model
-from review_suite_core.review_branch_status import cmd_status as cmd_branch_status
+from review_suite_core.review_branch_status import cmd_status as cmd_branch_status, convergence_action
 from review_suite_core.cycle_status import (
     LEGACY_RESTART_ARGS,
     LEGACY_RESTART_NOTE,
@@ -62,7 +62,7 @@ from review_suite_core.cycle_status import (
     _short_sha,
     _validation_summary,
     add_status_arguments,
-    convergence_restart_decision,
+    _effective_findings_heads,
     conversation_next_action,
     conversation_status,
     cycle_status_fields,
@@ -1902,6 +1902,12 @@ def _create_successor_cycle(
             raise ValueError("review cycle already has a different successor brief")
         return _copy_runtime_options(existing, state), True
     replacement = _copy_runtime_options(replacement, state)
+    previous = state.get("convergence") or {}
+    replacement["convergence"].update({
+        key: deepcopy(previous[key]) for key in ("continue_used", "exception_used", "exception_reason", "decisions")
+        if key in previous
+    })
+    replacement["convergence"]["accepted_findings_heads"] = deepcopy(_effective_findings_heads(state))
     replacement["comments"] = comments.carry_forward_decisions(state.get("comments") or comments.new_ledger())
     if arena_disabled:
         replacement["arena_disabled"] = (
@@ -1976,6 +1982,8 @@ def _restart_cycle(
     state: dict[str, Any], *, state_dir: Path, target_mode: str, reason: str
 ) -> dict[str, Any]:
     _validate_restart_mode(state, target_mode)
+    if state.get("stage") == "convergence_pause":
+        raise ValueError("Resolve the convergence pause before changing mode")
     return _start_successor_cycle(
         state,
         state_dir=state_dir,
@@ -2248,7 +2256,7 @@ def _collect_findings(state, *, state_dir, persist=True):
     if conversation.round_items(state, record):
         if record["lane"] != "base-interaction":
             state["validation"]["review_green"] = "unknown"
-        state["stage"] = "awaiting_reply"
+        conversation.update_stage(state, record)
     else:
         state = _finish_findings(state, record)
     if persist:
@@ -2275,13 +2283,6 @@ def _advance_conversation(state, *, state_dir):
             item for item in open_items
             if not needs_fresh or item["thread"][-1]["kind"] == "rejected"
         ]
-        if not recovering and needs_fresh:
-            convergence = state["convergence"]
-            heads = convergence["accepted_findings_heads"]
-            if len(heads) >= (4 if convergence.get("continue_used") else 3):
-                convergence.update(status="DECISION_REQUIRED", reason="budget_exhausted", decision=None)
-                state["stage"] = "convergence_pause"
-                return state
         fresh = not recovering and needs_fresh and not to_confirm
         if fresh:
             comments.supersede_round(state["comments"], round_id=record["round_id"])
@@ -2370,7 +2371,7 @@ def _reply_cli(argv):
     state_dir, state = _load_cycle_and_state_dir(Path(default_state_dir()).resolve(), args.id)
     with _lock_cycle(state_dir, state) as state, quiet_review_progress():
         _require_current_cycle(state)
-        if replies and state["stage"] != "awaiting_reply":
+        if replies and state["stage"] not in {"awaiting_reply", "convergence_pause"}:
             raise ValueError("Review is not awaiting replies")
         if not replies and any(item["status"] in comments.PENDING for item in state["comments"]["items"]):
             raise ValueError("Reply to every pending finding")
@@ -2611,27 +2612,8 @@ def _action_payload(
             "cmd": _review_command(public_id, *LEGACY_RESTART_ARGS, state_dir=state_dir),
             "note": LEGACY_RESTART_NOTE,
         }
-    if stage in {"convergence_pause", "convergence-decided"}:
-        if convergence_restart_decision(state):
-            return {
-                "cmd": _review_command(public_id, "--restart-brief", "MARKDOWN", "--reason", "REASON", state_dir=state_dir),
-                "note": "Start one linked successor with the approved narrowed or revised brief.",
-            }
-        convergence = convergence_summary(state)
-        if convergence.get("status") != "DECISION_REQUIRED":
-            return None
-        return {
-            "choices": {
-                decision: _review_command(
-                    public_id,
-                    "--convergence-decision",
-                    decision.lower(),
-                    state_dir=state_dir,
-                )
-                for decision in convergence["recommendations"]
-            },
-            "note": "At this checkpoint, reassess how to deliver the same feature and record an available decision: CONTINUE grants the one permitted extra fix/review round, REPLAN revises the implementation plan, and RESLICE splits the work into smaller reviewable changes.",
-        }
+    if stage == "convergence_pause":
+        return convergence_action(state, public_id)
     if stage == STAGE_ABORTED and isinstance(state.get("superseded_by"), dict):
         replacement = dict(state.get("superseded_by") or {})
         replacement_id = str(replacement.get("review") or "").strip()
@@ -2735,7 +2717,7 @@ def _render_worker(state, *, state_dir):
                         write_text(f"done: accepted {head[:7]}")
                         return 0
                     summary = review_ladder_summary(saved, current_head=_identity_head(saved))
-    if not legacy and stage in {"awaiting_reply", "deadlock", "fast_cap"}:
+    if not legacy and stage in {"awaiting_reply", "deadlock", "fast_cap", "convergence_pause"}:
         lines = comments.render_findings_list(
             state["comments"], round_id=conversation.current_round(state)["round_id"],
             include_replied=stage == "fast_cap",
@@ -2753,18 +2735,16 @@ def _render_worker(state, *, state_dir):
     if not legacy and stage == "ready" and conversation.current_round(state).get("confirmation_failed"):
         blocked = True
         write_text("Reviewer confirmation failed. Retry this review to recover.")
-    if choices := action.get("choices"):
-        write_text("Caller decision required.")
-        write_text(_review_command(state["public_id"], "--convergence-decision", "|".join(choice.lower() for choice in choices), state_dir=state_dir))
-    else:
-        next_command = action.get("next")
-        if next_command:
-            write_text(_review_command(state["public_id"], "--show-findings", state_dir=state_dir))
-        if note := action.get("note"):
-            write_text(note)
+    if next_command := action.get("next"):
+        write_text(_review_command(state["public_id"], "--show-findings", state_dir=state_dir))
+    if note := action.get("note"):
+        write_text(note)
+    if action.get("cmd") or stage != "convergence_pause":
         write_text(action.get("cmd") or _review_command(state["public_id"], "--show-status", state_dir=state_dir))
-        if next_command:
-            write_text(next_command)
+    for command in action.get("choices", {}).values():
+        write_text(command)
+    if next_command:
+        write_text(next_command)
     # A blocked round exits non-zero so callers can tell it from progress.
     return 3 if blocked else 0
 
@@ -3117,16 +3097,17 @@ def main() -> int:
             raise ValueError("--decide requires --reason and cannot be combined with other actions")
         if args.convergence_decision and any(
             value for key, value in vars(args).items()
-            if key not in {"id", "cd", "convergence_decision"}
+            if key not in {"id", "cd", "convergence_decision", "reason"}
         ):
             raise ValueError("--convergence-decision cannot be combined with other actions")
         if args.reason and not (
             args.restart_mode
             or has_restart_brief
             or args.decide
+            or args.convergence_decision == "exception"
         ):
             raise ValueError(
-                "--reason requires --restart-mode, --restart-brief, or --decide"
+                "--reason requires --restart-mode, --restart-brief, --decide, or --convergence-decision exception"
             )
         if args.restart_mode and (
             has_restart_brief
@@ -3235,14 +3216,11 @@ def main() -> int:
                     return _render_worker(_drive_review(saved, state_dir=state_dir), state_dir=state_dir)
             if args.convergence_decision:
                 state = record_convergence_decision(
-                    state, decision=str(args.convergence_decision)
+                    state, decision=str(args.convergence_decision), reason=args.reason,
                 )
-                if str(args.convergence_decision).upper() == "CONTINUE":
-                    with quiet_review_progress():
-                        saved = _save_and_mirror(state_dir, state)
-                        return _render_worker(_drive_review(saved, state_dir=state_dir), state_dir=state_dir)
-                saved = _save_and_mirror(state_dir, state)
-                return _render_worker(saved, state_dir=state_dir)
+                with quiet_review_progress():
+                    saved = _save_and_mirror(state_dir, state)
+                    return _render_worker(_drive_review(saved, state_dir=state_dir), state_dir=state_dir)
             if args.restart_mode:
                 state = _restart_cycle(
                     state,
