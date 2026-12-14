@@ -157,7 +157,7 @@ def _restart_deep_action(
     state: dict[str, object], public_id: str
 ) -> dict[str, object] | None:
     stage = str(state.get("stage") or "").strip()
-    if stage in ORCHESTRATOR_HIDDEN_STAGES or isinstance(
+    if stage == "deadlock" or stage in ORCHESTRATOR_HIDDEN_STAGES or isinstance(
         state.get("superseded_by"), dict
     ):
         return None

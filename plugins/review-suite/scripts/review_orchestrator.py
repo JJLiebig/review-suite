@@ -1326,7 +1326,7 @@ def _current_cycle_identity_if_compatible(
                 # (conflict resolution, a renumbered migration). Replies stay valid;
                 # confirmation compares the old and new patch and checks base changes.
                 if not (
-                    search_fix_ancestors and state["stage"] == "awaiting_reply"
+                    search_fix_ancestors and state["stage"] in {"awaiting_reply", "convergence_pause"}
                     and is_ancestor(review_root, expected_merge_base, current_merge_base)
                     and not is_ancestor(review_root, identity["head"], current_merge_base)
                 ):
@@ -1984,8 +1984,8 @@ def _restart_cycle(
     state: dict[str, Any], *, state_dir: Path, target_mode: str, reason: str
 ) -> dict[str, Any]:
     _validate_restart_mode(state, target_mode)
-    if state.get("stage") == "convergence_pause":
-        raise ValueError("Resolve the convergence pause before changing mode")
+    if state.get("stage") in {"convergence_pause", "deadlock"}:
+        raise ValueError("Resolve the pending caller decision before changing mode")
     return _start_successor_cycle(
         state,
         state_dir=state_dir,

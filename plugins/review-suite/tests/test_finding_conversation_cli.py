@@ -558,6 +558,26 @@ def test_deadlock_keeps_the_reviewer_reason_when_a_worker_rejects_after_a_fix(fl
     assert len(flow["turns"]) == 1
 
 
+def test_deadlock_on_third_blocking_fix_cannot_skip_the_challenge(flow):
+    cli = flow["cli"]
+    low = {**FINDING, "severity": "P2"}
+    flow["responses"].extend([[[FINDING], []], [[FINDING], []], [[low], []]])
+    flow["start"]("base")
+    flow["resolves"]["round-3-alpha"] = {
+        "resolve": [[3, "maintain", "Still reachable"]], "file": [FINDING],
+    }
+    for i in range(1, 4):
+        fix = _commit_file(flow["repo"], "app.txt", f"fix {i}", "fix")
+        cli("reply", json.dumps([[i, "fixed", fix, "Correct the result"]]))
+    third = _commit_file(flow["repo"], "app.txt", "fix regression", "fix")
+    reply = [[3, "rejected", "No affected callers"], [4, "fixed", third, "Fix regression"]]
+    assert cli("reply", json.dumps(reply))["status"] == "deadlock"
+    cli("--restart-mode", "deep", "--reason", "Same head", code=2)
+    result = cli("--decide", "3", "reject", "--reason", "Verified deployment")
+    assert result["status"] == "convergence_pause"
+    assert result["convergence"]["recommendations"] == ["CONTINUE"]
+
+
 def test_fast_cap_requires_escalation_for_blocking_fixes_and_retains_mixed_rejections(
     flow,
 ):
@@ -698,7 +718,10 @@ def test_verify_final_fix_and_pause_only_for_another_blocker(flow, outcome):
     cli("--convergence-decision", "exception", "--reason", "Too early", code=2)
     assert cli("--convergence-decision", "continue")["status"] == "awaiting_reply"
     fourth = _commit_file(flow["repo"], "app.txt", "fix 4", "fix")
-    flow["responses"].extend([[[FINDING] if outcome != "clean" else [], []], [[]]])
+    findings = [FINDING] if outcome != "clean" else []
+    if outcome == "dispute":
+        findings.append({**FINDING, "severity": "P2"})
+    flow["responses"].extend([[findings, []], [[]]])
     output = cli("reply", json.dumps([[4, "fixed", fourth, "Correct the result"]]), raw=True)
     decisions = [{"decision": "CONTINUE", "review": REVIEW_ID, "head": third}]
     last = fourth
@@ -711,8 +734,14 @@ def test_verify_final_fix_and_pause_only_for_another_blocker(flow, outcome):
         assert status["convergence"]["paused_head"] == fourth
         cli("--convergence-decision", "continue", code=2)
         cli("--convergence-decision", "exception", "--reason", " ", code=2)
-        flow["resolves"]["round-5-alpha"] = {"resolve": [[5, "maintain", "Still reachable"]]}
-        assert cli("reply", '[[5,"rejected","Unreachable"]]')["status"] == "deadlock"
+        replies = [[5, "rejected", "Unreachable"]]
+        verdicts = [[5, "maintain", "Still reachable"]]
+        if outcome == "dispute":
+            last = _merge_main_with_fix(flow["repo"], conflict=True)
+            replies.append([6, "fixed", last, "Resolve alias conflict"])
+            verdicts.append([6, "addressed"])
+        flow["resolves"]["round-5-alpha"] = {"resolve": verdicts}
+        assert cli("reply", json.dumps(replies))["status"] == "deadlock"
         if outcome == "exception":
             last = _commit_file(flow["repo"], "app.txt", "fix 5", "fix")
             cli("--restart-mode", "deep", "--reason", "Escalate with unrecorded fix", code=2)
