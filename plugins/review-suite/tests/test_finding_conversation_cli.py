@@ -558,6 +558,26 @@ def test_deadlock_keeps_the_reviewer_reason_when_a_worker_rejects_after_a_fix(fl
     assert len(flow["turns"]) == 1
 
 
+def test_deadlock_on_third_blocking_fix_cannot_skip_the_challenge(flow):
+    cli = flow["cli"]
+    low = {**FINDING, "severity": "P2"}
+    flow["responses"].extend([[[FINDING], []], [[FINDING], []], [[low], []]])
+    flow["start"]("base")
+    flow["resolves"]["round-3-alpha"] = {
+        "resolve": [[3, "maintain", "Still reachable"]], "file": [FINDING],
+    }
+    for i in range(1, 4):
+        fix = _commit_file(flow["repo"], "app.txt", f"fix {i}", "fix")
+        cli("reply", json.dumps([[i, "fixed", fix, "Correct the result"]]))
+    third = _commit_file(flow["repo"], "app.txt", "fix regression", "fix")
+    reply = [[3, "rejected", "No affected callers"], [4, "fixed", third, "Fix regression"]]
+    assert cli("reply", json.dumps(reply))["status"] == "deadlock"
+    cli("--restart-mode", "deep", "--reason", "Same head", code=2)
+    result = cli("--decide", "3", "reject", "--reason", "Verified deployment")
+    assert result["status"] == "convergence_pause"
+    assert result["convergence"]["recommendations"] == ["CONTINUE"]
+
+
 def test_fast_cap_requires_escalation_for_blocking_fixes_and_retains_mixed_rejections(
     flow,
 ):
@@ -608,10 +628,31 @@ def test_fast_cap_requires_escalation_for_blocking_fixes_and_retains_mixed_rejec
     ]
     assert successor != REVIEW_ID
     assert flow["state"]()["superseded_by"]["review"] == successor
-    assert (
-        load_cycle_by_public_id(flow["state_dir"], successor)["mode"]["effective"]
-        == "base"
-    )
+    replacement = load_cycle_by_public_id(flow["state_dir"], successor)
+    assert replacement["mode"]["effective"] == "base"
+    assert replacement["convergence"]["accepted_findings_heads"] == [{"head": fix}, {"head": second_fix}]
+
+
+def test_third_fix_at_fast_cap_needs_continue_and_stricter_review(flow, monkeypatch):
+    cli = flow["cli"]
+    flow["responses"].extend([[[FINDING], []], [[], []], [[FINDING], []], [[FINDING], []]])
+    flow["start"]()
+    first = _commit_file(flow["repo"], "app.txt", "first fix", "fix")
+    assert cli("reply", json.dumps([[1, "fixed", first, "First fix"]]))["done"]
+    replacement = cli("--restart-brief", "Check public aliases", "--reason", "Expanded requirements")
+    monkeypatch.setattr(sys.modules[__name__], "REVIEW_ID", replacement["review"])
+    for i in (2, 3):
+        fix = _commit_file(flow["repo"], "app.txt", f"fix {i}", "fix")
+        result = cli("reply", json.dumps([[i, "fixed", fix, "Correct alias"]]))
+    assert result["status"] == "convergence_pause"
+    assert result["convergence"]["recommendations"] == ["CONTINUE"]
+    cli("--restart-mode", "base", "--reason", "Escalate", code=2)
+    assert cli("--convergence-decision", "continue")["status"] == "fast_cap"
+    assert len(flow["rounds"]) == 4
+    flow["responses"].append([[], []])
+    successor = cli("--restart-mode", "base", "--reason", "Escalate")
+    assert successor["convergence"]["accepted_findings_heads"] == 3
+    assert successor["convergence"]["continue_used"]
 
 
 def test_low_severity_confirmation_uses_committed_interdiff(flow):
@@ -661,27 +702,84 @@ def test_second_fast_round_can_be_collected_before_capping_failed_retry(
     assert len(flow["rounds"]) == 2
 
 
-def test_three_fresh_fixes_pause_and_continue_is_available_once(flow):
+@pytest.mark.parametrize("outcome", ["clean", "dispute", "exception"])
+def test_verify_final_fix_and_pause_only_for_another_blocker(flow, outcome):
     cli = flow["cli"]
     flow["responses"].extend([[[FINDING], []] for _ in range(4)])
     flow["start"]("base")
     for i in range(1, 4):
-        fix = _commit_file(flow["repo"], "app.txt", f"fix {i}", "fix")
-        result = cli("reply", json.dumps([[i, "fixed", fix, "Correct the result"]]))
-        if i < 3:
-            assert not result["done"]
-            assert result["status"] == "awaiting_reply"
-    assert result["status"] == "convergence_pause"
+        third = _commit_file(flow["repo"], "app.txt", f"fix {i}", "fix")
+        output = cli("reply", json.dumps([[i, "fixed", third, "Correct the result"]]), raw=True)
     status = json.loads(cli("--show-status", "--json"))
     assert (status["status"], status["done"]) == ("convergence_pause", False)
-    assert "--convergence-decision continue" in result["Action"]["choices"]["CONTINUE"]
+    assert status["convergence"]["recommendations"] == ["CONTINUE"]
+    assert status["convergence"]["paused_head"] == third
+    assert "--convergence-decision continue" in output
+    cli("--convergence-decision", "exception", "--reason", "Too early", code=2)
     assert cli("--convergence-decision", "continue")["status"] == "awaiting_reply"
-    fix = _commit_file(flow["repo"], "app.txt", "fix 4", "fix")
-    output = cli("reply", json.dumps([[4, "fixed", fix, "Correct the result"]]), raw=True)
-    assert "replan|reslice" in output
-    assert output.count("--convergence-decision") == 1
-    assert flow["state"]()["stage"] == "convergence_pause"
-    assert len(flow["rounds"]) == 4
+    fourth = _commit_file(flow["repo"], "app.txt", "fix 4", "fix")
+    findings = [FINDING] if outcome != "clean" else []
+    if outcome == "dispute":
+        findings.append({**FINDING, "severity": "P2"})
+    flow["responses"].extend([[findings, []], [[]]])
+    output = cli("reply", json.dumps([[4, "fixed", fourth, "Correct the result"]]), raw=True)
+    decisions = [{"decision": "CONTINUE", "review": REVIEW_ID, "head": third}]
+    last = fourth
+    if outcome != "clean":
+        assert_finding(output, 5, FINDING)
+        assert "--convergence-decision exception --reason" in output
+        status = json.loads(cli("--show-status", "--json"))
+        assert_branch_status(flow, status)
+        assert status["convergence"]["recommendations"] == ["EXCEPTION"]
+        assert status["convergence"]["paused_head"] == fourth
+        cli("--convergence-decision", "continue", code=2)
+        cli("--convergence-decision", "exception", "--reason", " ", code=2)
+        replies = [[5, "rejected", "Unreachable"]]
+        verdicts = [[5, "maintain", "Still reachable"]]
+        if outcome == "dispute":
+            last = _merge_main_with_fix(flow["repo"], conflict=True)
+            replies.append([6, "fixed", last, "Resolve alias conflict"])
+            verdicts.append([6, "addressed"])
+        flow["resolves"]["round-5-alpha"] = {"resolve": verdicts}
+        assert cli("reply", json.dumps(replies))["status"] == "deadlock"
+        if outcome == "exception":
+            last = _commit_file(flow["repo"], "app.txt", "fix 5", "fix")
+            cli("--restart-mode", "deep", "--reason", "Escalate with unrecorded fix", code=2)
+        verdict = "reject" if outcome == "dispute" else "accept"
+        cli("--decide", "5", verdict, "--reason", "Checked deployment")
+    if outcome == "exception":
+        assert cli()["status"] == "convergence_pause"
+        reply = json.dumps([[5, "fixed", last, "Correct the fallback"]])
+        cli("reply", reply, code=2)
+        reason = "Fix an incorrect fallback result on empty input"
+        assert cli("--convergence-decision", "exception", "--reason", reason)["status"] == "awaiting_reply"
+        decisions.append({"decision": "EXCEPTION", "head": fourth, "review": REVIEW_ID, "reason": reason})
+        flow["responses"].insert(0, [[FINDING], []])
+        cli("reply", reply)
+        terminal = json.loads(cli("--show-status", "--json"))
+        assert (terminal["status"], terminal["next_action"], terminal["done"]) == (
+            "convergence_pause", "split_or_redesign", False,
+        )
+        assert_branch_status(flow, terminal)
+        assert not terminal["convergence"].get("recommendations")
+        cli("--convergence-decision", "exception", "--reason", reason, code=2)
+        cli("--restart-mode", "deep", "--reason", "Repeat", code=2)
+        flow["resolves"]["round-6-alpha"] = {"resolve": [[6, "withdraw"]]}
+        cli("reply", '[[6,"rejected","No affected callers"]]')
+    assert cli("reply", "[]", "--full-suite", "passed", "--ci", "passed", raw=True) == f"done: accepted {last[:7]}\n"
+    final = json.loads(cli("--show-status", "--json"))["convergence"]
+    assert final["decisions"] == decisions
+    assert final["continue_used"] and final["exception_used"] == (outcome == "exception")
+    assert final["accepted_findings_heads"] == len(decisions) + 3
+    if outcome == "exception":
+        assert final["exception_reason"] == reason
+        flow["responses"].append([[FINDING], []])
+        successor = cli("--restart-brief", "Check approved empty state", "--reason", "New brief")
+        assert successor["next_action"] == "split_or_redesign"
+        command = review._review_command(successor["review"], "--show-status", "--json")
+        recorded = json.loads(flow["run_command"](command))["convergence"]
+        assert recorded["decisions"] == decisions
+        assert recorded["accepted_findings_heads"] == 5 and recorded["exception_reason"] == reason
 
 
 def test_mixed_fixes_count_each_accepted_head_before_fresh_review(flow):
@@ -920,7 +1018,7 @@ def test_interrupted_base_checks_use_fast_escalation_after_two_failed_receipts(f
     assert len(flow["rounds"]) == 3
 
 
-def test_base_interaction_convergence_decision_routes_to_restart(flow):
+def test_base_interaction_convergence_decision_rechecks_fix(flow):
     cli = flow["cli"]
     repo = flow["repo"]
     flow["responses"].extend([[[FINDING], []], [[FINDING], []], [[], []], [[]], [[FINDING]]])
@@ -938,9 +1036,12 @@ def test_base_interaction_convergence_decision_routes_to_restart(flow):
     fix = _commit_file(repo, "app.txt", "base interaction fix", "fix")
     assert cli("reply", json.dumps([[3, "fixed", fix, "Corrected the base interaction"]]))["status"] == "convergence_pause"
 
-    output = cli("--convergence-decision", "replan", raw=True)
-    assert "--restart-brief" in output == cli(raw=True)
-    assert len(flow["rounds"]) == 5
+    flow["responses"].append([[]])
+    result = cli("--convergence-decision", "continue")
+    assert result["next_action"] == "validation"
+    accepted = cli("reply", "[]", "--full-suite", "passed", "--ci", "passed")
+    assert accepted["accepted_head"] == fix[:7]
+    assert len(flow["rounds"]) == 6
 
 
 @pytest.mark.parametrize(("retry", "reply"), [(False, False), (True, False), (False, True)])

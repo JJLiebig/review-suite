@@ -29,6 +29,7 @@ CONVERGENCE_DEFAULTS = {
     "status": "ACTIVE",
     "accepted_findings_heads": [],
     "continue_used": False,
+    "exception_used": False,
     "decisions": [],
 }
 GITHUB_RESULT_CLEAN = "clean"
@@ -250,7 +251,7 @@ def _convergence(state: dict[str, Any]) -> dict[str, Any]:
     return state.setdefault("convergence", deepcopy(CONVERGENCE_DEFAULTS))
 
 
-CONVERGENCE_DECISIONS = {"CONTINUE", "REPLAN", "RESLICE"}
+CONVERGENCE_DECISIONS = {"CONTINUE", "EXCEPTION"}
 
 
 DEFAULT_ACCEPTED_FINDINGS_LIMIT = 3
@@ -281,6 +282,12 @@ def _effective_findings_heads(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 def convergence_summary(state: dict[str, Any]) -> dict[str, Any]:
     convergence = dict(state.get("convergence") or {})
+    recommendations = []
+    if convergence.get("status") == "DECISION_REQUIRED":
+        if not convergence.get("continue_used"):
+            recommendations = ["CONTINUE"]
+        elif not convergence.get("exception_used"):
+            recommendations = ["EXCEPTION"]
     return _compact(
         {
             "status": convergence.get("status") or "ACTIVE",
@@ -289,22 +296,14 @@ def convergence_summary(state: dict[str, Any]) -> dict[str, Any]:
             "decision": convergence.get("decision"),
             "accepted_findings_heads": len(_effective_findings_heads(state)),
             "accepted_findings_limit": DEFAULT_ACCEPTED_FINDINGS_LIMIT,
-            "recommendations": sorted(
-                CONVERGENCE_DECISIONS
-                - ({"CONTINUE"} if convergence.get("continue_used") else set())
-            ),
+            "continue_used": bool(convergence.get("continue_used")),
+            "exception_used": bool(convergence.get("exception_used")),
+            "exception_reason": convergence.get("exception_reason"),
+            "paused_head": (state.get("identity") or {}).get("head") if state.get("stage") == "convergence_pause" else None,
+            "decisions": convergence.get("decisions"),
+            "recommendations": recommendations,
         }
     )
-
-
-def convergence_restart_decision(state: dict[str, Any]) -> str | None:
-    convergence = state.get("convergence") or {}
-    if state.get("stage") != "convergence-decided" or convergence.get("status") != "DECIDED":
-        return None
-    decision = convergence.get("decision")
-    if decision in {"RESLICE", "REPLAN"}:
-        return decision
-    return None
 
 
 def _effective_mode(state: dict[str, Any]) -> str:
@@ -506,10 +505,10 @@ def route_convergence(
     """Report a non-active convergence checkpoint as the cycle's status."""
     if convergence.get("status") == "DECISION_REQUIRED":
         payload["status"] = "convergence_pause" if state.get("stage") == "convergence_pause" else "decision_required"
-        payload["next_action"] = "caller_decision"
+        payload["next_action"] = conversation_next_action(state) or "caller_decision"
     else:
         payload["status"] = str(convergence.get("decision") or "decided").lower()
-        payload["next_action"] = "restart_brief" if convergence_restart_decision(state) else "none"
+        payload["next_action"] = "none"
 
 
 def _orchestrator_review_state_dir(state_dir: Path) -> Path:
@@ -699,7 +698,7 @@ def _short_sha(value: object) -> str:
 
 _COMMIT_FIELDS = {
     "accepted_base", "accepted_head", "current_head", "current_merge_base",
-    "head", "merge_base", "pending_round_current_head", "pending_round_reviewed_head",
+    "head", "merge_base", "paused_head", "pending_round_current_head", "pending_round_reviewed_head",
     "recorded_merge_base", "reviewed_base", "reviewed_head", "validation_head",
 }
 _FULL_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.IGNORECASE)
@@ -711,6 +710,8 @@ def display_status(payload: dict[str, Any]) -> dict[str, Any]:
     for key, value in payload.items():
         if isinstance(value, dict):
             value = display_status(value)
+        elif key == "decisions" and isinstance(value, list):
+            value = [display_status(item) for item in value]
         elif isinstance(value, str) and (
             key in _COMMIT_FIELDS or key == "base" and _FULL_OID.fullmatch(value)
         ):
@@ -872,6 +873,8 @@ def conversation_status_fields(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def conversation_next_action(state: dict[str, Any]) -> str | None:
+    if state.get("stage") == "convergence_pause":
+        return "caller_decision" if convergence_summary(state).get("recommendations") else "split_or_redesign"
     return CONVERSATION_ACTIONS.get(conversation_status(state))
 
 

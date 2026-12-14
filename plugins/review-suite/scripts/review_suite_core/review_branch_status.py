@@ -14,13 +14,13 @@ from review_suite_core import (
     inspect_workflow_status,
     resolve_repo_root,
 )
+from review_suite_core.comments import requires_correctness_review
 from review_suite_core.config import default_state_dir
 from review_suite_core.cycle_status import (
     LEGACY_RESTART_ARGS,
     LEGACY_RESTART_NOTE,
     _load_output_round_payload,
     _public_status_payload,
-    convergence_restart_decision,
     conversation_next_action,
     conversation_status_fields,
     display_status,
@@ -157,7 +157,7 @@ def _restart_deep_action(
     state: dict[str, object], public_id: str
 ) -> dict[str, object] | None:
     stage = str(state.get("stage") or "").strip()
-    if stage in ORCHESTRATOR_HIDDEN_STAGES or isinstance(
+    if stage == "deadlock" or stage in ORCHESTRATOR_HIDDEN_STAGES or isinstance(
         state.get("superseded_by"), dict
     ):
         return None
@@ -307,6 +307,29 @@ def _orchestrator_mode_label(state: dict[str, object]) -> str:
     return str(mode.get("effective") or mode.get("requested") or "").strip()
 
 
+def convergence_action(state, public_id):
+    available = convergence_summary(state).get("recommendations", [])
+    if "CONTINUE" in available:
+        return {
+            "choices": {"CONTINUE": _review_command(public_id, extra=("--convergence-decision", "continue"))},
+            "note": "Pause. Which approved requirement fails without this change? Could it be simpler? Ask your caller before another fix.",
+        }
+    action = {"note": "If a fix is required, split or redesign the change outside review."}
+    if not any(
+        item["status"] == "open" and requires_correctness_review(item)
+        and any(event["kind"] == "decide_accept" for event in item["thread"])
+        for item in state["comments"]["items"]
+    ):
+        action["note"] = "Reply to dispute remaining findings. " + action["note"]
+        action["cmd"] = _reply_command(public_id, "JSON_ARRAY")
+    if "EXCEPTION" in available:
+        action["note"] += " Only your caller can authorize one exception for a single corrective revision."
+        action["choices"] = {"EXCEPTION": _review_command(
+            public_id, extra=("--convergence-decision", "exception", "--reason", "CHANGE AND WHY"),
+        )}
+    return action
+
+
 def _orchestrator_action(
     state: dict[str, object],
     public_id: str,
@@ -323,11 +346,8 @@ def _orchestrator_action(
             "cmd": _review_command(public_id, extra=LEGACY_RESTART_ARGS),
             "note": LEGACY_RESTART_NOTE,
         }
-    if convergence_restart_decision(state):
-        return {
-            "cmd": _review_command(public_id, extra=("--restart-brief", "MARKDOWN", "--reason", "REASON")),
-            "note": "Start one linked successor with the approved narrowed or revised brief.",
-        }
+    if stage == "convergence_pause":
+        return convergence_action(state, public_id)
     if convergence_summary(state).get("status") != "ACTIVE":
         return None
     superseded_by = state.get("superseded_by")

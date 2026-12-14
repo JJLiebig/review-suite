@@ -196,10 +196,14 @@ def apply_caller_decision(
     item["status"] = "open" if decision == "accept" else "decided_reject"
 
 
+def requires_correctness_review(item: Comment) -> bool:
+    return item["severity"] in BLOCKING and item["step"] != "deslop"
+
+
 def has_accepted_p1_fix(ledger: Ledger, *, round_id: str) -> bool:
     return any(
-        item["severity"] in BLOCKING and item["status"] == "replied"
-        and item["thread"][-1]["kind"] == "fixed" and item["step"] != "deslop"
+        requires_correctness_review(item) and item["status"] == "replied"
+        and item["thread"][-1]["kind"] == "fixed"
         for item in _round_items(ledger, round_id)
     )
 

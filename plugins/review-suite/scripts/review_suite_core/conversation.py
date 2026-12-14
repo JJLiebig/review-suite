@@ -20,7 +20,7 @@ from review_suite_local import (
 
 from . import comments, reviewer_runtime
 from .codex_runtime import effective_execution_cwd
-from .cycle_status import cap_reached
+from .cycle_status import cap_reached, convergence_summary
 from .patch_identity import delta_prompt
 from .paths import utc_now_iso
 from .review_backend import split_review_backend_model
@@ -137,12 +137,15 @@ def reply(state, replies, *, root, head, equivalent_head=None, new_base=None):
         ):
             raise ValueError(invalid_fix)
         event["sha"] = sha
+    blocking = [item for item in fixed if comments.requires_correctness_review(item)]
+    if blocking:
+        heads = state["convergence"]["accepted_findings_heads"]
+        if all(previous["head"] != head for previous in heads):
+            if budget_exhausted(state, blocking):
+                raise ValueError("No blocking fix available. Follow the convergence pause before fixing.")
+            heads.append({"head": head})
     state["comments"] = ledger
     needs_fresh = comments.has_accepted_p1_fix(ledger, round_id=record["round_id"])
-    if any(item["severity"] in comments.BLOCKING and item["step"] != "deslop" for item in fixed):
-        heads = state["convergence"]["accepted_findings_heads"]
-        if not heads or heads[-1]["head"] != head:
-            heads.append({"head": head})
     if cap_reached(state):
         dispose_capped_replies(record, answered, head, equivalent_head, needs_fresh=needs_fresh)
     update_stage(state, record)
@@ -168,16 +171,44 @@ def dispose_capped_replies(record, answered, head, equivalent_head, *, needs_fre
         item["thread"].append({"actor": "review-suite", "kind": "round_cap"})
 
 
+def budget_exhausted(state, blocking):
+    summary = convergence_summary(state)
+    limit = summary["accepted_findings_limit"] + summary["continue_used"]
+    # A disputed or superseded finding cannot transfer its exception to a
+    # later defect. Finding IDs are monotonic across linked successors.
+    targets = state["convergence"].get("exception_findings", [])
+    if blocking and all(item["id"] in targets for item in blocking):
+        limit += 1
+    return summary["accepted_findings_heads"] >= limit
+
+
 def update_stage(state, record):
     items = round_items(state, record)
+    convergence = state["convergence"]
+    if state["stage"] == "convergence_pause":
+        convergence.update(status="ACTIVE", reason=None)
     if any(item["status"] == "deadlock" for item in items):
         state["stage"] = "deadlock"
-    elif any(item["status"] in comments.PENDING for item in items):
+        return
+    if any(item["status"] in comments.PENDING for item in items):
         state["stage"] = "awaiting_reply"
     elif cap_reached(state) and any(item["status"] == "replied" for item in items):
         state["stage"] = "fast_cap"
     else:
         state["stage"] = "ready"
+
+    # Challenge the third fix once. After that, verify every authorized
+    # revision and pause only if a new blocking fix may be necessary.
+    pending = [
+        item for item in items if item["status"] in comments.PENDING and comments.requires_correctness_review(item)
+    ]
+    challenge = (
+        not convergence["continue_used"]
+        and comments.has_accepted_p1_fix(state["comments"], round_id=record["round_id"])
+    )
+    if (challenge or pending) and budget_exhausted(state, pending):
+        convergence.update(status="DECISION_REQUIRED", reason="budget_exhausted", decision=None)
+        state["stage"] = "convergence_pause"
 
 
 def allocate_confirmations(record, items):
