@@ -613,6 +613,28 @@ def test_fast_cap_requires_escalation_for_blocking_fixes_and_retains_mixed_rejec
     assert replacement["convergence"]["accepted_findings_heads"] == [{"head": fix}, {"head": second_fix}]
 
 
+def test_third_fix_at_fast_cap_needs_continue_and_stricter_review(flow, monkeypatch):
+    cli = flow["cli"]
+    flow["responses"].extend([[[FINDING], []], [[], []], [[FINDING], []], [[FINDING], []]])
+    flow["start"]()
+    first = _commit_file(flow["repo"], "app.txt", "first fix", "fix")
+    assert cli("reply", json.dumps([[1, "fixed", first, "First fix"]]))["done"]
+    replacement = cli("--restart-brief", "Check public aliases", "--reason", "Expanded requirements")
+    monkeypatch.setattr(sys.modules[__name__], "REVIEW_ID", replacement["review"])
+    for i in (2, 3):
+        fix = _commit_file(flow["repo"], "app.txt", f"fix {i}", "fix")
+        result = cli("reply", json.dumps([[i, "fixed", fix, "Correct alias"]]))
+    assert result["status"] == "convergence_pause"
+    assert result["convergence"]["recommendations"] == ["CONTINUE"]
+    cli("--restart-mode", "base", "--reason", "Escalate", code=2)
+    assert cli("--convergence-decision", "continue")["status"] == "fast_cap"
+    assert len(flow["rounds"]) == 4
+    flow["responses"].append([[], []])
+    successor = cli("--restart-mode", "base", "--reason", "Escalate")
+    assert successor["convergence"]["accepted_findings_heads"] == 3
+    assert successor["convergence"]["continue_used"]
+
+
 def test_low_severity_confirmation_uses_committed_interdiff(flow):
     cli = flow["cli"]
     flow["responses"].append([[{**FINDING, "severity": "P2"}], []])
@@ -679,6 +701,7 @@ def test_verify_final_fix_and_pause_only_for_another_blocker(flow, outcome):
     flow["responses"].extend([[[FINDING] if outcome != "clean" else [], []], [[]]])
     output = cli("reply", json.dumps([[4, "fixed", fourth, "Correct the result"]]), raw=True)
     decisions = [{"decision": "CONTINUE", "review": REVIEW_ID, "head": third}]
+    last = fourth
     if outcome != "clean":
         assert_finding(output, 5, FINDING)
         assert "--convergence-decision exception --reason" in output
@@ -690,12 +713,13 @@ def test_verify_final_fix_and_pause_only_for_another_blocker(flow, outcome):
         cli("--convergence-decision", "exception", "--reason", " ", code=2)
         flow["resolves"]["round-5-alpha"] = {"resolve": [[5, "maintain", "Still reachable"]]}
         assert cli("reply", '[[5,"rejected","Unreachable"]]')["status"] == "deadlock"
+        if outcome == "exception":
+            last = _commit_file(flow["repo"], "app.txt", "fix 5", "fix")
+            cli("--restart-mode", "deep", "--reason", "Escalate with unrecorded fix", code=2)
         verdict = "reject" if outcome == "dispute" else "accept"
         cli("--decide", "5", verdict, "--reason", "Checked deployment")
-    last = fourth
     if outcome == "exception":
         assert cli()["status"] == "convergence_pause"
-        last = _commit_file(flow["repo"], "app.txt", "fix 5", "fix")
         reply = json.dumps([[5, "fixed", last, "Correct the fallback"]])
         cli("reply", reply, code=2)
         reason = "Fix an incorrect fallback result on empty input"

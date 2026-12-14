@@ -1825,6 +1825,8 @@ def _current_restart_identity(
     binding = (state.get("base_interaction_pending") or {}).get("binding") if fast_retry_capped(state) else None
     expected_head = binding["head"] if binding else str(identity.get("head") or "").strip()
     if require_exact and head != expected_head:
+        if state.get("stage") in conversation.STAGES and comments.has_open_p1(state["comments"]):
+            raise ValueError("Resolve blocking findings on this review before escalating a changed head")
         raise ValueError(
             "cannot restart review cycle after HEAD changed; start a new review instead"
         )
@@ -1990,7 +1992,9 @@ def _restart_cycle(
         target_mode=target_mode,
         reason=reason,
         kind="mode-restart",
-        require_exact_identity=state.get("stage") not in conversation.STAGES and "comments" in state,
+        require_exact_identity="comments" in state and (
+            state.get("stage") not in conversation.STAGES or comments.has_open_p1(state["comments"])
+        ),
         review_brief=state.get("review_brief"),
     )
 

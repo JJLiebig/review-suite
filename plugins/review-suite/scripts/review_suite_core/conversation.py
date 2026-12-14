@@ -203,7 +203,7 @@ def update_stage(state, record):
         item for item in items if item["status"] in comments.PENDING and comments.requires_correctness_review(item)
     ]
     challenge = (
-        not convergence["continue_used"] and state["stage"] == "ready"
+        not convergence["continue_used"] and state["stage"] in {"ready", "fast_cap"}
         and comments.has_accepted_p1_fix(state["comments"], round_id=record["round_id"])
     )
     if (challenge or pending) and budget_exhausted(state, pending):

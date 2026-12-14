@@ -312,7 +312,7 @@ def convergence_action(state, public_id):
     if "CONTINUE" in available:
         return {
             "choices": {"CONTINUE": _review_command(public_id, extra=("--convergence-decision", "continue"))},
-            "note": "What approved requirement would fail if this were removed, and could it be simpler? The caller can grant one more fix.",
+            "note": "Pause. Which approved requirement fails without this change? Could it be simpler? Ask your caller before another fix.",
         }
     action = {"note": "If a fix is required, split or redesign the change outside review."}
     if not any(
@@ -323,7 +323,7 @@ def convergence_action(state, public_id):
         action["note"] = "Reply to dispute remaining findings. " + action["note"]
         action["cmd"] = _reply_command(public_id, "JSON_ARRAY")
     if "EXCEPTION" in available:
-        action["note"] += " The caller can grant one exception for a single corrective revision."
+        action["note"] += " Only your caller can authorize one exception for a single corrective revision."
         action["choices"] = {"EXCEPTION": _review_command(
             public_id, extra=("--convergence-decision", "exception", "--reason", "CHANGE AND WHY"),
         )}
