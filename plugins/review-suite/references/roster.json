@@ -5,7 +5,7 @@
     "openai-terra": ["gpt-5.6-terra", "gpt-6.1-terra"],
     "openai-luna": ["gpt-5.6-luna", "gpt-6-luna"],
     "openai-astra": ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra"],
-    "deepseek-flash": ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"],
+    "deepseek-flash": ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214"],
     "glm-flash": ["glm-5.3-flash"],
     "glm-flagship": ["glm-5.4"],
     "anthropic-opus": ["claude-opus-5.5"],
@@ -550,7 +550,7 @@
       "model": "opencode::opencode-go/deepseek-v4.1-flash",
       "reasoning_effort": "low",
       "task_classes": ["base_review"],
-      "state": "active",
+      "state": "retired",
       "bootstrap_target_samples": 10
     },
     {
@@ -559,12 +559,39 @@
       "model": "opencode::opencode-go/deepseek-v4.1-flash",
       "reasoning_effort": "high",
       "task_classes": ["base_review", "deep_review"],
-      "state": "active",
+      "state": "retired",
       "bootstrap_target_samples": 10
     },
     {
       "id": "deepseek-v4.1-flash-1017-max",
       "model_id": "deepseek-v4.1-flash-1017",
+      "model": "opencode::opencode-go/deepseek-v4.1-flash",
+      "reasoning_effort": "max",
+      "task_classes": ["base_review", "deep_review"],
+      "state": "retired",
+      "bootstrap_target_samples": 10
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-low",
+      "model_id": "deepseek-v4.1-flash-1214",
+      "model": "opencode::opencode-go/deepseek-v4.1-flash",
+      "reasoning_effort": "low",
+      "task_classes": ["base_review"],
+      "state": "active",
+      "bootstrap_target_samples": 10
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-high",
+      "model_id": "deepseek-v4.1-flash-1214",
+      "model": "opencode::opencode-go/deepseek-v4.1-flash",
+      "reasoning_effort": "high",
+      "task_classes": ["base_review", "deep_review"],
+      "state": "active",
+      "bootstrap_target_samples": 10
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-max",
+      "model_id": "deepseek-v4.1-flash-1214",
       "model": "opencode::opencode-go/deepseek-v4.1-flash",
       "reasoning_effort": "max",
       "task_classes": ["base_review", "deep_review"],

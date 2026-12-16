@@ -1106,8 +1106,8 @@ def test_default_roster_includes_current_model_pricing() -> None:
 @pytest.mark.parametrize(
     "pool_name,task_class,model_id,provider_model,efforts",
     [
-        ("arena_base", "base_review", "deepseek-v4.1-flash-1017", "opencode-go/deepseek-v4.1-flash", ("low", "high", "max")),
-        ("arena_deep", "deep_review", "deepseek-v4.1-flash-1017", "opencode-go/deepseek-v4.1-flash", ("high", "max")),
+        ("arena_base", "base_review", "deepseek-v4.1-flash-1214", "opencode-go/deepseek-v4.1-flash", ("low", "high", "max")),
+        ("arena_deep", "deep_review", "deepseek-v4.1-flash-1214", "opencode-go/deepseek-v4.1-flash", ("high", "max")),
         ("arena_base", "base_review", "glm-5.4", "opencode-go/glm-5.4", ("low", "high", "max")),
         ("arena_deep", "deep_review", "glm-5.4", "opencode-go/glm-5.4", ("max",)),
     ],
@@ -1124,7 +1124,7 @@ def test_opencode_arena_selection_launches_current_versions(
     roster = review_suite_local.load_roster(roster_path)
     pool = review_suite_core.load_config(tmp_path / "state")["arena"]["pools"][pool_name]
     expected_efforts = {f"{model_id}-{effort}": effort for effort in efforts}
-    opponents = ("glm-5.3-flash-high", "glm-5.3-flash-max", "deepseek-v4.1-flash-1017-high")
+    opponents = ("glm-5.3-flash-high", "glm-5.3-flash-max", "deepseek-v4.1-flash-1214-high")
     candidates = set(expected_efforts) | set(opponents[: 4 - len(efforts)])
     payload = review_suite_local.select_pair(
         roster=roster,

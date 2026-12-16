@@ -103,6 +103,17 @@ def test_shipped_roster_retires_legacy_models_without_retiring_luna() -> None:
     assert legacy and all(v["lifecycle"]["status"] == "retired" for v in legacy)
 
 
+def test_flash_alias_cannot_dispatch_queued_1017_reviews(tmp_path: Path) -> None:
+    data = load_roster(SCRIPT_DIR.parent / "references" / "roster.json")
+    variants = {v["id"]: v for v in data["variants"]}
+    for effort in ("low", "high", "max"):
+        old_id = f"deepseek-v4.1-flash-1017-{effort}"
+        assert variants[old_id]["lifecycle"]["status"] == "retired"
+        with pytest.raises(ValueError):
+            with arena_launch_guard(data, state_dir=tmp_path, variant_id=old_id):
+                pytest.fail("queued 1017 review would score the current Flash checkpoint")
+
+
 @pytest.mark.parametrize("pool_name,task_class", [
     ("discovery_base", "base_review"), ("discovery_deep", "deep_review"),
     ("arena_base", "base_review"), ("arena_deep", "deep_review"),
