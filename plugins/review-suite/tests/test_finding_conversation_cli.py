@@ -274,8 +274,9 @@ def test_branch_status_start_drives_review_to_the_next_worker_action(flow, has_f
     output = run_command(start_command)
 
     if has_findings:
-        finding, reply_command = output.splitlines()
+        finding, guidance, reply_command = output.splitlines()
         assert_finding(finding, 1, FINDING)
+        assert guidance.strip()
         public_id = re.search(r"reply --id (rvw_[a-z0-9]+)", reply_command)[1]
         assert len(flow["rounds"]) == 1
         assert mirrored == []
@@ -384,7 +385,7 @@ def test_combined_round_waits_and_only_comment_bearing_slot_resumes(flow):
     assert_branch_status(flow, status)
     flow["resolves"]["round-1-bravo"] = {"resolve": [[1, "withdraw"]]}
     head = _git(flow["repo"], "rev-parse", "HEAD")
-    assert len(listed.splitlines()) == 2
+    assert len(listed.splitlines()) == 3
     assert cli("reply", '[[1,"rejected","This code is outside the deployed path."]]', raw=True) == (
         f"done: accepted {head[:7]}\n"
     )
@@ -899,7 +900,7 @@ def test_base_interaction_uses_receipts_on_the_exact_patch_binding(flow, outcome
     elif outcome == "finding":
         output = cli(raw=True).splitlines()
         assert_finding(output[0], 1, FINDING)
-        assert len(output) == 2 and f"reply --id {REVIEW_ID}" in output[1]
+        assert len(output) == 3 and f"reply --id {REVIEW_ID}" in output[-1]
         result = cli("--show-status")
     else:
         result = cli()
@@ -1330,10 +1331,13 @@ def test_paid_confirmation_without_receipt_is_accounted_for_without_a_verdict(fl
 def test_deslop_confirmed_fix_keeps_one_session_then_final_signoff_can_restart(flow):
     cli = flow["cli"]
     flow["responses"].extend([[[], []], [[FINDING]], [[FINDING]], [[]]])
-    cli(
+    listed = cli(
         "--cd", str(flow["repo"]), "--base", "main", "--mode", "base", "--no-arena",
-        "--model", "gpt-5.6-sol", "--reasoning", "medium",
+        "--model", "gpt-5.6-sol", "--reasoning", "medium", raw=True,
     )
+    finding, reply_command = listed.splitlines()
+    assert_finding(finding, 1, FINDING)
+    assert f"reply --id {REVIEW_ID}" in reply_command
     status = json.loads(cli("--show-status", "--json"))
     assert status["conformance"] == "MATERIALLY_DRIFTED"
     assert_branch_status(flow, status, "conformance", "deslop_comments")

@@ -2722,13 +2722,22 @@ def _render_worker(state, *, state_dir):
                         return 0
                     summary = review_ladder_summary(saved, current_head=_identity_head(saved))
     if not legacy and stage in {"awaiting_reply", "deadlock", "fast_cap", "convergence_pause"}:
+        record = conversation.current_round(state)
         lines = comments.render_findings_list(
-            state["comments"], round_id=conversation.current_round(state)["round_id"],
+            state["comments"], round_id=record["round_id"],
             include_replied=stage == "fast_cap",
             review_root=state["identity"]["cwd"],
         )
         if lines:
             write_text(lines)
+            step = record.get("profile_step")
+            if stage == "awaiting_reply" and (
+                step is None or state["review_plan"]["steps"][step["index"]]["kind"] != "deslop"
+            ):
+                write_text(
+                    "For each defect, verify what breaks and how it can happen in real-world use. "
+                    "A test that assumes the trigger doesn't prove it can occur. Reject unsupported findings."
+                )
     action = _action_payload(state, state_dir=state_dir, summary=summary) or {
         "cmd": _review_command(state["public_id"], "--show-status", state_dir=state_dir),
     }
