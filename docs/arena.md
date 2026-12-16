@@ -42,11 +42,11 @@ publisher machine, run `review_suite_arena.py refresh` to fill missing costs in
 `runs.jsonl` from saved model IDs and token usage. The daemon publishes the
 updated history on its next cycle.
 
-DeepSeek V4.1 Flash 1017 uses separate `deepseek-v4.1-flash-1017-*` variants
-at low/high/max effort (low is base-only). The earlier variants are disabled;
-their ratings remain in history. The [1017 update](https://api-docs.deepseek.com/updates/)
-keeps the API name and pricing unchanged, so the OpenCode route remains
-`opencode-go/deepseek-v4.1-flash`.
+DeepSeek V4.1 Flash 1214 ([Dec 14 update](https://api-docs.deepseek.com/updates/))
+replaces 1017 with separate `deepseek-v4.1-flash-1214-*` variants in the same
+low/high/max effort slots (low is base-only). Flash 1017 is retired and earlier
+variants remain inactive, with their history and ratings retained. The OpenCode
+route remains `opencode-go/deepseek-v4.1-flash`.
 
 GLM 5.4 uses the OpenCode Go route `opencode-go/glm-5.4`, running at
 low/high/max effort in base reviews and only max in deep reviews.
