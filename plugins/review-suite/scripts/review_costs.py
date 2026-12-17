@@ -125,14 +125,19 @@ def _seconds_between(start: str | None, end: str | None) -> float | None:
 def _run_seconds(record: dict[str, Any], runs: list[dict[str, Any]]) -> float:
     initial_runs = [run for run in runs if not run.get("confirmation_id")]
     initial_seconds = 0.0
-    if record.get("failed_attempts"):
-        # A manual retry can start hours later. Count time spent reviewing
-        # once per parallel attempt, excluding the idle gap.
-        elapsed = {}
+    if any("attempt" in run for run in initial_runs):
+        # Only a manual restart opens a new time window. Automatic retries
+        # can overlap a still-running peer in the same window.
+        windows = {}
         for run in initial_runs:
             attempt = run.get("attempt", 1)
-            elapsed[attempt] = max(elapsed.get(attempt, 0), run.get("elapsed_seconds") or 0)
-        initial_seconds = sum(elapsed.values())
+            if not (started := _parse_iso(run.get("started_at"))):
+                continue  # A launch interrupted before dispatch has no running time.
+            start = started.timestamp()
+            finish = start + (run.get("elapsed_seconds") or 0)
+            first, last = windows.get(attempt, (start, finish))
+            windows[attempt] = min(first, start), max(last, finish)
+        initial_seconds = sum(last - first for first, last in windows.values())
     elif initial_runs:
         exact = _seconds_between(
             str(record.get("sampled_at") or record.get("round_started_at") or ""),
@@ -820,6 +825,7 @@ def _run_contribution_id(
             "tokens_used",
             "cost_usd",
             "elapsed_seconds",
+            "capacity_retry_attempts",
             "reviewer_output",
         )
         if run.get(key) is not None

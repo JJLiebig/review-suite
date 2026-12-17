@@ -4276,7 +4276,6 @@ def _maybe_retry_capacity_run(
             round_payload.setdefault("failed_attempts", []).append({
                 **ordinary_result, "original_index": round_payload["runs"].index(run),
             })
-            run["attempt"] = run.get("attempt", 1) + 1
     run.update(capacity_retry_attempts=next_attempt, capacity_cleanup_pending=True)
     write_round(state_dir, round_payload)
     if _cleanup_run_artifacts(run) is False:
