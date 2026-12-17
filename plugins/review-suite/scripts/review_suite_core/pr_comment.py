@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .comments import render_finding_markdown
+from .comments import _quote, partial_results, render_finding_markdown, retry_label
 from .config import load_config
 from .orchestrator_profiles import step_label
 from .paths import cwd_path_from_normalized
@@ -28,23 +28,39 @@ def _reviewer_models(record: dict) -> dict:
 
 
 def render(state: dict) -> str:
+    stage = "blocked" if (state.get("pending_action") or {}).get("retry_round_id") else state["stage"]
     lines = [
         f"<!-- review-suite-ledger:{state['public_id']} -->",
         "## Review Suite findings",
         "",
-        f"Review: **{state['stage']}**",
+        f"Review: **{stage}**",
     ]
     if successor := (state.get("superseded_by") or {}).get("review"):
         lines.append(f"Superseded by {successor}: {state['superseded_by']['reason']}")
     groups = {}
     for item in state["comments"]["items"]:
         groups.setdefault(item["round_id"], []).append(item)
-    if not groups:
-        return "\n".join(lines) + "\n\nNo findings.\n"
     rounds = {record["round_id"]: (i, record) for i, record in enumerate(state["rounds"], 1)}
-    for round_id, items in groups.items():
+    previous = [key for key in groups if key not in rounds]
+    for round_id in [*previous, *rounds]:
+        items = groups.get(round_id, [])
         number, record = rounds.get(round_id, (None, {}))
         label = f"Round {number}" if number else "Previous review"
+        label += retry_label(record.get("retries", 0))
+        if not items:
+            if record.get("review_blocked") and not record.get("arena_round"):
+                lines.extend(["", f"**{label} · blocked** (partial results at {record['reviewed_head'][:7]})"])
+                try:
+                    payload = load_round(Path(record["round_state_dir"]), round_id)
+                except (KeyError, ValueError, OSError):
+                    continue
+                for run in payload["runs"]:
+                    if run.get("grade_block_reason") == "provider_content_flag":
+                        lines.append(f"{run['slot']} failed. {run['status_summary']}")
+                lines.extend(_quote(text) for text in partial_results(payload))
+            elif record.get("command") == "clean":
+                lines.extend(["", f"{label} · clean"])
+            continue
         title = step_label(items[0]["step"]).capitalize()
         lines.extend(["", f"### {label} · {title}"])
         models = _reviewer_models(record)

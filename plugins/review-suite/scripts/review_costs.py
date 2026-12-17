@@ -125,7 +125,20 @@ def _seconds_between(start: str | None, end: str | None) -> float | None:
 def _run_seconds(record: dict[str, Any], runs: list[dict[str, Any]]) -> float:
     initial_runs = [run for run in runs if not run.get("confirmation_id")]
     initial_seconds = 0.0
-    if initial_runs:
+    if any("attempt" in run for run in initial_runs):
+        # Only a manual restart opens a new time window. Automatic retries
+        # can overlap a still-running peer in the same window.
+        windows = {}
+        for run in initial_runs:
+            attempt = run.get("attempt", 1)
+            if not (started := _parse_iso(run.get("started_at"))):
+                continue  # A launch interrupted before dispatch has no running time.
+            start = started.timestamp()
+            finish = start + (run.get("elapsed_seconds") or 0)
+            first, last = windows.get(attempt, (start, finish))
+            windows[attempt] = min(first, start), max(last, finish)
+        initial_seconds = sum(last - first for first, last in windows.values())
+    elif initial_runs:
         exact = _seconds_between(
             str(record.get("sampled_at") or record.get("round_started_at") or ""),
             str(record.get("review_completed_at") or record.get("recorded_at") or ""),
@@ -812,6 +825,7 @@ def _run_contribution_id(
             "tokens_used",
             "cost_usd",
             "elapsed_seconds",
+            "capacity_retry_attempts",
             "reviewer_output",
         )
         if run.get(key) is not None
@@ -819,7 +833,9 @@ def _run_contribution_id(
     stable["record_id"] = str(
         record.get("round_id") or _record_timestamp(record) or "unknown-record"
     )
-    stable["run_index"] = run_index
+    stable["run_index"] = run.get("original_index", run_index)
+    if "attempt" in run:
+        stable["attempt"] = run["attempt"]
     raw = json.dumps(stable, sort_keys=True, separators=(",", ":"), default=str)
     return f"fallback:{blake2s(raw.encode('utf-8'), digest_size=16).hexdigest()}"
 
@@ -837,7 +853,7 @@ def _record_cost_runs(record: dict[str, Any]) -> list[dict[str, Any]]:
             for run in runs
             if str(run.get("rerolled_from_round_id") or "") == parent_round_id
         ]
-    return runs + list(record.get("confirmation_turns") or [])
+    return runs + list(record.get("failed_attempts") or []) + list(record.get("confirmation_turns") or [])
 
 
 def _iter_review_round_payloads(state_dir: Path) -> list[dict[str, Any]]:

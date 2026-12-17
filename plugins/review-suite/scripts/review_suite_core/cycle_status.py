@@ -668,6 +668,7 @@ def review_status_details(
         history.append(
             {
                 "number": number,
+                **({"retries": record["retries"]} if record.get("retries") else {}),
                 "round_id": record.get("round_id"),
                 "lane": record.get("lane"),
                 "step": step_names.get(record.get("round_id")),

@@ -236,6 +236,22 @@ def test_interrupted_worker_recovers_native_session_and_validated_filing(tmp_pat
     assert "terminal_command" not in collected
 
 
+def test_opencode_transport_error_keeps_arena_cooldown(tmp_path):
+    (tmp_path / "stdout.json").write_text(json.dumps({
+        "type": "error", "error": {"name": "APIError", "data": {"message": "connection reset"}},
+    }))
+    run = local._collect_completed_run_from_artifacts(
+        item={"slot": "alpha", "variant_id": "open", "reviewer_slot_dir": str(tmp_path.parent),
+              "reviewer_turn_dir": str(tmp_path), "stdout_path": str(tmp_path / "empty-wrapper")},
+        indexed={"open": {"model": "opencode::opencode-go/glm-5.4", "reasoning_effort": "low"}},
+        sqlite_path=tmp_path / "unused.sqlite", review_cwd=tmp_path,
+    )
+    cooldown, = local._apply_capacity_cooldowns(
+        state_dir=tmp_path, round_payload={"runs": [run], "task_class": "base_review", "arena_round": True},
+    )
+    assert cooldown["reason"] == "opencode_review_failed"
+
+
 def test_codex_unsupported_model_blocks_configured_variant(tmp_path):
     error = {"type": "turn.failed", "error": {
         "message": "This model is not supported when using Codex with a ChatGPT account.",

@@ -1895,3 +1895,25 @@ def test_resume_contributions_count_once_without_counting_new_sessions(monkeypat
         assert row.cost_usd == pytest.approx(0.12)
         assert row.review_seconds == 68
         assert row.latest_review == confirmed["finished_at"]
+
+
+def test_recovered_review_charges_only_new_attempts_and_excludes_idle_gap():
+    from review_costs import _record_cost_runs, _unaccounted_runs, _run_seconds
+
+    start = "2026-12-15T01:00:00Z"
+    success = {"review_status": "completed", "session_id": "success", "started_at": start, "elapsed_seconds": 120}
+    failure = {"review_status": "failed", "started_at": start, "elapsed_seconds": 4, "slot": "bravo", "cost_usd": 0.05}
+    original = {"round_id": "retry", "runs": [success, failure]}
+    seen = set()
+    _unaccounted_runs(original, _record_cost_runs(original), seen)
+    automatic = {**failure, "started_at": "2026-12-15T01:00:14Z", "elapsed_seconds": 90, "capacity_retry_attempts": 1}
+    retry = {**success, "session_id": "retry", "attempt": 2, "elapsed_seconds": 3, "started_at": "2026-12-15T11:59:57Z"}
+    recovered = {
+        **original, "runs": [success, retry], "failed_attempts": [
+            {**failure, "original_index": 1}, {**automatic, "original_index": 1},
+        ],
+        "sampled_at": "2026-12-15T01:00:00Z", "review_completed_at": "2026-12-15T12:00:00Z",
+    }
+    runs = _record_cost_runs(recovered)
+    assert _unaccounted_runs(recovered, runs, seen) == [retry, recovered["failed_attempts"][1]]
+    assert _run_seconds(recovered, runs) == 123

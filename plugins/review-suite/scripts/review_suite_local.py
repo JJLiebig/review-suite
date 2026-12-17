@@ -4097,6 +4097,31 @@ def _read_reviewer_turn(item: dict[str, Any], model: str) -> dict[str, Any]:
     return read_reviewer_turn_artifacts(Path(item["reviewer_turn_dir"]), model)
 
 
+def _ordinary_provider_failure(message: str) -> dict[str, Any] | None:
+    error = message.lower()
+    if any(marker in error for marker in (
+        "content was flagged", "content_filter", "content policy", "safety policy", "content_policy_violation",
+    )):
+        reason = " for possible cybersecurity risk" if "possible cybersecurity risk" in error else ""
+        return {
+            "review_status": "refused",
+            "status_summary": f"The provider flagged this content{reason}.",
+            "grade_blocked": True,
+            "grade_block_reason": "provider_content_flag",
+        }
+    if re.search(
+        r"stream disconnected|connection (?:reset|timed out)|temporarily unavailable|(?:http|status) (?:502|503|504)\b",
+        error,
+    ):
+        return {
+            "review_status": "transport_error",
+            "status_summary": "Reviewer connection interrupted or service temporarily unavailable.",
+            "grade_blocked": True,
+            "grade_block_reason": "review_transport_error",
+        }
+    return None
+
+
 def _collect_completed_run_from_artifacts(
     *,
     item: dict[str, Any],
@@ -4105,6 +4130,7 @@ def _collect_completed_run_from_artifacts(
     review_cwd: Path,
     transport_stalled: bool = False,
     timed_out: bool = False,
+    ordinary: bool = False,
 ) -> dict[str, Any]:
     variant_id = str(item["variant_id"])
     variant = dict(indexed[variant_id])
@@ -4137,6 +4163,10 @@ def _collect_completed_run_from_artifacts(
             )
         except (ValueError, TypeError, KeyError):
             stderr = _stderr_text_for_run(item)
+            if ordinary and (failure := _ordinary_provider_failure(
+                result.get("rollout_error") or result.get("provider_error") or stderr
+            )):
+                return {**run, **failure}
             classification = classify_review_capture(
                 reviewer_output="", stderr_text=stderr,
                 session_id=result.get("session_id") if result.get("missing_receipt") else None,
@@ -4193,10 +4223,13 @@ def _maybe_retry_capacity_run(
     indexed: dict[str, dict[str, Any]],
     state_dir: Path,
     review_cwd: Path,
+    ordinary_result: dict[str, Any] | None = None,
 ) -> bool:
     cleanup_pending = bool(run.get("capacity_cleanup_pending"))
     if cleanup_pending:
         summary = {}
+    elif ordinary_result is not None:
+        summary = ordinary_result
     elif run.get("reviewer_slot_dir"):
         result = _read_reviewer_turn(run, indexed[str(run["variant_id"])]["model"])
         summary = _classify_review_result(
@@ -4206,7 +4239,10 @@ def _maybe_retry_capacity_run(
         )
     else:
         summary = _summarize_live_run(run)
-    if summary and summary.get("grade_block_reason") != "selected_model_at_capacity":
+    capacity = summary.get("grade_block_reason") == "selected_model_at_capacity"
+    ordinary = ordinary_result is not None
+    interrupted = summary.get("review_status") in {"transport_error", "timeout", "transport_stalled"}
+    if not cleanup_pending and not (capacity or (ordinary and interrupted)):
         return False
     if _is_arena_round(round_payload):
         current = variant_index(_current_arena_roster(
@@ -4219,12 +4255,27 @@ def _maybe_retry_capacity_run(
     if not cleanup_pending and retry_attempts >= CAPACITY_RETRY_MAX_ATTEMPTS:
         return False
     next_attempt = retry_attempts if cleanup_pending else retry_attempts + 1
+    cause = "hit capacity" if capacity else "was interrupted"
     print(
-        f"[review-suite] {public_reviewer_label(str(run['slot']))} hit capacity; retrying in {CAPACITY_RETRY_DELAY_SECONDS}s "
+        f"[review-suite] {public_reviewer_label(str(run['slot']))} {cause}; retrying in {CAPACITY_RETRY_DELAY_SECONDS}s "
         f"(attempt {next_attempt}/{CAPACITY_RETRY_MAX_ATTEMPTS})",
         file=sys.stderr,
         flush=True,
     )
+    if ordinary:
+        time.sleep(CAPACITY_RETRY_DELAY_SECONDS)
+        refresh_git_reads()
+        scope = round_payload["review_scope"]
+        if (current_head(review_cwd) != scope["reviewed_head"] or has_worktree_changes(review_cwd)
+                or merge_base(review_cwd, scope["base"], "HEAD") != scope["merge_base"]):
+            if cleanup_pending:
+                round_payload["failed_attempts"].remove(ordinary_result)
+                run.pop("capacity_cleanup_pending")
+            return False
+        if not cleanup_pending:
+            round_payload.setdefault("failed_attempts", []).append({
+                **ordinary_result, "original_index": round_payload["runs"].index(run),
+            })
     run.update(capacity_retry_attempts=next_attempt, capacity_cleanup_pending=True)
     write_round(state_dir, round_payload)
     if _cleanup_run_artifacts(run) is False:
@@ -4251,7 +4302,8 @@ def _maybe_retry_capacity_run(
         "transport_stalled",
     ):
         run.pop(transient_key, None)
-    time.sleep(CAPACITY_RETRY_DELAY_SECONDS)
+    if not ordinary:
+        time.sleep(CAPACITY_RETRY_DELAY_SECONDS)
     try:
         _launch_reviewer_process(
             round_payload=round_payload,
@@ -4349,7 +4401,7 @@ def launch_round(
     running_payload = deepcopy(round_payload)
     running_payload["status"] = "running"
     running_payload["review_cwd"] = str(review_cwd)
-    running_payload["review_started_at"] = review_started_at
+    running_payload.setdefault("review_started_at", review_started_at)
     running_payload["review_scope"] = review_scope
     running_payload["allow_unsafe_windows_wsl_fallback"] = (
         allow_unsafe_windows_wsl_fallback
@@ -4473,6 +4525,18 @@ def collect_round_results(
     if round_payload.get("status") != "running":
         raise ValueError(f"round {round_payload['round_id']} is not running")
 
+    ordinary = (
+        round_payload.get("receipt_backed") and not _is_arena_round(round_payload)
+        and round_payload.get("public_task") != "base-interaction"
+    )
+
+    def collect(item):
+        return _collect_completed_run_from_artifacts(
+            item=item, indexed=indexed, sqlite_path=sqlite_path, review_cwd=review_cwd,
+            transport_stalled=bool(item.get("transport_stalled")), timed_out=bool(item.get("timed_out")),
+            ordinary=ordinary,
+        )
+
     last_progress = time.monotonic()
     announced_terminal_states: set[str] = set()
     stall_warned_slots: set[str] = set()
@@ -4497,9 +4561,19 @@ def collect_round_results(
                 continue
             if slot in announced_terminal_states:
                 continue
+            terminal_summary = None
+            if ordinary:
+                # The saved attempt owns its spend even if cleanup was interrupted.
+                if item.get("capacity_cleanup_pending"):
+                    terminal_summary = next(
+                        run for run in reversed(round_payload["failed_attempts"]) if run["slot"] == slot
+                    )
+                else:
+                    terminal_summary = collect(item)
             if _maybe_retry_capacity_run(
                 round_payload=round_payload,
                 run=item,
+                ordinary_result=terminal_summary,
                 indexed=indexed,
                 state_dir=state_dir,
                 review_cwd=review_cwd,
@@ -4508,14 +4582,7 @@ def collect_round_results(
                 last_progress = time.monotonic()
                 restarted_capacity_run = True
                 break
-            terminal_summary = _collect_completed_run_from_artifacts(
-                item=item,
-                indexed=indexed,
-                sqlite_path=sqlite_path,
-                review_cwd=review_cwd,
-                transport_stalled=bool(item.get("transport_stalled")),
-                timed_out=bool(item.get("timed_out")),
-            )
+            terminal_summary = terminal_summary or collect(item)
             item.update(terminal_summary)
             write_round(state_dir, round_payload)
             if review_progress_enabled() or terminal_summary["review_status"] != "completed":
@@ -4600,14 +4667,7 @@ def collect_round_results(
                 _strip_live_run_transient_fields(_finalized_run_summary(item))
             )
             continue
-        captured = _collect_completed_run_from_artifacts(
-            item=item,
-            indexed=indexed,
-            sqlite_path=sqlite_path,
-            review_cwd=review_cwd,
-            transport_stalled=bool(item.get("transport_stalled")),
-            timed_out=bool(item.get("timed_out")),
-        )
+        captured = collect(item)
         item.update(captured)
         completed_runs.append(captured)
         if _cleanup_run_artifacts(item) is False:

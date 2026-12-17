@@ -96,11 +96,14 @@ def read_reviewer_turn_artifacts(turn: Path, model: str, returncode: int | None 
             if metadata["model_mismatch"]:
                 backend_error = "unavailable"
             elif metadata["error"] or returncode:
+                result["provider_error"] = metadata["result"]
                 backend_error = classify_opencode_error(
                     returncode=returncode or 1, stderr_text=stderr + " " + metadata["result"],
                 )
         else:
             metadata = _parse_event_stream(stdout)
+            if metadata["errors"]:
+                result["provider_error"] = metadata["errors"][-1].get("message")
             backend_error = classify_opencode_error(
                 returncode=returncode or 0, errors=metadata["errors"], stderr_text=stderr,
             )
@@ -378,10 +381,11 @@ def run_reviewer_turn(
             turn_result["usage"] = usage
         if cost is not None:
             turn_result["cost_usd"] = cost
-    cause = _first_stderr_error(stderr_path)
-    if turn_result.pop("error") or not reported or (session_id and reported != session_id):
+    failed = turn_result.pop("error")
+    if failed or not reported or (session_id and reported != session_id):
         turn_result["session_id"] = session_id or reported
-        raise ReviewerTurnError(f"{backend} reviewer turn failed or lost its session{cause}", turn_result)
+        reason = "turn failed" if failed else "did not return the expected session"
+        raise ReviewerTurnError(f"{backend} reviewer {reason}", turn_result)
     required = "resolve" if confirmation is not None else "file"
     if required not in turn_result["submissions"] and not submission_reminder:
         # Some models end a clean review in prose without submitting; ask the same session once.
@@ -399,7 +403,7 @@ def run_reviewer_turn(
         return _add_turn_spend(reminded, turn_result)
     if required not in turn_result["submissions"]:
         turn_result["missing_receipt"] = True
-        raise ReviewerTurnError(f"{backend} did not submit required findings {required} records{cause}", turn_result)
+        raise ReviewerTurnError(f"{backend} did not submit required findings {required} records", turn_result)
     turn_result["turn_dir"] = turn
     return turn_result
 
@@ -413,17 +417,6 @@ def _add_turn_spend(result: dict, earlier: dict) -> dict:
     if result.get("cost_usd") is not None and earlier.get("cost_usd") is not None:
         result["cost_usd"] += earlier["cost_usd"]
     return result
-
-
-def _first_stderr_error(path: Path) -> str:
-    # The first launcher error usually names the cause (a sandbox refusal, auth, a missing tool).
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return ""
-    line = next((line for line in lines if " ERROR " in line or line.startswith("Error")), "")
-    message = line.split("error=", 1)[-1].strip()
-    return f" (first error: {message[:300]})" if message else ""
 
 
 def _missing_executable(backend: str, turn: Path) -> ReviewerTurnError:

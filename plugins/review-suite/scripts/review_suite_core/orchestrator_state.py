@@ -928,12 +928,17 @@ def mark_review_step_retry(
     *,
     step_index: int,
     step_name: str,
+    round_id: str | None = None,
 ) -> dict[str, Any]:
     index = _nonnegative_int(step_index, field="step_index")
     name = _required_text(step_name, field="step_name")
     next_state = mark_recovery_resolved(state)
     _set_review_progress(next_state, next_step_index=index, current_step=None)
     action = {"kind": "run-review-step", "step_index": index, "step": name}
+    if round_id:
+        action["retry_round_id"] = round_id
+        # The launch reserved one turn. An unfinished review hasn't spent it.
+        next_state["conversation_rounds"] = max(0, state.get("conversation_rounds", 0) - 1)
     _set_stage(next_state, STAGE_CREATED, action)
     return next_state
 
