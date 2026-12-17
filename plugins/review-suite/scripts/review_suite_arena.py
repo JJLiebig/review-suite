@@ -1029,10 +1029,7 @@ def _completed_orchestrator_review_result(
         "task_class": completed.get("task_class"),
         "kind": "review",
         "status": result.get("status"),
-        "retries": len(completed.get("failed_attempts", [])) + sum(
-            run.get("capacity_retry_attempts", 0)
-            for run in completed["runs"] + completed.get("failed_attempts", [])
-        ),
+        "retries": len(completed.get("failed_attempts", [])),
         "blocked": bool(result.get("blocked")),
         "reviewed_head": str(
             review_scope.get("reviewed_head") or review_scope.get("commit_end") or ""

@@ -694,6 +694,8 @@ def reviewer_processes(flow, monkeypatch):
         if isinstance(response, str):
             (turn / "stdout.json").write_text(json.dumps({"type": "turn.failed", "error": {"message": response}}))
             stdout.touch()
+        elif isinstance(response, dict):
+            stdout.write_text(json.dumps(response))
         else:
             stdout.write_text(json.dumps({
                 "session_id": f"{slot.name}-{len(launches)}", "submissions": {"file": response},
@@ -779,6 +781,22 @@ def test_transient_retry_stops_after_one_attempt_and_keeps_fast_budget(flow, rev
     assert flow["cli"]()["done"]
     assert reviewer_processes == ["alpha", "bravo", "bravo", "bravo", "bravo"]
     assert flow["state"]()["conversation_rounds"] == 1
+
+
+def test_automatic_retry_preserves_paid_failed_attempt(flow, reviewer_processes):
+    from review_costs import _record_cost_runs
+
+    flow["responses"].extend([[], {
+        "session_id": "paid", "usage": {"output_tokens": 7}, "cost_usd": 0.03,
+        "error": "provider failed", "provider_error": "connection reset", "backend_error": "failed",
+    }, []])
+    assert flow["start"]()["done"]
+    assert reviewer_processes == ["alpha", "bravo", "bravo"]
+    record, = flow["state"]()["rounds"]
+    assert record["retries"] == 1
+    runs = _record_cost_runs(review.conversation.read_round(record))
+    assert [run["session_id"] for run in runs] == ["alpha-1", "bravo-3", "paid"]
+    assert runs[-1]["tokens_used"] == 7 and runs[-1]["cost_usd"] == 0.03
 
 
 def test_recover_second_fast_round_preserves_fix_and_budget(flow, reviewer_processes):

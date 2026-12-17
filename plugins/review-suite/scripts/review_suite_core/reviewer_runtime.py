@@ -96,14 +96,14 @@ def read_reviewer_turn_artifacts(turn: Path, model: str, returncode: int | None 
             if metadata["model_mismatch"]:
                 backend_error = "unavailable"
             elif metadata["error"] or returncode:
-                result["rollout_error"] = metadata["result"]
+                result["provider_error"] = metadata["result"]
                 backend_error = classify_opencode_error(
                     returncode=returncode or 1, stderr_text=stderr + " " + metadata["result"],
                 )
         else:
             metadata = _parse_event_stream(stdout)
             if metadata["errors"]:
-                result["rollout_error"] = metadata["errors"][-1].get("message")
+                result["provider_error"] = metadata["errors"][-1].get("message")
             backend_error = classify_opencode_error(
                 returncode=returncode or 0, errors=metadata["errors"], stderr_text=stderr,
             )
