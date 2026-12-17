@@ -286,6 +286,25 @@ def render_review_brief(state: dict[str, Any]) -> str:
     )
 
 
+def partial_results(payload: dict) -> list[str]:
+    """Read-only preview. Reply IDs belong to the fully collected round."""
+    lines = []
+    for run in payload.get("runs", []):
+        if run.get("review_status") != "completed" or run.get("grade_blocked"):
+            continue
+        findings = run["submissions"]["file"]
+        if not findings:
+            lines.append(f"{run['slot']} finished clean.")
+        for finding in findings:
+            text = f"{run['slot']} [{finding['severity']}] {finding['path']}:{finding['line']} — {finding['text']}"
+            lines.append(display_commit_mentions(text, payload["review_scope"]["reviewed_head"]))
+    return lines
+
+
+def retry_label(count: int) -> str:
+    return f" · {count} {'retry' if count == 1 else 'retries'}" if count else ""
+
+
 def render_findings_list(
     ledger: Ledger, *, round_id: str, include_replied: bool = False, review_root: str = "",
 ) -> str:

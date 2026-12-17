@@ -190,6 +190,8 @@ def _attach_review_result(
             item["task_class"] = str(task_class)
         item["review_status"] = str(review_result.get("status") or "")
         item["review_blocked"] = bool(review_result.get("blocked"))
+        if review_result.get("retries"):
+            item["retries"] = review_result["retries"]
         output_refs = [
             str(ref)
             for ref in list(review_result.get("output_refs") or [])
@@ -416,6 +418,10 @@ def _run_profile_review_once(
             or None,
         )
         running_state["conversation_rounds"] = state.get("conversation_rounds", 0) + 1
+        if round_info["round_id"] == (state.get("pending_action") or {}).get("retry_round_id"):
+            record = _round_by_id(running_state, round_info["round_id"])
+            record.pop("review_blocked", None)
+            record.pop("runs", None)
         if persist_state is not None:
             saved = persist_state(running_state)
             if saved is not None:
@@ -444,6 +450,7 @@ def _run_profile_review_once(
         allow_unsafe_windows_wsl_fallback=_allow_unsafe_windows_wsl_fallback(state),
         on_round_started=on_round_started,
         custom_instructions=custom_instructions,
+        retry_round_id=(state.get("pending_action") or {}).get("retry_round_id"),
         **review_prompt,
     )
     round_id = str(review_result.get("round_id") or "").strip()
@@ -702,6 +709,7 @@ def _recover_blocked_arena_once(
                 state,
                 step_index=step_index,
                 step_name=step_name,
+                round_id=round_id,
             ),
             ran_step=True,
             step="review-recovery",

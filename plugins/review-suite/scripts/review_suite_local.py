@@ -3422,6 +3422,27 @@ def _classify_review_result(
     claude_error: bool = False,
 ) -> dict[str, Any]:
     output = (reviewer_output or "").strip()
+    error = (rollout_error or "").lower()
+    if not output and any(marker in error for marker in (
+        "content was flagged", "content_filter", "content policy", "safety policy", "content_policy_violation",
+    )):
+        reason = " for possible cybersecurity risk" if "possible cybersecurity risk" in error else ""
+        return {
+            "review_status": "refused",
+            "status_summary": f"The provider flagged this content{reason}.",
+            "grade_blocked": True,
+            "grade_block_reason": "provider_content_flag",
+        }
+    if not output and re.search(
+        r"stream disconnected|connection (?:reset|timed out)|temporarily unavailable|(?:http|status) (?:502|503|504)\b",
+        error,
+    ):
+        return {
+            "review_status": "transport_error",
+            "status_summary": "Reviewer connection interrupted or service temporarily unavailable.",
+            "grade_blocked": True,
+            "grade_block_reason": "review_transport_error",
+        }
     authentication_failed = (
         "access token could not be refreshed" in (rollout_error or "").lower()
     )
@@ -4199,14 +4220,21 @@ def _maybe_retry_capacity_run(
         summary = {}
     elif run.get("reviewer_slot_dir"):
         result = _read_reviewer_turn(run, indexed[str(run["variant_id"])]["model"])
+        stderr = _stderr_text_for_run(run) if result.get("error") else ""
         summary = _classify_review_result(
-            reviewer_output="", stderr_text=_stderr_text_for_run(run) if result.get("error") else "",
+            reviewer_output="", stderr_text=stderr,
             session_id=None, thread_id=None, backend_error=result.get("backend_error"),
-            rollout_error=result.get("rollout_error") or "",
+            rollout_error=result.get("rollout_error") or stderr,
         )
     else:
         summary = _summarize_live_run(run)
-    if summary and summary.get("grade_block_reason") != "selected_model_at_capacity":
+    capacity = summary.get("grade_block_reason") == "selected_model_at_capacity"
+    ordinary = (round_payload.get("receipt_backed") and not _is_arena_round(round_payload)
+                and round_payload.get("public_task") != "base-interaction")
+    interrupted = summary.get("review_status") == "transport_error" or (
+        summary.get("review_status") == "process_died" and (run.get("timed_out") or run.get("transport_stalled"))
+    )
+    if not cleanup_pending and not (capacity or (ordinary and interrupted)):
         return False
     if _is_arena_round(round_payload):
         current = variant_index(_current_arena_roster(
@@ -4219,12 +4247,20 @@ def _maybe_retry_capacity_run(
     if not cleanup_pending and retry_attempts >= CAPACITY_RETRY_MAX_ATTEMPTS:
         return False
     next_attempt = retry_attempts if cleanup_pending else retry_attempts + 1
+    cause = "hit capacity" if capacity else "was interrupted"
     print(
-        f"[review-suite] {public_reviewer_label(str(run['slot']))} hit capacity; retrying in {CAPACITY_RETRY_DELAY_SECONDS}s "
+        f"[review-suite] {public_reviewer_label(str(run['slot']))} {cause}; retrying in {CAPACITY_RETRY_DELAY_SECONDS}s "
         f"(attempt {next_attempt}/{CAPACITY_RETRY_MAX_ATTEMPTS})",
         file=sys.stderr,
         flush=True,
     )
+    if ordinary:
+        time.sleep(CAPACITY_RETRY_DELAY_SECONDS)
+        refresh_git_reads()
+        scope = round_payload["review_scope"]
+        if (current_head(review_cwd) != scope["reviewed_head"] or has_worktree_changes(review_cwd)
+                or merge_base(review_cwd, scope["base"], "HEAD") != scope["merge_base"]):
+            return False
     run.update(capacity_retry_attempts=next_attempt, capacity_cleanup_pending=True)
     write_round(state_dir, round_payload)
     if _cleanup_run_artifacts(run) is False:
@@ -4251,7 +4287,8 @@ def _maybe_retry_capacity_run(
         "transport_stalled",
     ):
         run.pop(transient_key, None)
-    time.sleep(CAPACITY_RETRY_DELAY_SECONDS)
+    if not ordinary:
+        time.sleep(CAPACITY_RETRY_DELAY_SECONDS)
     try:
         _launch_reviewer_process(
             round_payload=round_payload,
@@ -4349,7 +4386,7 @@ def launch_round(
     running_payload = deepcopy(round_payload)
     running_payload["status"] = "running"
     running_payload["review_cwd"] = str(review_cwd)
-    running_payload["review_started_at"] = review_started_at
+    running_payload.setdefault("review_started_at", review_started_at)
     running_payload["review_scope"] = review_scope
     running_payload["allow_unsafe_windows_wsl_fallback"] = (
         allow_unsafe_windows_wsl_fallback

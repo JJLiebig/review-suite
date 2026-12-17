@@ -125,7 +125,15 @@ def _seconds_between(start: str | None, end: str | None) -> float | None:
 def _run_seconds(record: dict[str, Any], runs: list[dict[str, Any]]) -> float:
     initial_runs = [run for run in runs if not run.get("confirmation_id")]
     initial_seconds = 0.0
-    if initial_runs:
+    if record.get("failed_attempts"):
+        # A manual retry can start hours later. Count time spent reviewing
+        # once per parallel attempt, excluding the idle gap.
+        elapsed = {}
+        for run in initial_runs:
+            attempt = run.get("attempt", 1)
+            elapsed[attempt] = max(elapsed.get(attempt, 0), run.get("elapsed_seconds") or 0)
+        initial_seconds = sum(elapsed.values())
+    elif initial_runs:
         exact = _seconds_between(
             str(record.get("sampled_at") or record.get("round_started_at") or ""),
             str(record.get("review_completed_at") or record.get("recorded_at") or ""),
@@ -819,7 +827,9 @@ def _run_contribution_id(
     stable["record_id"] = str(
         record.get("round_id") or _record_timestamp(record) or "unknown-record"
     )
-    stable["run_index"] = run_index
+    stable["run_index"] = run.get("original_index", run_index)
+    if "attempt" in run:
+        stable["attempt"] = run["attempt"]
     raw = json.dumps(stable, sort_keys=True, separators=(",", ":"), default=str)
     return f"fallback:{blake2s(raw.encode('utf-8'), digest_size=16).hexdigest()}"
 
@@ -837,7 +847,7 @@ def _record_cost_runs(record: dict[str, Any]) -> list[dict[str, Any]]:
             for run in runs
             if str(run.get("rerolled_from_round_id") or "") == parent_round_id
         ]
-    return runs + list(record.get("confirmation_turns") or [])
+    return runs + list(record.get("failed_attempts") or []) + list(record.get("confirmation_turns") or [])
 
 
 def _iter_review_round_payloads(state_dir: Path) -> list[dict[str, Any]]:

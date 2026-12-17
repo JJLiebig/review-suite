@@ -136,6 +136,7 @@ def flow(monkeypatch, tmp_path, capsys):
         closed.append(kwargs["session_id"])
         shutil.rmtree(kwargs["slot_dir"])
 
+    real_receipt_step = review_suite_arena.run_receipt_review_step
     monkeypatch.setattr(orchestrator_runner, "run_review_step", run_step)
     monkeypatch.setattr(review_suite_arena, "run_receipt_review_step", run_step)
     monkeypatch.setattr(review.conversation, "launch_captured_child_process", resume)
@@ -192,6 +193,7 @@ def flow(monkeypatch, tmp_path, capsys):
 
     return {
         "repo": repo,
+        "real_receipt_step": real_receipt_step,
         "run_command": run_command,
         "responses": responses,
         "rounds": rounds,
@@ -669,38 +671,128 @@ def test_low_severity_confirmation_uses_committed_interdiff(flow):
     ]
 
 
-@pytest.mark.parametrize("second_response", [[None, []], [[], []]])
-def test_second_fast_round_can_be_collected_before_capping_failed_retry(
-    flow, second_response,
-):
+@pytest.fixture
+def reviewer_processes(flow, monkeypatch):
+    local = review_suite_local
+    monkeypatch.setattr(orchestrator_runner, "run_review_step", review_suite_arena.run_orchestrator_review_step)
+    monkeypatch.setattr(review_suite_arena, "run_receipt_review_step", flow["real_receipt_step"])
+    monkeypatch.setattr(review_suite_arena, "apply_review_cost_delta_best_effort", lambda **_: None)
+    monkeypatch.setattr(local, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(local, "_process_is_running", lambda pid: False)
+    launches = []
+    responses = flow["responses"]
+
+    def launch(**kwargs):
+        request = json.loads(kwargs["stdin_text"])
+        slot = Path(request["slot_dir"])
+        launches.append(slot.name)
+        turn = slot / request["turn_id"]
+        turn.mkdir(parents=True)
+        stdout, stderr = turn / "wrapper.json", turn / "wrapper.stderr"
+        stderr.touch()
+        response = responses.pop(0)
+        if isinstance(response, str):
+            (turn / "stdout.json").write_text(json.dumps({"type": "turn.failed", "error": {"message": response}}))
+            stdout.touch()
+        else:
+            stdout.write_text(json.dumps({
+                "session_id": f"{slot.name}-{len(launches)}", "submissions": {"file": response},
+            }))
+        return SimpleNamespace(process=SimpleNamespace(pid=len(launches)), stdout_path=stdout, stderr_path=stderr)
+
+    monkeypatch.setattr(local, "launch_captured_child_process", launch)
+    return launches
+
+
+REFUSAL = "This content was flagged for possible cybersecurity risk. private-details"
+
+
+@pytest.mark.parametrize("peer", [[], [FINDING]])
+def test_retry_only_failed_slot_across_interruption(flow, reviewer_processes, monkeypatch, peer):
     cli = flow["cli"]
-    flow["responses"].extend([[None, []], second_response])
-    first = flow["start"](code=3)
-    assert first["next_action"] == "continue"
-    assert json.loads(flow["branch_status"]())["next_action"] == "continue"
-    assert json.loads(cli("--show-status", "--json"))["next_action"] == "continue"
+    second = {**FINDING, "text": "Second issue"}
+    flow["responses"].extend([peer, REFUSAL, [second]])
+    blocked = flow["start"](raw=True, code=3)
+    assert "possible cybersecurity risk" in blocked and "private-details" not in blocked
+    assert (FINDING["text"] if peer else "alpha finished clean") in blocked
+    state = flow["state"]()
+    record = state["rounds"][0]
+    assert not state["comments"]["items"] and not flow["closed"]
+    assert reviewer_processes == ["alpha", "bravo"]
+    history = json.loads(flow["branch_status"]())["round_history"]
+    assert history[0]["outcome"] == "blocked"
+    assert not json.loads(cli("--show-status", "--json"))["done"]
+    assert "not awaiting replies" in cli("reply", '[[1,"rejected","OK"]]', code=2)
+    with monkeypatch.context() as patch:
+        def stop(**kwargs):
+            raise KeyboardInterrupt
+        patch.setattr(review_suite_local, "collect_round_results", stop)
+        with pytest.raises(KeyboardInterrupt):
+            cli()
+    assert reviewer_processes == ["alpha", "bravo", "bravo"]
+    running = json.loads(cli("--show-status", "--json"))
+    assert running["status"] == "running" and running["round_history"][0]["outcome"] is None
+    output = cli(raw=True)
+    assert_finding(output, len(peer) + 1, second)
+    state = flow["state"]()
+    assert len(state["rounds"]) == state["conversation_rounds"] == 1
+    assert state["rounds"][0]["round_id"] == record["round_id"]
+    assert [item["text"] for item in state["comments"]["items"]] == [f["text"] for f in [*peer, second]]
+    assert reviewer_processes == ["alpha", "bravo", "bravo"]
+    for status in [json.loads(flow["branch_status"]()), json.loads(cli("--show-status", "--json"))]:
+        current, = status["round_history"]
+        assert current["started_at"] == history[0]["started_at"]
+        assert (current["number"], current["retries"], current["outcome"]) == (1, 1, "findings")
+    ids = [1, 2] if peer else [1]
+    flow["resolves"].update({"alpha-1": {"resolve": [[1, "withdraw"]]},
+                             "bravo-3": {"resolve": [[ids[-1], "withdraw"]]}})
+    assert cli("reply", json.dumps([[n, "rejected", "By design"] for n in ids]))["done"]
+    assert sorted(turn["session_id"] for turn in flow["turns"]) == (["alpha-1", "bravo-3"] if peer else ["bravo-3"])
 
-    def check_before_collection():
-        status = json.loads(cli("--show-status", "--json"))
-        assert (status["status"], status["next_action"]) == ("running", "continue")
-        branch = json.loads(flow["branch_status"]())
-        assert branch.get("status") != "fast_cap"
-        assert branch["next_action"] == "continue"
 
-    flow["before_collection"].append(check_before_collection)
-    second = cli()
-    recorded = json.loads(cli("--show-status", "--json"))
-    if second_response[0] is None:
-        assert (second["status"], second["next_action"]) == ("fast_cap", "restart_mode")
-        assert "--restart-mode base" in second["Action"]["cmd"]
-        assert (recorded["status"], recorded["next_action"]) == ("fast_cap", "restart_mode")
-        assert_branch_status(flow, recorded)
-        assert "--restart-mode base" in flow["branch_status"](as_json=False)
-        assert cli()["next_action"] == "restart_mode"
+@pytest.mark.parametrize("change", ["head", "instructions"])
+def test_changed_review_keeps_partial_for_reference_only(flow, reviewer_processes, monkeypatch, change):
+    flow["responses"].extend([[FINDING], REFUSAL, [], []])
+    flow["start"](code=3)
+    if change == "head":
+        _commit_file(flow["repo"], "app.txt", "different", "different patch")
     else:
-        assert (second["done"], second["next_action"]) == (True, "none")
-        assert_branch_status(flow, recorded, "accepted_head")
-    assert len(flow["rounds"]) == 2
+        monkeypatch.setattr(orchestrator_runner, "_review_instructions", lambda _: "Different instructions")
+    assert flow["cli"]()["done"]
+    assert reviewer_processes == ["alpha", "bravo", "alpha", "bravo"]
+    first, second = flow["state"]()["rounds"]
+    assert first["review_blocked"] and second["command"] == "clean"
+    assert not flow["state"]()["comments"]["items"]
+    assert FINDING["text"] in flow["cli"]("--show-findings", raw=True)
+    from review_suite_core import pr_comment
+    body = pr_comment.render(flow["state"]())
+    assert "Round 1 · blocked" in body and FINDING["text"] in body and "Round 2 · clean" in body
+
+
+def test_transient_retry_stops_after_one_attempt_and_keeps_fast_budget(flow, reviewer_processes):
+    timeout = "stream disconnected before completion"
+    flow["responses"].extend([[], timeout, timeout, REFUSAL, []])
+    output = flow["start"](raw=True, code=3)
+    assert "connection interrupted" in output and "1 retry" in output
+    assert reviewer_processes == ["alpha", "bravo", "bravo"]
+    assert flow["cli"](code=3)["next_action"] == "continue"
+    assert flow["cli"]()["done"]
+    assert reviewer_processes == ["alpha", "bravo", "bravo", "bravo", "bravo"]
+    assert flow["state"]()["conversation_rounds"] == 1
+
+
+def test_recover_second_fast_round_preserves_fix_and_budget(flow, reviewer_processes):
+    flow["responses"].extend([[FINDING], [], [], REFUSAL, []])
+    flow["start"]()
+    fixed = _commit_file(flow["repo"], "app.txt", "corrected", "fix")
+    reply = [[1, "fixed", fixed, "Corrected"]]
+    assert flow["cli"]("reply", json.dumps(reply), code=3)["next_action"] == "continue"
+    result = flow["cli"]()
+    assert result["done"] and result["accepted_head"] == fixed[:7]
+    assert reviewer_processes == ["alpha", "bravo", "alpha", "bravo", "bravo"]
+    state = flow["state"]()
+    assert state["comments"]["items"][0]["thread"][0]["sha"] == fixed
+    assert len(state["rounds"]) == state["conversation_rounds"] == 2
 
 
 @pytest.mark.parametrize("outcome", ["clean", "dispute", "exception"])

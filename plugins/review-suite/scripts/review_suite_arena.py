@@ -26,6 +26,7 @@ from review_suite_core.orchestrator_profiles import step_label
 from review_suite_core import (
     AxiArgumentParser,
     DEFAULT_PROGRESS_INTERVAL_SECONDS,
+    EFFECTIVE_BASE_METADATA_KEYS,
     effective_execution_cwd,
     emit_error,
     emit_toon,
@@ -1028,6 +1029,10 @@ def _completed_orchestrator_review_result(
         "task_class": completed.get("task_class"),
         "kind": "review",
         "status": result.get("status"),
+        "retries": len(completed.get("failed_attempts", [])) + sum(
+            run.get("capacity_retry_attempts", 0)
+            for run in completed["runs"] + completed.get("failed_attempts", [])
+        ),
         "blocked": bool(result.get("blocked")),
         "reviewed_head": str(
             review_scope.get("reviewed_head") or review_scope.get("commit_end") or ""
@@ -1103,6 +1108,7 @@ def run_orchestrator_review_step(
     on_round_started: Callable[[dict[str, object]], None] | None = None,
     custom_instructions: str | None = None,
     review_prompt: str | None = None,
+    retry_round_id: str | None = None,
 ) -> dict[str, object]:
     if reviewer_count <= 0:
         raise ValueError("reviewer_count must be > 0")
@@ -1141,6 +1147,7 @@ def run_orchestrator_review_step(
         allow_unsafe_windows_wsl_fallback=allow_unsafe_windows_wsl_fallback,
         grading_required=grading_required,
         receipt_backed=True,
+        retry_round_id=retry_round_id,
         step_position=step_position,
         step_total=step_total,
         on_round_started=on_round_started,
@@ -1300,6 +1307,7 @@ def run_receipt_review_step(
     allow_unsafe_windows_wsl_fallback: bool,
     grading_required: bool = False,
     receipt_backed: bool = True,
+    retry_round_id: str | None = None,
     step_position: int | None = None,
     step_total: int | None = None,
     on_round_started: Callable[[dict[str, object]], None] | None = None,
@@ -1353,6 +1361,34 @@ def run_receipt_review_step(
     if step_position is not None and step_total is not None:
         payload["orchestrator_step_position"] = step_position
         payload["orchestrator_step_total"] = step_total
+    if retry_round_id:
+        previous = load_round(round_state_dir, retry_round_id)
+
+        # Upstream branch tips may move without changing the reviewed diff.
+        def target(scope):
+            return {key: value for key, value in scope.items() if key not in EFFECTIVE_BASE_METADATA_KEYS}
+
+        if (
+            previous["status"] in {"completed", "sampled"}
+            and not previous.get("arena_round")
+            and all(previous.get(key) == payload[key] for key in (
+                "review_cwd_normalized", "receipt_backed", "task_class", "public_task",
+                "orchestrator_step", "requested_prompt",
+            ))
+            and target(previous["review_scope"]) == target(review_scope)
+            and [(run["slot"], run["variant_id"]) for run in previous["runs"]]
+                == [(run["slot"], run["variant_id"]) for run in runs]
+        ):
+            round_id = payload["round_id"] = retry_round_id
+            payload["sampled_at"] = previous["sampled_at"]
+            payload["review_started_at"] = previous["review_started_at"]
+            failed = payload["failed_attempts"] = previous.get("failed_attempts", [])
+            for index, run in enumerate(previous["runs"]):
+                if run.get("grade_blocked"):
+                    failed.append({**run, "original_index": index})
+                    runs[index]["attempt"] = run.get("attempt", 1) + 1
+                else:
+                    runs[index] = run
     write_round(round_state_dir, payload)
     if on_round_started is not None:
         on_round_started(

@@ -607,6 +607,7 @@ def _blocked_decision_recovery_state(
             state,
             step_index=int(step_index if step_index is not None else 0),
             step_name=step_name,
+            round_id=round_id,
         )
     recovery_state = dict(state)
     recovery_state["stage"] = STAGE_RETRY_REQUESTED
@@ -1039,6 +1040,12 @@ def _output_round_candidates(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _show_findings(state: dict[str, Any], *, state_dir: Path) -> int:
+    for number, record in enumerate(state.get("rounds", [])[:-1], 1):
+        if record.get("review_blocked") and not record.get("arena_round"):
+            payload = _load_output_round_payload(state_dir, record)
+            if lines := comments.partial_results(payload):
+                write_text(f"Round {number} blocked at {record['reviewed_head'][:7]} (for reference)")
+                write_text("\n".join(lines))
     if state["stage"] in conversation.STAGES:
         return _render_worker(state, state_dir=state_dir)
     public_id = str(state.get("public_id") or "").strip()
@@ -2663,14 +2670,14 @@ def _action_payload(
     if stage == STAGE_CREATED:
         action = {"cmd": _review_command(public_id, state_dir=state_dir)}
         if state.get("rounds") and state["rounds"][-1].get("review_blocked"):
-            action["note"] = "Review round blocked. Retry this review to recover."
-            try:
-                runs = _load_output_round_payload(state_dir, state["rounds"][-1]).get("runs") or []
-            except (OSError, ValueError):
-                runs = []
-            if cause := next((str(run.get("status_summary") or "") for run in runs
-                              if isinstance(run, dict) and run.get("grade_blocked")), ""):
-                action["note"] += f"\nReviewer error: {cause[:400]}"
+            record = state["rounds"][-1]
+            label = f"Round {len(state['rounds'])}" + comments.retry_label(record.get("retries", 0))
+            lines = [f"{label} blocked. Retry this review to finish the failed reviewers."]
+            payload = _load_output_round_payload(state_dir, record)
+            for run in payload.get("runs", []):
+                if run.get("grade_blocked") and run.get("status_summary"):
+                    lines.append(f"{run['slot']} failed. {run['status_summary'][:400]}")
+            action["note"] = "\n".join(lines)
         return action
     if stage in {STAGE_REVIEW_GREEN, STAGE_LOCAL_GREEN_HANDOFF}:
         if summary is None:
@@ -2729,6 +2736,8 @@ def _render_worker(state, *, state_dir):
             review_root=state["identity"]["cwd"],
         )
         if lines:
+            if retries := record.get("retries"):
+                write_text(f"Round {len(state['rounds'])}" + comments.retry_label(retries))
             write_text(lines)
             step = record.get("profile_step")
             if stage == "awaiting_reply" and (
@@ -2745,6 +2754,11 @@ def _render_worker(state, *, state_dir):
         stage == STAGE_CREATED and bool(state.get("rounds")) and bool(state["rounds"][-1].get("review_blocked"))
         and not fast_retry_capped(state)
     )
+    if blocked:
+        payload = _load_output_round_payload(state_dir, state["rounds"][-1])
+        if lines := comments.partial_results(payload):
+            write_text("Partial results (wait for the full round before replying)")
+            write_text("\n".join(lines))
     if not legacy and stage == "ready" and conversation.current_round(state).get("confirmation_failed"):
         blocked = True
         write_text("Reviewer confirmation failed. Retry this review to recover.")
