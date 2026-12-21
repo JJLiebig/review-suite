@@ -7,7 +7,7 @@ from .lens_runtime import (
     prepare_codex_review_launch as _prepare_codex_review_launch,
 )
 from .opencode_runtime import prepare_opencode_review_launch
-from .claude_runtime import prepare_claude_review_launch
+from .claude_runtime import CLAUDE_REVIEW_MODELS, prepare_claude_review_launch
 
 
 OPENCODE_MODEL_PREFIX = "opencode::"
@@ -26,10 +26,9 @@ def split_review_backend_model(model: str) -> tuple[str, str]:
         return "opencode", resolved
     if model_name.startswith(CLAUDE_MODEL_PREFIX):
         resolved = model_name[len(CLAUDE_MODEL_PREFIX) :].strip()
-        if resolved not in {"claude-opus-5-5", "claude-sonnet-5-5"}:
-            raise ValueError(
-                "Claude review model must be claude::claude-opus-5-5 or claude::claude-sonnet-5-5"
-            )
+        if resolved not in CLAUDE_REVIEW_MODELS:
+            supported = ", ".join(CLAUDE_MODEL_PREFIX + name for name in CLAUDE_REVIEW_MODELS)
+            raise ValueError(f"Claude review model must be one of: {supported}")
         return "claude", resolved
     return "codex", model_name
 
