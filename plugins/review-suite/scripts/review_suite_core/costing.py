@@ -4,8 +4,11 @@ from typing import Any
 
 
 MODEL_PRICING_PER_MILLION = {
-    # Claude 5.5 list rates, 2026-09-30: https://claude.com/pricing
+    # List rates (Opus 5.6 keeps 5.5 rates): https://platform.claude.com/docs/en/about-claude/pricing
     # Subscription reviews default to 1h cache writes; native CLI estimates win.
+    "claude-opus-5-6": {
+        "input": 4.00, "output": 20.00, "cached_input": 0.20, "cache_write": 8.00,
+    },
     "claude-opus-5-5": {
         "input": 4.00, "output": 20.00, "cached_input": 0.20, "cache_write": 8.00,
     },

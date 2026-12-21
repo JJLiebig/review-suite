@@ -9,6 +9,7 @@ from .opencode_runtime import OPENCODE_REVIEW_SYSTEM_PROMPT, _opencode_review_pr
 from .workflow_state import validated_linear_review_range
 
 
+CLAUDE_REVIEW_MODELS = ("claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5")
 CLAUDE_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 CLAUDE_AUTH_ENV = {
     "ANTHROPIC_API_KEY",
@@ -43,7 +44,7 @@ def prepare_claude_review_launch(
     del title, output_prefix, allow_unsafe_windows_wsl_fallback, tool_name
     if service_tier:
         raise ValueError("service_tier is only supported by the Codex review backend")
-    if model not in {"claude-opus-5-5", "claude-sonnet-5-5"}:
+    if model not in CLAUDE_REVIEW_MODELS:
         raise ValueError(f"unsupported Claude review model: {model}")
     effort = str(reasoning_effort or "").strip().lower()
     if effort not in CLAUDE_EFFORTS:
