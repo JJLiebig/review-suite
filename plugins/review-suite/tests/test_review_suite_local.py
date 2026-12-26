@@ -2267,7 +2267,7 @@ def test_public_round_result_includes_public_task_name() -> None:
     assert result["task"] == "review_base"
 
 
-def test_aggregate_records_tracks_finding_rates_and_low_quality_losses() -> None:
+def test_aggregate_records_tracks_finding_rates_and_low_quality_losses(tmp_path: Path) -> None:
     roster = {
         "settings": {"elo_k_factor": 24},
         "variants": [
@@ -2366,6 +2366,23 @@ def test_aggregate_records_tracks_finding_rates_and_low_quality_losses() -> None
     assert rows["bravo-model"]["low_quality_loss_count"] == 1
     assert rows["bravo-model"]["low_quality_sample_count"] == 3
     assert rows["bravo-model"]["low_quality_loss_rate"] == pytest.approx(33.333)
+
+    records[0]["assessment_v1"] = {
+        "source": "replay",
+        "reviews": {
+            "alpha-model": {"status": "empty", "false_alarms": 0},
+            "bravo-model": {"status": "assessed", "false_alarms": None},
+        },
+        "defects": [{"severity": "P2", "reviewers": ["bravo-model"]}],
+    }
+    mixed = aggregate_records(
+        roster, records, _operational_state(champion_ids=[], probation_ids=[], cooling={})
+    )
+    write_reports(tmp_path, mixed)
+    report = (tmp_path / "leaderboard.md").read_text()
+    assert "caller found/opp | replay found/opp" in report
+    assert "| 2/3 | 0/1 | 2/4 |" in report
+    assert "| 2/3 | 1/1 | 3/4 |" in report
 
     legacy = aggregate_records(
         roster,
@@ -3707,9 +3724,8 @@ def test_replay_preserves_tied_winners_and_counts_only_eligible_reviews() -> Non
         },
         "defects": [{"severity": "P0", "reviewers": ["assessed", "unknown", "other"]}],
     }
-    record["provenance_v1"] = {"implementation": {"model": "example"}, "caller": {"harness": "codex"}}
     compacted = compact_benchmark_record(record)
-    for key in ("assessment_v1", "provenance_v1", "placement_v1"):
+    for key in ("assessment_v1", "placement_v1"):
         assert compacted[key] == record[key]
     record = compacted
     rows = leaderboard()

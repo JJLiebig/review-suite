@@ -4769,8 +4769,6 @@ def compact_benchmark_record(record: dict[str, Any]) -> dict[str, Any]:
     if "assessment_v1" in record:
         validate_assessment(record["assessment_v1"], [run["variant_id"] for run in compacted["runs"]])
         compacted["assessment_v1"] = deepcopy(record["assessment_v1"])
-    if "provenance_v1" in record:
-        compacted["provenance_v1"] = deepcopy(record["provenance_v1"])
     if record.get("reporting_pool"):
         compacted["reporting_pool"] = True
     repo_name = str(record.get("repo_name") or "").strip()
@@ -5041,6 +5039,7 @@ def aggregate_records(
                 "finding_opportunity_count": 0,
                 "valid_finding_count": 0,
                 "missed_bug_loss_count": 0,
+                "findings_by_source": {},
                 "low_quality_loss_count": 0,
                 "low_quality_sample_count": 0,
                 "elapsed_values": [],
@@ -5142,9 +5141,14 @@ def aggregate_records(
                 if status in ("assessed", "empty"):
                     defects = assessment["defects"]
                     found = sum(variant_id in defect["reviewers"] for defect in defects)
-                    bucket["finding_opportunity_count"] += len(defects)
-                    bucket["valid_finding_count"] += found
-                    bucket["missed_bug_loss_count"] += len(defects) - found
+                    source = bucket["findings_by_source"].setdefault(
+                        assessment["source"],
+                        {"valid_finding_count": 0, "finding_opportunity_count": 0, "missed_bug_loss_count": 0},
+                    )
+                    for counts in (bucket, source):
+                        counts["finding_opportunity_count"] += len(defects)
+                        counts["valid_finding_count"] += found
+                        counts["missed_bug_loss_count"] += len(defects) - found
                 if status != "compromised" and isinstance(run.get("low_quality"), bool):
                     bucket["low_quality_sample_count"] += 1
                     bucket["low_quality_loss_count"] += int(run["low_quality"])
@@ -5187,6 +5191,7 @@ def aggregate_records(
                     "loss_count": bucket["loss_count"],
                     "wtl": f"{bucket['win_count']}/{bucket['tie_count']}/{bucket['loss_count']}",
                     "finding_opportunity_count": bucket["finding_opportunity_count"],
+                    "findings_by_source": bucket["findings_by_source"],
                     "valid_finding_count": bucket["valid_finding_count"],
                     "valid_finding_rate": percentage(
                         bucket["valid_finding_count"],
@@ -5304,9 +5309,9 @@ def write_reports(state_dir: Path, summary: dict[str, Any]) -> None:
                 )
             lines.append("")
             lines.append(
-                "| model | elo | samples | W/T/L | found/opp | found % | missed % | low-quality % | sec | tok/job | cost/job |"
+                "| model | elo | samples | W/T/L | caller found/opp | replay found/opp | found/opp | found % | missed % | low-quality % | sec | tok/job | cost/job |"
             )
-            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
             for row in pool["leaderboard"]:
                 if row["sample_count"] == 0:
                     continue
@@ -5315,8 +5320,14 @@ def write_reports(state_dir: Path, summary: dict[str, Any]) -> None:
                     if (row.get("lifecycle") or {}).get("status") == "retired"
                     else ""
                 )
+                by_source = row.get("findings_by_source", {})
+                counts = [
+                    f"{data['valid_finding_count']}/{data['finding_opportunity_count']}" if data else "-"
+                    for data in (by_source.get("caller"), by_source.get("replay"))
+                ]
                 lines.append(
                     f"| {format_markdown_inline(row['variant_label'])}{retired_label} | {format_decimal(row['elo'])} | {row['sample_count']} | {row['wtl']} | "
+                    f"{counts[0]} | {counts[1]} | "
                     f"{row['valid_finding_count']}/{row['finding_opportunity_count']} | {format_decimal(row['valid_finding_rate'])} | "
                     f"{format_decimal(row['missed_bug_loss_rate'])} | {format_decimal(row['low_quality_loss_rate'])} | {format_decimal(row['median_elapsed_seconds'])} | "
                     f"{format_compact_tokens(row['median_total_tokens'])} | {format_cost_cents(row['median_cost_usd'])} |"
