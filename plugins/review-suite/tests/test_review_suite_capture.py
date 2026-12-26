@@ -1724,6 +1724,9 @@ def test_collect_completed_review_capture_handles_an_incomplete_rollout(
     assert capture["grade_block_reason"] == (
         None if final_message else "review_interrupted"
     )
+    if not final_message:
+        assert capture["returncode"] == 0
+        assert review_suite_local.final_display_body(capture).endswith("Termination diagnostic unavailable.")
     assert rollout_capture.rollout_activity_summary(rollout_path)["last_meaningful_type"] == "message"
 
 
