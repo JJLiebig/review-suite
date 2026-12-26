@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
 from review_suite_runtime_bootstrap import launcher_script_path
-from review_suite_core.arena_assessment import validate_assessment
+from review_suite_core.arena_assessment import build_assessment, validate_assessment
 from review_suite_core.comments import short_commit_ref
 from review_suite_core.costing import MODEL_PRICING_PER_MILLION
 from review_suite_core.git_reads import refresh_git_reads, with_git_reads
@@ -3287,21 +3287,42 @@ def write_round(state_dir: Path, payload: dict[str, Any]) -> Path:
     return path
 
 
-def save_benchmark_record(state_dir: Path, record: dict[str, Any]) -> bool:
+def _grade_key(record: dict[str, Any]) -> tuple[Any, ...]:
+    placement = record.get("placement_v1") or {}
+    return (
+        record.get("rating_pool_id"),
+        *(
+            (graded.get("basis"), [sorted(group) for group in graded.get("groups") or []])
+            for graded in (placement, placement.get("finding_assessment") or {})
+        ),
+        {run["variant_id"]: run.get("low_quality") for run in record["runs"]},
+    )
+
+
+def save_benchmark_record(
+    state_dir: Path, record: dict[str, Any], *, replace_assessment: bool = False
+) -> bool:
     with state_lock(state_dir, "runs"):
         record = compact_benchmark_record(record)
         existing_records = read_jsonl(state_dir / RUN_LOG_FILENAME)
-        identity = record_identity_key(record)
-        for existing in existing_records:
-            if record_identity_key(existing) != identity:
-                continue
-            if existing.get("round_id") != record.get("round_id"):
-                return False
+        round_id = record.get("round_id")
+        saved = [row for row in existing_records if round_id and row.get("round_id") == round_id]
+        if saved:
+            # One round earns one rating, however the retry orders ties or words its note.
+            grade = _grade_key(record)
+            existing = next((row for row in saved if _grade_key(row) == grade), None)
+            if existing is None:
+                raise ValueError(
+                    f"round {round_id} already has a saved grade. Repeat its pool, ranking, basis "
+                    "and low-quality reviewers to correct the finding judgments"
+                )
             reasons = {
                 run["variant_id"]: run.get("low_quality_reasons")
                 for run in record["runs"]
             }
-            changed = False
+            changed = replace_assessment and existing.get("assessment_v1") != record["assessment_v1"]
+            if changed:
+                existing["assessment_v1"] = record["assessment_v1"]
             for run in existing["runs"]:
                 updated = reasons[run["variant_id"]]
                 if run.get("low_quality_reasons") != updated:
@@ -3313,6 +3334,9 @@ def save_benchmark_record(state_dir: Path, record: dict[str, Any]) -> bool:
             if changed:
                 write_jsonl(state_dir / RUN_LOG_FILENAME, existing_records)
             return changed
+        identity = record_identity_key(record)
+        if any(record_identity_key(row) == identity for row in existing_records):
+            return False
         append_jsonl(state_dir / RUN_LOG_FILENAME, record)
         return True
 
@@ -4940,6 +4964,7 @@ def build_record_from_grade(
     basis: str,
     shared_note: str | None,
     low_quality: list[str] | None = None,
+    judgments: dict[str, list[str] | None] | None = None,
 ) -> dict[str, Any]:
     if round_payload.get("status") != "completed":
         raise ValueError(f"round {round_payload['round_id']} is not completed yet")
@@ -5014,6 +5039,7 @@ def build_record_from_grade(
         "selection_mode": round_payload["selection_mode"],
         "rating_pool_id": str(rating_pool_id).strip(),
         "placement_v1": {"groups": groups, "basis": basis},
+        "assessment_v1": build_assessment(round_payload, **(judgments or {})),
         "runs": runs,
     }
     if record["placement_v1"] != finding_assessment:

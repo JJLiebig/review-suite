@@ -66,7 +66,7 @@ def flow(monkeypatch, tmp_path, capsys):
             check()
         runs = []
         response = responses.pop(0)
-        for slot, findings in zip(("alpha", "bravo"), response, strict=False):
+        for slot, findings in zip(("alpha", "bravo", "charlie"), response, strict=False):
             slot_dir = round_dir / "sessions" / round_id / slot
             slot_dir.mkdir(parents=True)
             runs.append(
@@ -984,6 +984,142 @@ def test_arena_findings_are_withheld_until_the_completed_round_is_graded(flow):
     write_round(round_dir, payload)
     assert f"reply --id {public_id}" in flow["run_command"](resume)
     assert flow["closed"] == ["round-1-bravo"]
+
+
+ARENA_VARIANTS = {"alpha": "gpt-6.1-sol-low", "bravo": "gpt-6.1-terra-low", "charlie": "gpt-6.2-sol-low"}
+
+
+def start_arena_round(flow, responses, *, required=True):
+    flow["arena"]["enabled"] = True
+    flow["responses"].append(responses)
+    inspect, _, grade, resume = flow["run_command"](branch_start_command(flow)).splitlines()
+    round_dir = flow["state_dir"] / "orchestrator" / "review-rounds"
+    payload = review_suite_local.load_round(round_dir, "round-1")
+    payload.update(
+        task_class="base_review", selection_mode="configured", rating_pool_id="pool",
+        **({"assessment_required": True} if required else {}),
+    )
+    for run in payload["runs"]:
+        run.update(variant_id=ARENA_VARIANTS[run["slot"]], usage={}, cost_usd=0)
+    write_round(round_dir, payload)
+    return round_dir, inspect, grade, resume
+
+
+@pytest.fixture
+def grade_round(monkeypatch, capsys):
+    def grade(command, *args, code=0):
+        _, _, *argv = command_args(command)
+        # Drop the emitted placeholders and keep the round and state arguments.
+        fixed = [
+            value for flag, item in zip(argv[1::2], argv[2::2])
+            if flag in ("--round-id", "--task-id", "--state-dir") for value in (flag, item)
+        ]
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", ["review_suite_arena.py", "grade", *fixed, "--rating-pool-id", "pool", *args])
+            assert review_suite_arena.main() == code
+        return capsys.readouterr().out
+    return grade
+
+
+@pytest.mark.orchestrator_cli
+def test_arena_grade_groups_reports_and_survives_retry_before_reply(flow, grade_round):
+    minor = {**FINDING, "severity": "P0", "text": "The label is misspelled."}
+    wrong = {**FINDING, "text": "This branch cannot run."}
+    round_dir, inspect, grade, resume = start_arena_round(
+        flow, [[FINDING, {**FINDING, "text": "Same defect again."}, minor, wrong], [wrong, FINDING], []],
+    )
+    assert all(flag in grade for flag in ("--defect", "--false-alarm", "--unknown"))
+    shown = flow["run_command"](inspect)
+    for reference, finding in (("alpha.1", FINDING), ("alpha.3", minor), ("bravo.2", FINDING)):
+        assert f"{reference} [{finding['severity']}] app.txt:1 — {finding['text']}" in shown
+    assert not any(name in shown for name in (*ARENA_VARIANTS.values(), "gpt-"))
+
+    ranking = ("--rank", "alpha", "--rank", "bravo,charlie", "--basis", "better_bug_coverage")
+    error = grade_round(grade, *ranking, "--defect", "P1=alpha.1,bravo.2", code=2)
+    assert all(reference in error for reference in ("alpha.2", "alpha.3", "alpha.4", "bravo.1"))
+    assert not (round_dir / "runs.jsonl").exists()
+    assert "--defect" in flow["run_command"](resume)
+
+    judgments = (
+        "--defect", "P1=alpha.1,alpha.2,bravo.2", "--defect", "P3=alpha.3",
+        "--false-alarm", "alpha.4", "--unknown", "bravo.1",
+    )
+    assert "warning" not in grade_round(grade, *ranking, *judgments)
+    alpha, bravo, charlie = ARENA_VARIANTS.values()
+    expected = {
+        "source": "caller",
+        "reviews": {
+            alpha: {"status": "assessed", "false_alarms": 1},
+            bravo: {"status": "unknown", "false_alarms": None},
+            charlie: {"status": "empty", "false_alarms": 0},
+        },
+        "defects": [
+            {"severity": "P1", "reviewers": [alpha, bravo]},
+            {"severity": "P3", "reviewers": [alpha]},
+        ],
+    }
+
+    def saved():
+        record, = review_suite_local.read_jsonl(round_dir / "runs.jsonl")
+        return record
+
+    first = saved()
+    assert first["assessment_v1"] == expected
+    grade_round(grade, *ranking, *judgments)
+    assert saved() == first
+    grade_round(grade, "--rank", "bravo", *ranking[2:], *judgments, code=2)
+    assert saved() == first
+
+    # A correction updates the same rating even with its ties reordered and a new note.
+    reordered = ("--rank", "alpha", "--rank", "charlie,bravo", *ranking[4:], "--note", "Checked again")
+    output = grade_round(grade, *reordered, *judgments, "--compromised", "charlie")
+    assert output.count("JJLiebig/review-suite issues") == 1
+    assert "charlie lacked" in output
+    assert not any(private in output for private in (*ARENA_VARIANTS.values(), "alpha", "bravo", "app.txt"))
+    assert "warning" not in grade_round(grade, *reordered, *judgments, "--compromised", "charlie")
+    expected["reviews"][charlie] = {"status": "compromised", "false_alarms": None}
+    corrected = saved()
+    assert corrected == {**first, "assessment_v1": expected}
+    payload = review_suite_local.load_round(round_dir, "round-1")
+    del payload["assessment_required"]
+    write_round(round_dir, payload)
+    grade_round(grade, *ranking)
+    grade_round(grade, *ranking, "--compromised", "charlie", code=2)
+    assert saved() == corrected
+
+    assert "reply --id" in flow["run_command"](resume)
+
+
+@pytest.mark.orchestrator_cli
+def test_interrupted_grade_still_warns_about_missing_context_once(flow, grade_round, monkeypatch):
+    _, _, grade, _ = start_arena_round(flow, [[], []])
+    args = ("--rank", "alpha,bravo", "--basis", "tie_clean", "--compromised", "bravo")
+
+    def interrupted(**_):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_suite_arena, "_refresh_state_and_reports", interrupted)
+        assert "bravo lacked" not in grade_round(grade, *args, code=1)
+    assert "bravo lacked" in grade_round(grade, *args)
+    assert "warning" not in grade_round(grade, *args)
+
+
+@pytest.mark.orchestrator_cli
+def test_round_started_before_assessments_finishes_with_unknown_findings(flow, grade_round):
+    round_dir, _, grade, resume = start_arena_round(flow, [[FINDING], []], required=False)
+    output = grade_round(grade, "--rank", "alpha", "--rank", "bravo", "--basis", "valid_findings_vs_none")
+    assert "warning" not in output
+    record, = review_suite_local.read_jsonl(round_dir / "runs.jsonl")
+    assert record["assessment_v1"] == {
+        "source": "caller",
+        "reviews": {
+            ARENA_VARIANTS["alpha"]: {"status": "unknown", "false_alarms": None},
+            ARENA_VARIANTS["bravo"]: {"status": "empty", "false_alarms": 0},
+        },
+        "defects": [],
+    }
+    assert "reply --id" in flow["run_command"](resume)
 
 
 @pytest.mark.parametrize(

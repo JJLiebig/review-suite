@@ -14,6 +14,7 @@ from review_suite_core import (
     inspect_workflow_status,
     resolve_repo_root,
 )
+from review_suite_core.arena_assessment import assessment_placeholders
 from review_suite_core.comments import requires_correctness_review
 from review_suite_core.config import default_state_dir
 from review_suite_core.cycle_status import (
@@ -298,7 +299,8 @@ def _arena_grade_command(
     ]
     for rank_group in grade_rank_placeholders(pending_payload):
         command.extend(["--rank", rank_group])
-    command.extend(["--basis", "BASIS", "--state-dir", str(grade_state_dir)])
+    command.extend(["--basis", "BASIS", *assessment_placeholders(pending_payload)])
+    command.extend(["--state-dir", str(grade_state_dir)])
     return format_command(command)
 
 

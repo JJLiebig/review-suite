@@ -167,11 +167,13 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
         assert bravo["submissions"] == {"file": []}
         assert local.usable_output_slots(payload) == {"alpha", "bravo"}
         if graded:
+            assert payload["assessment_required"] is True
             record = local.build_record_from_grade(
                 round_payload=payload, roster=roster,
                 rubric=local.load_rubric(local.default_rubric_path()),
                 task_id="task", rating_pool_id="pool", rank_groups=["alpha", "bravo"],
                 basis="valid_findings_vs_none", shared_note=None,
+                judgments={"defects": ["P2=alpha.1"]},
             )
             assert local.save_benchmark_record(state_dir, record)
             saved, = local.read_jsonl(state_dir / local.RUN_LOG_FILENAME)
@@ -180,6 +182,14 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
                 "caller": {"harness": "claude"},
             }
             assert record["placement_v1"]["groups"] == [["one"], ["two"]]
+            assert saved["assessment_v1"] == {
+                "source": "caller",
+                "reviews": {
+                    "one": {"status": "assessed", "false_alarms": 0},
+                    "two": {"status": "empty", "false_alarms": 0},
+                },
+                "defects": [{"severity": "P2", "reviewers": ["one"]}],
+            }
             assert record["runs"][0]["reviewer_output"] == alpha["reviewer_output"]
     recovered = arena.resume_orchestrator_review_step(
         round_id=result["round_id"], lane="review", step_name="correctness", review_cwd=repository,
