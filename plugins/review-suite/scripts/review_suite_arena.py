@@ -38,6 +38,11 @@ from review_suite_core import (
     validate_codex_runtime,
     write_text,
 )
+from review_suite_core.arena_assessment import (
+    assessment_instructions,
+    assessment_placeholders,
+    referenced_runs,
+)
 from review_suite_core.config import default_state_dir
 from review_suite_core.orchestrator_store import orchestrator_store_lock
 from review_suite_core.patch_identity import delta_prompt
@@ -149,6 +154,7 @@ def _blocking_round_error(
                 rating_pool_id=str(payload.get("rating_pool_id") or "").strip()
                 or "RATING_POOL_ID",
                 rank_groups=grade_rank_placeholders(payload),
+                assessment=assessment_placeholders(payload),
                 state_dir=state_dir,
             ),
             "dismiss_cmd": _dismiss_round_command(round_id=round_id),
@@ -313,6 +319,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--low-quality",
         action="append",
         help="reviewer=reason; repeat for each reason (false_positive, hallucination, fringe, scope_bloat, other)",
+    )
+    grade.add_argument(
+        "--defect",
+        action="append",
+        help="severity=finding[,finding]; one real defect with every report of it (P0, P1, P2, P3, unknown)",
+    )
+    grade.add_argument(
+        "--false-alarm", action="append", help="comma-separated findings with no real reachable defect"
+    )
+    grade.add_argument(
+        "--unknown", action="append", help="comma-separated findings whose validity could not be determined"
+    )
+    grade.add_argument(
+        "--compromised", action="append", help="reviewer that lacked needed context; repeat for each"
     )
     grade.add_argument("--note")
     grade.add_argument("--roster", default=str(default_roster_path()))
@@ -505,9 +525,10 @@ def _validate_benchmarked_review_runtime(
 
 
 def _print_findings(result: dict[str, object]) -> bool:
-    return print_reviewer_output_section(
-        [run for run in list(result.get("runs") or []) if isinstance(run, dict)]
-    )
+    printed = print_reviewer_output_section(referenced_runs(result))
+    if result.get("arena_round") and round_needs_caller_grade(result):
+        write_text(assessment_instructions(result))
+    return printed
 
 
 def _ensure_no_pending_grades(
@@ -541,6 +562,7 @@ def _grade_command(
     rating_pool_id: str = "RATING_POOL_ID",
     rank_groups: list[str] | None = None,
     basis: str = "BASIS",
+    assessment: list[str] | None = None,
     state_dir: Path | None = None,
 ) -> str:
     parts = [
@@ -555,7 +577,7 @@ def _grade_command(
     parts.extend(["--rating-pool-id", rating_pool_id])
     for rank_group in rank_groups or ["FIRST[,TIED]", "NEXT"]:
         parts.extend(["--rank", rank_group])
-    parts.extend(["--basis", basis])
+    parts.extend(["--basis", basis, *(assessment or [])])
     if state_dir is not None:
         parts.extend(["--state-dir", str(state_dir)])
     return format_command(parts)
@@ -577,6 +599,7 @@ def _grade_command_for_payload(
         rating_pool_id=str(payload.get("rating_pool_id") or "").strip()
         or "RATING_POOL_ID",
         rank_groups=grade_rank_placeholders(payload),
+        assessment=assessment_placeholders(payload),
         state_dir=state_dir,
     )
 
@@ -1220,6 +1243,7 @@ def run_orchestrated_arena_round(
     payload["arena_round"] = True
     payload["grading_required"] = True
     payload["receipt_backed"] = True
+    payload["assessment_required"] = True
     payload.setdefault("sampled_at", utc_now_iso())
     payload["review_cwd_normalized"] = normalize_review_cwd_value(review_cwd)
     payload["review_cwd"] = str(review_cwd)
@@ -1757,6 +1781,7 @@ def _record_grade_result(
     caller_id: str | None,
     caller_id_source: str | None,
     low_quality: list[str] | None = None,
+    judgments: dict[str, list[str] | None] | None = None,
 ) -> dict[str, object]:
     round_payload = load_round(state_dir, round_id)
     record = build_record_from_grade(
@@ -1769,8 +1794,12 @@ def _record_grade_result(
         basis=basis,
         shared_note=note,
         low_quality=low_quality,
+        judgments=judgments,
     )
-    if not save_benchmark_record(state_dir, record):
+    # A retry without judgments keeps the assessment already saved.
+    if not save_benchmark_record(
+        state_dir, record, replace_assessment=any((judgments or {}).values())
+    ):
         result: dict[str, object] = {
             "status": "ok",
             "duplicate": True,
@@ -2014,6 +2043,7 @@ def cmd_reroll_slot(args: argparse.Namespace) -> int:
         "arena_round",
         "grading_required",
         "receipt_backed",
+        "assessment_required",
         "roster_path",
         "rubric_path",
         "rating_pool_id",
@@ -2490,6 +2520,12 @@ def cmd_grade(args: argparse.Namespace) -> int:
         basis=args.basis,
         note=args.note,
         low_quality=args.low_quality,
+        judgments={
+            "defects": args.defect,
+            "false_alarms": args.false_alarm,
+            "unknown": args.unknown,
+            "compromised": args.compromised,
+        },
         caller_id=caller_id,
         caller_id_source=caller_id_source,
     )

@@ -177,6 +177,35 @@ Verify the effective local roster/pools and preserve the retirement ledger with
 review history. Ordinary signoff configuration, Arena loop counts, and rating
 math are unchanged by this feature.
 
+## Grading findings
+
+Run the emitted `--show-findings` command first. It lists each finding with an
+anonymous reference such as `alpha.1`. References follow the order in which the
+reviewer filed them and stay the same through retries and rerolls of other reviewers.
+Pass the judgments in the same `grade` command as the ranking:
+
+```sh
+review_suite_arena.py grade ... --rank alpha --rank bravo --basis better_bug_coverage \
+  --defect P1=alpha.1,bravo.2 --defect P3=alpha.2 --false-alarm bravo.1 --unknown alpha.3
+```
+
+- `--defect` groups every report of one real reachable defect. Use P0 to P3 for
+  its actual impact, whatever priority the reviewers proposed, or `unknown` when
+  the defect is real but its impact is unproven. Each reviewer listed gets one catch.
+- `--false-alarm` lists findings with no real reachable defect.
+- `--unknown` lists findings whose validity could not be determined. That
+  reviewer keeps its known catches and false alarms, but adds no misses.
+- `--compromised REVIEWER` marks a review that lacked the brief or other needed
+  context. Leave out its findings. It gets neither credit nor blame for quality.
+
+New rounds with findings need every finding assigned exactly once. Reviewers that
+filed an empty list are recorded as clean automatically. Rounds started before this
+requirement can be graded without these flags. Their findings are then recorded as unknown.
+
+Repeating a grade with the same ranking corrects the saved assessment without adding
+another rating. A repeat without these flags never erases it.
+Assessments don't change placements or ratings.
+
 ## Finding rates
 
 Each distinct validated defect counts once for every fully assessed reviewer
@@ -189,7 +218,8 @@ Private `runs.jsonl` records keep the original placement. Optional
 `assessment_v1` identifies caller or replay evidence, each review's status and
 false alarm count, and the reviewers who found each defect. P0 and P1 are
 serious, P2 and P3 are minor, and null means the defect is valid but its
-severity is unknown. A null false alarm count means unknown. Placements alone
+severity is unknown. A null false alarm count means unknown. For an unknown
+review, a number counts only the confirmed false alarms. Placements alone
 give no finding credit. Elo and its existing ordering for equal ratings stay
 unchanged. The leaderboard shows caller and replay catches separately alongside
 the combined rates.

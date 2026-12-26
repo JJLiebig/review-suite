@@ -16,7 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import review_suite_local
-from review_suite_core.arena_assessment import validate_assessment
+from review_suite_core.arena_assessment import build_assessment, validate_assessment
 from review_suite_core.opencode_driver import REVIEW_METADATA_PREFIX
 from review_suite_local import (
     _apply_capacity_cooldowns,
@@ -3793,6 +3793,39 @@ def test_replay_preserves_tied_winners_and_counts_only_eligible_reviews() -> Non
         assert rows[v]["finding_opportunity_count"] == rows[v]["valid_finding_count"] == 0
         assert rows[v]["missed_bug_loss_count"] == 0
     assert rows["compromised"]["low_quality_sample_count"] == 0
+
+
+@pytest.mark.parametrize("judgments", [
+    {"defects": ["P1=a.1", "P2=a.1"], "false_alarms": ["a.2"]},
+    {"defects": ["P1=a.1,a.1"], "false_alarms": ["a.2"]},
+    {"defects": ["P1=a.1,a.2,b.1"]},
+    {"defects": ["P1=a.1,a.2,x"]},
+    {"defects": ["P4=a.1,a.2"]},
+    {"defects": ["P1=a.1"], "compromised": ["a"]},
+    {"false_alarms": ["a.1"]},
+    {"compromised": ["b"]},
+    {"compromised": ["model-a"]},
+])
+def test_grade_rejects_findings_that_are_missing_repeated_or_invented(judgments) -> None:
+    payload = {"assessment_required": True, "runs": [
+        {"slot": "a", "variant_id": "model-a", "submissions": {"file": [{}, {}]}},
+        {"slot": "b", "variant_id": "model-b", "submissions": {"file": []}},
+    ]}
+    with pytest.raises(ValueError):
+        build_assessment(payload, **judgments)
+
+
+def test_unstructured_and_compromised_reviews_stay_out_of_quality_counts() -> None:
+    assessment = build_assessment({"assessment_required": True, "runs": [
+        {"slot": "a", "variant_id": "model-a", "submissions": {"file": [{}]}},
+        {"slot": "b", "variant_id": "model-b", "reviewer_output": "Review result: clean"},
+        {"slot": "c", "variant_id": "model-c", "submissions": {"file": [{}, {}]}},
+    ]}, compromised=["a"], false_alarms=["c.1"], unknown=["c.2"])
+    assert assessment["reviews"] == {
+        "model-a": {"status": "compromised", "false_alarms": None},
+        "model-b": {"status": "unknown", "false_alarms": None},
+        "model-c": {"status": "unknown", "false_alarms": 1},
+    }
 
 
 @pytest.mark.parametrize("reviewers", [[], ["a", "a"], ["b"], ["c"], ["d"], [[]]])

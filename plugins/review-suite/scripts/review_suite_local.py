@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
 from review_suite_runtime_bootstrap import launcher_script_path
-from review_suite_core.arena_assessment import validate_assessment
+from review_suite_core.arena_assessment import build_assessment, validate_assessment
 from review_suite_core.comments import short_commit_ref
 from review_suite_core.costing import MODEL_PRICING_PER_MILLION
 from review_suite_core.git_reads import refresh_git_reads, with_git_reads
@@ -3287,7 +3287,9 @@ def write_round(state_dir: Path, payload: dict[str, Any]) -> Path:
     return path
 
 
-def save_benchmark_record(state_dir: Path, record: dict[str, Any]) -> bool:
+def save_benchmark_record(
+    state_dir: Path, record: dict[str, Any], *, replace_assessment: bool = False
+) -> bool:
     with state_lock(state_dir, "runs"):
         record = compact_benchmark_record(record)
         existing_records = read_jsonl(state_dir / RUN_LOG_FILENAME)
@@ -3301,7 +3303,9 @@ def save_benchmark_record(state_dir: Path, record: dict[str, Any]) -> bool:
                 run["variant_id"]: run.get("low_quality_reasons")
                 for run in record["runs"]
             }
-            changed = False
+            changed = replace_assessment and existing.get("assessment_v1") != record["assessment_v1"]
+            if changed:
+                existing["assessment_v1"] = record["assessment_v1"]
             for run in existing["runs"]:
                 updated = reasons[run["variant_id"]]
                 if run.get("low_quality_reasons") != updated:
@@ -4940,6 +4944,7 @@ def build_record_from_grade(
     basis: str,
     shared_note: str | None,
     low_quality: list[str] | None = None,
+    judgments: dict[str, list[str] | None] | None = None,
 ) -> dict[str, Any]:
     if round_payload.get("status") != "completed":
         raise ValueError(f"round {round_payload['round_id']} is not completed yet")
@@ -5014,6 +5019,7 @@ def build_record_from_grade(
         "selection_mode": round_payload["selection_mode"],
         "rating_pool_id": str(rating_pool_id).strip(),
         "placement_v1": {"groups": groups, "basis": basis},
+        "assessment_v1": build_assessment(round_payload, **(judgments or {})),
         "runs": runs,
     }
     if record["placement_v1"] != finding_assessment:

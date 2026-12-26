@@ -1123,7 +1123,7 @@ def test_record_grade_refreshes_arena_state_without_cost_work(
         lambda **kwargs: {"recorded_at": "2026-07-10T17:00:00Z"},
     )
     monkeypatch.setattr(
-        "review_suite_arena.save_benchmark_record", lambda state_dir, record: True
+        "review_suite_arena.save_benchmark_record", lambda *args, **kwargs: True
     )
     monkeypatch.setattr(
         "review_suite_arena.write_round",
@@ -2160,6 +2160,7 @@ def test_cmd_reroll_slot_records_workflow_anchor_when_completed(
             "arena_round": True,
             "grading_required": True,
             "reporting_pool": True,
+            "assessment_required": True,
         },
     )
     monkeypatch.setattr(
@@ -2225,6 +2226,7 @@ def test_cmd_reroll_slot_records_workflow_anchor_when_completed(
     assert writes[0]["arena_round"] is True
     assert writes[0]["grading_required"] is True
     assert writes[0]["reporting_pool"] is True
+    assert writes[0]["assessment_required"] is True
     assert anchor_calls[0]["lane"] == "review_deep"
     assert anchor_calls[0]["task_id"] == "branch-1"
 

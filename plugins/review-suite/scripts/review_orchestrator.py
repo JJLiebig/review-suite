@@ -38,6 +38,11 @@ from review_suite_core import (
     write_text,
 )
 from review_suite_core import comments, conversation, pr_comment
+from review_suite_core.arena_assessment import (
+    assessment_instructions,
+    assessment_placeholders,
+    referenced_runs,
+)
 from review_suite_core.config import (
     LensModelConfig,
     default_state_dir,
@@ -297,7 +302,8 @@ def _arena_grade_command(
     ]
     for rank_group in grade_rank_placeholders(pending_payload):
         command.extend(["--rank", rank_group])
-    command.extend(["--basis", "BASIS", "--state-dir", str(grade_state_dir)])
+    command.extend(["--basis", "BASIS", *assessment_placeholders(pending_payload)])
+    command.extend(["--state-dir", str(grade_state_dir)])
     return format_command(command)
 
 
@@ -1085,13 +1091,15 @@ def _show_findings(state: dict[str, Any], *, state_dir: Path) -> int:
     write_text(f"review: {public_id}")
     write_text("")
     reviewed_head = selected.get("reviewed_head") or state["identity"].get("head")
-    runs = [dict(run) for run in payload.get("runs", []) if isinstance(run, dict)]
+    runs = referenced_runs(payload)
     for run in runs:
         for key in ("reviewer_output", "status_summary"):
             if isinstance(run.get(key), str):
                 run[key] = comments.display_commit_mentions(run[key], reviewed_head)
     if not print_reviewer_output_section(runs):
         write_text("no stored reviewer output found for this round")
+    if pending := _pending_grade_payload(state, state_dir=state_dir):
+        write_text(assessment_instructions(pending))
     return 0
 
 
