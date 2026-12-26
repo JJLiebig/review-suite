@@ -342,6 +342,7 @@ def test_deferred_process_keeps_using_old_state_for_its_lifetime(home):
 
 
 def test_old_install_recreating_source_never_discards_moved_history(home, monkeypatch):
+    monkeypatch.setattr(state_paths, "_processes", lambda: [])
     legacy, target = seed(home)
     original_link = state_paths._link
 
