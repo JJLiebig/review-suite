@@ -197,13 +197,16 @@ review_suite_arena.py grade ... --rank alpha --rank bravo --basis better_bug_cov
   reviewer keeps its known catches and false alarms, but adds no misses.
 - `--compromised REVIEWER` marks a review that lacked the brief or other needed
   context. Leave out its findings. It gets neither credit nor blame for quality.
+  The grade output then warns once, naming only the anonymous reviewers. Check this
+  repository's issues for the problem and file one sanitized reproduction if none matches.
 
 New rounds with findings need every finding assigned exactly once. Reviewers that
 filed an empty list are recorded as clean automatically. Rounds started before this
-requirement can be graded without these flags. Their findings are then recorded as unknown.
+requirement can be graded without any of these flags. Their findings are then recorded as unknown.
 
 Repeating a grade with the same ranking corrects the saved assessment without adding
-another rating. A repeat without these flags never erases it.
+another rating. A repeat without these flags never erases it, and one with a
+different ranking is refused.
 Assessments don't change placements or ratings.
 
 ## Finding rates

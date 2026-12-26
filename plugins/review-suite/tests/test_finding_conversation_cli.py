@@ -1044,7 +1044,7 @@ def test_arena_grade_groups_reports_and_survives_retry_before_reply(flow, grade_
         "--defect", "P1=alpha.1,alpha.2,bravo.2", "--defect", "P3=alpha.3",
         "--false-alarm", "alpha.4", "--unknown", "bravo.1",
     )
-    grade_round(grade, *ranking, *judgments)
+    assert "warning" not in grade_round(grade, *ranking, *judgments)
     alpha, bravo, charlie = ARENA_VARIANTS.values()
     expected = {
         "source": "caller",
@@ -1067,10 +1067,16 @@ def test_arena_grade_groups_reports_and_survives_retry_before_reply(flow, grade_
     assert first["assessment_v1"] == expected
     grade_round(grade, *ranking, *judgments)
     assert saved() == first
+    grade_round(grade, "--rank", "bravo", *ranking[2:], *judgments, code=2)
+    assert saved() == first
 
-    # A correction updates the same rating, and a retry without judgments of a
-    # round that no longer demands them keeps it.
-    grade_round(grade, *ranking, *judgments, "--compromised", "charlie")
+    # A correction updates the same rating even with its ties reordered and a new note.
+    reordered = ("--rank", "alpha", "--rank", "charlie,bravo", *ranking[4:], "--note", "Checked again")
+    output = grade_round(grade, *reordered, *judgments, "--compromised", "charlie")
+    assert output.count("JJLiebig/review-suite issues") == 1
+    assert "charlie lacked" in output
+    assert not any(private in output for private in (*ARENA_VARIANTS.values(), "alpha", "bravo", "app.txt"))
+    assert "warning" not in grade_round(grade, *reordered, *judgments, "--compromised", "charlie")
     expected["reviews"][charlie] = {"status": "compromised", "false_alarms": None}
     corrected = saved()
     assert corrected == {**first, "assessment_v1": expected}
@@ -1078,6 +1084,7 @@ def test_arena_grade_groups_reports_and_survives_retry_before_reply(flow, grade_
     del payload["assessment_required"]
     write_round(round_dir, payload)
     grade_round(grade, *ranking)
+    grade_round(grade, *ranking, "--compromised", "charlie", code=2)
     assert saved() == corrected
 
     assert "reply --id" in flow["run_command"](resume)
@@ -1086,7 +1093,8 @@ def test_arena_grade_groups_reports_and_survives_retry_before_reply(flow, grade_
 @pytest.mark.orchestrator_cli
 def test_round_started_before_assessments_finishes_with_unknown_findings(flow, grade_round):
     round_dir, _, grade, resume = start_arena_round(flow, [[FINDING], []], required=False)
-    grade_round(grade, "--rank", "alpha", "--rank", "bravo", "--basis", "valid_findings_vs_none")
+    output = grade_round(grade, "--rank", "alpha", "--rank", "bravo", "--basis", "valid_findings_vs_none")
+    assert "warning" not in output
     record, = review_suite_local.read_jsonl(round_dir / "runs.jsonl")
     assert record["assessment_v1"] == {
         "source": "caller",

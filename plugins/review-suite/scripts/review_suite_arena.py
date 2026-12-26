@@ -41,6 +41,7 @@ from review_suite_core import (
 from review_suite_core.arena_assessment import (
     assessment_instructions,
     assessment_placeholders,
+    missing_context_warning,
     referenced_runs,
 )
 from review_suite_core.config import default_state_dir
@@ -2529,8 +2530,11 @@ def cmd_grade(args: argparse.Namespace) -> int:
         caller_id=caller_id,
         caller_id_source=caller_id_source,
     )
+    warning = missing_context_warning(args.compromised) if args.compromised and result["recorded"] else ""
     if not _output_isatty():
-        emit_toon(result)
+        emit_toon({**result, "warning": warning} if warning else result)
+    elif warning:
+        write_text(warning)
     return 0
 
 

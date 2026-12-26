@@ -3287,18 +3287,35 @@ def write_round(state_dir: Path, payload: dict[str, Any]) -> Path:
     return path
 
 
+def _grade_key(record: dict[str, Any]) -> tuple[Any, ...]:
+    placement = record.get("placement_v1") or {}
+    return (
+        record.get("rating_pool_id"),
+        *(
+            (graded.get("basis"), [sorted(group) for group in graded.get("groups") or []])
+            for graded in (placement, placement.get("finding_assessment") or {})
+        ),
+        {run["variant_id"]: run.get("low_quality") for run in record["runs"]},
+    )
+
+
 def save_benchmark_record(
     state_dir: Path, record: dict[str, Any], *, replace_assessment: bool = False
 ) -> bool:
     with state_lock(state_dir, "runs"):
         record = compact_benchmark_record(record)
         existing_records = read_jsonl(state_dir / RUN_LOG_FILENAME)
-        identity = record_identity_key(record)
-        for existing in existing_records:
-            if record_identity_key(existing) != identity:
-                continue
-            if existing.get("round_id") != record.get("round_id"):
-                return False
+        round_id = record.get("round_id")
+        saved = [row for row in existing_records if round_id and row.get("round_id") == round_id]
+        if saved:
+            # One round earns one rating, however the retry orders ties or words its note.
+            grade = _grade_key(record)
+            existing = next((row for row in saved if _grade_key(row) == grade), None)
+            if existing is None:
+                raise ValueError(
+                    f"round {round_id} already has a saved grade. Repeat its pool, ranking, basis "
+                    "and low-quality reviewers to correct the finding judgments"
+                )
             reasons = {
                 run["variant_id"]: run.get("low_quality_reasons")
                 for run in record["runs"]
@@ -3317,6 +3334,9 @@ def save_benchmark_record(
             if changed:
                 write_jsonl(state_dir / RUN_LOG_FILENAME, existing_records)
             return changed
+        identity = record_identity_key(record)
+        if any(record_identity_key(row) == identity for row in existing_records):
+            return False
         append_jsonl(state_dir / RUN_LOG_FILENAME, record)
         return True
 

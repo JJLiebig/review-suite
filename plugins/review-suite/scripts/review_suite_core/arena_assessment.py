@@ -49,6 +49,14 @@ def assessment_placeholders(payload: dict[str, Any]) -> list[str]:
     ]
 
 
+def missing_context_warning(reviewers: list[str]) -> str:
+    return (
+        f"{', '.join(dict.fromkeys(reviewers))} lacked the brief or other required context. "
+        "Check JJLiebig/review-suite issues for this problem. If none matches, file one sanitized "
+        "reproduction without the brief, paths, model names or finding text."
+    )
+
+
 def build_assessment(
     payload: dict[str, Any],
     *,
@@ -97,8 +105,8 @@ def build_assessment(
         reference for reference, slot in owners.items()
         if slot not in excluded and reference not in judged
     ]
-    # Rounds started before assessments existed can finish with their findings unknown.
-    if missing and (judged or payload.get("assessment_required")):
+    # Rounds started before assessments existed can finish without any judgments.
+    if missing and (judged or excluded or payload.get("assessment_required")):
         raise ValueError(
             f"assign every finding with --defect, --false-alarm or --unknown. Missing: {', '.join(missing)}"
         )
