@@ -18,10 +18,12 @@ from review_suite_core.patch_identity import reviewed_receipt
 from test_review_orchestrator_cli import _commit_file, _git, _init_repo
 
 
-@pytest.mark.parametrize(("graded", "omit_receipt", "delta"), [
-    (False, False, False), (True, False, False), (True, True, False), (False, False, True),
+@pytest.mark.parametrize(("graded", "omit_receipt", "delta", "exit_code"), [
+    (False, False, False, None), (True, False, False, None), (True, True, False, None),
+    (False, False, True, None), (False, False, False, 23), (True, False, False, -15),
 ])
-def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, omit_receipt, delta):
+def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, omit_receipt, delta, exit_code):
+    blocked = omit_receipt or exit_code is not None
     repository = tmp_path / "repo"
     _init_repo(repository)
     if delta:
@@ -83,6 +85,11 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
         if delta:
             assert target["previous_head"] == previous_head
         slot = turn.parent.name
+        if exit_code is not None and slot == "bravo":
+            if exit_code < 0:
+                kwargs["stderr"].write(b"Review was interrupted. private stderr")
+            kwargs["stdout"].write(b'{"type":"turn.failed","error":{"message":"private error"}}')
+            return subprocess.CompletedProcess(command, exit_code)
         if not (omit_receipt and slot == "bravo"):
             reply = respond(turn, {"method": "tools/call", "params": {
                 "name": "file", "arguments": {"records": [finding] if slot == "alpha" else []},
@@ -104,7 +111,7 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
         output = io.StringIO()
         with monkeypatch.context() as context, redirect_stdout(output):
             context.setattr(sys, "stdin", io.StringIO(kwargs["stdin_text"]))
-            assert review_reviewer_turn.main() == int(omit_receipt and slot_dir.name == "bravo")
+            assert review_reviewer_turn.main() == int(blocked and slot_dir.name == "bravo")
         stdout = tmp_path / f"{slot_dir.name}.stdout"
         stderr = tmp_path / f"{slot_dir.name}.stderr"
         stdout.write_text(output.getvalue())
@@ -147,11 +154,22 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
     assert alpha["terminal_command"] == "findings"
     assert finding["text"] in alpha["reviewer_output"]
     assert Path(alpha["reviewer_turn_dir"]).is_dir()
-    assert result["needs_grade"] is (graded and not omit_receipt)
-    assert result["blocked"] is omit_receipt
+    assert result["needs_grade"] is (graded and not blocked)
+    assert result["blocked"] is blocked
     if delta:
         assert len(payload["runs"]) == 1
         assert payload["review_scope"]["patch_delta"] == scope["patch_delta"]
+    elif exit_code is not None:
+        public = io.StringIO()
+        with redirect_stdout(public):
+            arena.cmd_show_round(SimpleNamespace(state_dir=round_dir, round_id=result["round_id"], json=True))
+        peer, failed = json.loads(public.getvalue())["runs"]
+        assert peer["reviewer_output"] == alpha["reviewer_output"]
+        assert failed["grade_blocked"]
+        assert failed["grade_block_reason"] == ("review_interrupted" if exit_code < 0 else "reviewer_failed")
+        diagnostic = "signal 15" if exit_code < 0 and os.name == "posix" else f"code {exit_code}"
+        assert diagnostic in failed["reviewer_output"]
+        assert "private" not in failed["reviewer_output"]
     elif omit_receipt:
         bravo = payload["runs"][1]
         assert "terminal_command" not in bravo
@@ -256,6 +274,33 @@ def test_interrupted_worker_recovers_native_session_and_validated_filing(tmp_pat
     assert collected["submissions"] == {"file": findings}
     assert collected["grade_block_reason"] == "review_transport_stalled"
     assert "terminal_command" not in collected
+
+
+@pytest.mark.parametrize(("model", "code", "reason"), [
+    ("claude::claude-sonnet-5-5", 17, "claude_review_failed"),
+    ("opencode::opencode-go/glm-5.4", 17, "opencode_review_failed"),
+    ("opencode::opencode-go/glm-5.4", 0, "reviewer_failed"),
+])
+def test_silent_backend_exit_preserves_block_reason(tmp_path, monkeypatch, model, code, reason):
+    monkeypatch.setattr(reviewer_runtime, "_launch", lambda *args: (["fake"], None, None))
+    monkeypatch.setattr(reviewer_runtime, "resolve_ref", lambda *args: "head")
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, code))
+    request = dict(slot_dir=str(tmp_path / "slot"), review_root=str(tmp_path / "repo"), model=model,
+                   reasoning_effort="low", prompt="Review.", turn_id="a" * 32)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+    stdout = tmp_path / "wrapper.json"
+    with stdout.open("w") as output, redirect_stdout(output):
+        assert review_reviewer_turn.main() == 1
+    run = local._collect_completed_run_from_artifacts(
+        item={"slot": "alpha", "variant_id": "one", "reviewer_slot_dir": request["slot_dir"],
+              "reviewer_turn_dir": str(tmp_path / "slot" / request["turn_id"]), "stdout_path": str(stdout)},
+        indexed={"one": {"model": model, "reasoning_effort": "low"}},
+        sqlite_path=tmp_path / "unused.sqlite", review_cwd=tmp_path,
+    )
+    assert run["grade_block_reason"] == reason
+    assert run["status_summary"].endswith(f"Reviewer process exited with code {code}.")
+    if code == 0:
+        assert "expected session" in run["status_summary"]
 
 
 def test_opencode_transport_error_keeps_arena_cooldown(tmp_path):

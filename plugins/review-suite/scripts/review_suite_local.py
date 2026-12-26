@@ -1882,7 +1882,7 @@ def _print_live_completed_run(run: dict[str, Any]) -> None:
 
 def final_display_body(run: dict[str, Any]) -> str:
     reviewer_output = str(run.get("reviewer_output") or "").strip()
-    if reviewer_output:
+    if reviewer_output and run.get("review_status") != "interrupted":
         return reviewer_output
     status_summary = str(run.get("status_summary") or "").strip()
     if status_summary:
@@ -3560,7 +3560,7 @@ def _classify_review_result(
             )
             if claude_error:
                 summary = summary.replace("OpenCode", "Claude Code")
-            if detail:
+            if detail and backend_error != "failed":
                 summary = f"{summary} ({detail})"
             return {
                 "review_status": review_status,
@@ -3604,7 +3604,7 @@ def _classify_review_result(
         }
     return {
         "review_status": "process_died",
-        "status_summary": "Reviewer process exited without a captured result.",
+        "status_summary": "No usable review result was captured.",
         "grade_blocked": True,
         "grade_block_reason": "reviewer_process_exited",
     }
@@ -3622,6 +3622,7 @@ def classify_review_capture(
     transport_stalled: bool = False,
     backend_error: str | None = None,
     claude_error: bool = False,
+    returncode: int | None = None,
 ) -> dict[str, Any]:
     if transport_stalled:
         return {
@@ -3641,7 +3642,7 @@ def classify_review_capture(
             "grade_blocked": True,
             "grade_block_reason": "review_timed_out",
         }
-    return _classify_review_result(
+    classification = _classify_review_result(
         reviewer_output=reviewer_output,
         stderr_text=stderr_text,
         session_id=session_id,
@@ -3651,6 +3652,15 @@ def classify_review_capture(
         backend_error=backend_error,
         claude_error=claude_error,
     )
+    if classification["review_status"] in {"interrupted", "process_died", "claude_failed", "opencode_failed"}:
+        diagnostic = "Termination diagnostic unavailable."
+        if type(returncode) is int and -(2**31) <= returncode < 2**32:
+            if returncode < 0 and os.name == "posix":
+                diagnostic = f"Reviewer process terminated by signal {-returncode}."
+            else:
+                diagnostic = f"Reviewer process exited with code {returncode}."
+        classification["status_summary"] += f" {diagnostic}"
+    return classification
 
 
 def _classification_for_run(run: dict[str, Any]) -> dict[str, Any]:
@@ -4245,13 +4255,12 @@ def _collect_completed_run_from_artifacts(
                 transport_stalled=transport_stalled, backend_error=result.get("backend_error"),
                 claude_error=variant["model"].startswith(CLAUDE_MODEL_PREFIX),
                 rollout_error=result.get("rollout_error") or stderr,
+                returncode=result.get("returncode"),
             )
             if classification["review_status"] == "process_died":
-                classification.update(
-                    review_status="failed", grade_block_reason="reviewer_failed",
-                    status_summary=result["error"] if isinstance(result.get("error"), str)
-                    else "Reviewer did not complete a findings submission.",
-                )
+                classification.update(review_status="failed", grade_block_reason="reviewer_failed")
+                if str(result.get("error")).endswith("did not return the expected session"):
+                    classification["status_summary"] = "Reviewer did not return the expected session. " + classification["status_summary"]
             elif result.get("preflight") or result.get("missing_receipt"):
                 classification["status_summary"] = result["error"]
             run["cooldown_eligible"] = bool(
