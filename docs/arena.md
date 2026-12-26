@@ -193,3 +193,39 @@ severity is unknown. A null false alarm count means unknown. Placements alone
 give no finding credit. Elo and its existing ordering for equal ratings stay
 unchanged. The leaderboard shows caller and replay catches separately alongside
 the combined rates.
+
+## Regrading history
+
+`regrade_arena.py` rebuilds finding rates for past rounds from a private copy of
+the review state. It makes no model or network calls, changes nothing in the
+copy and never applies its result.
+
+1. Copy the state directory. Keep `runs.jsonl`, `rounds/`,
+   `orchestrator/review-rounds/rounds/`, `arena_retirements.json` and
+   `operational_state.json` in their original layout.
+2. Add `assessment_v1` to each row of the copied `runs.jsonl` that you have
+   verified grades for. List each distinct defect once with every reviewer who
+   found it. `provenance_v1` can be added the same way when it is known.
+
+   ```json
+   {"source": "replay", "reviews": {"VARIANT_A": {"status": "assessed", "false_alarms": 1}, "VARIANT_B": {"status": "empty", "false_alarms": 0}}, "defects": [{"severity": "P1", "reviewers": ["VARIANT_A"]}]}
+   ```
+
+3. Optionally list reviews that ran without required context, one
+   `{"round_id": "...", "variant_id": "..."}` object per line. These override
+   supplied grades and clean results. An entry that matches no review stops the run.
+4. Write the result to a new directory:
+
+   ```sh
+   python plugins/review-suite/scripts/regrade_arena.py --state-dir COPY --output-dir NEW --compromised PRIVATE.jsonl
+   ```
+
+Supplied assessments are validated and kept. For other rows, a reviewer counts
+as `empty` only when the original round recorded a completed, unblocked review
+with an empty submission or an explicit clean result. Every other review stays
+`unknown`. Placements, fixes and proposed priorities are never read as grades.
+
+The new directory holds the full private history in `runs.jsonl` and the rebuilt
+`summary.json`. All other row fields, their order and the ratings are unchanged.
+The command prints only totals. Repeating it on the same copy gives the same
+result apart from the summary's generation time and cooldowns that expired in between.
