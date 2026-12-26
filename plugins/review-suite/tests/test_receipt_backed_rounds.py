@@ -276,22 +276,31 @@ def test_interrupted_worker_recovers_native_session_and_validated_filing(tmp_pat
     assert "terminal_command" not in collected
 
 
-@pytest.mark.parametrize(("model", "reason"), [
-    ("claude::claude-sonnet-5-5", "claude_review_failed"),
-    ("opencode::opencode-go/glm-5.4", "opencode_review_failed"),
+@pytest.mark.parametrize(("model", "code", "reason"), [
+    ("claude::claude-sonnet-5-5", 17, "claude_review_failed"),
+    ("opencode::opencode-go/glm-5.4", 17, "opencode_review_failed"),
+    ("opencode::opencode-go/glm-5.4", 0, "reviewer_failed"),
 ])
-def test_silent_backend_exit_preserves_block_reason(tmp_path, model, reason):
-    result = reviewer_runtime.read_reviewer_turn_artifacts(tmp_path, model, returncode=17)
+def test_silent_backend_exit_preserves_block_reason(tmp_path, monkeypatch, model, code, reason):
+    monkeypatch.setattr(reviewer_runtime, "_launch", lambda *args: (["fake"], None, None))
+    monkeypatch.setattr(reviewer_runtime, "resolve_ref", lambda *args: "head")
+    monkeypatch.setattr(reviewer_runtime.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, code))
+    request = dict(slot_dir=str(tmp_path / "slot"), review_root=str(tmp_path / "repo"), model=model,
+                   reasoning_effort="low", prompt="Review.", turn_id="a" * 32)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
     stdout = tmp_path / "wrapper.json"
-    stdout.write_text(json.dumps(result))
+    with stdout.open("w") as output, redirect_stdout(output):
+        assert review_reviewer_turn.main() == 1
     run = local._collect_completed_run_from_artifacts(
-        item={"slot": "alpha", "variant_id": "one", "reviewer_slot_dir": str(tmp_path.parent),
-              "reviewer_turn_dir": str(tmp_path), "stdout_path": str(stdout)},
+        item={"slot": "alpha", "variant_id": "one", "reviewer_slot_dir": request["slot_dir"],
+              "reviewer_turn_dir": str(tmp_path / "slot" / request["turn_id"]), "stdout_path": str(stdout)},
         indexed={"one": {"model": model, "reasoning_effort": "low"}},
         sqlite_path=tmp_path / "unused.sqlite", review_cwd=tmp_path,
     )
     assert run["grade_block_reason"] == reason
-    assert run["status_summary"].endswith("Reviewer process exited with code 17.")
+    assert run["status_summary"].endswith(f"Reviewer process exited with code {code}.")
+    if code == 0:
+        assert "expected session" in run["status_summary"]
 
 
 def test_opencode_transport_error_keeps_arena_cooldown(tmp_path):
