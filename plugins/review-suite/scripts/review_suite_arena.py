@@ -2530,7 +2530,9 @@ def cmd_grade(args: argparse.Namespace) -> int:
         caller_id=caller_id,
         caller_id_source=caller_id_source,
     )
-    warning = missing_context_warning(args.compromised) if args.compromised and result["recorded"] else ""
+    # An interrupted grade can be saved before its warning was shown.
+    news = result["recorded"] or not _round_is_graded(round_payload)
+    warning = missing_context_warning(args.compromised) if args.compromised and news else ""
     if not _output_isatty():
         emit_toon({**result, "warning": warning} if warning else result)
     elif warning:

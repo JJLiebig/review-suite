@@ -1091,6 +1091,21 @@ def test_arena_grade_groups_reports_and_survives_retry_before_reply(flow, grade_
 
 
 @pytest.mark.orchestrator_cli
+def test_interrupted_grade_still_warns_about_missing_context_once(flow, grade_round, monkeypatch):
+    _, _, grade, _ = start_arena_round(flow, [[], []])
+    args = ("--rank", "alpha,bravo", "--basis", "tie_clean", "--compromised", "bravo")
+
+    def interrupted(**_):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_suite_arena, "_refresh_state_and_reports", interrupted)
+        assert "bravo lacked" not in grade_round(grade, *args, code=1)
+    assert "bravo lacked" in grade_round(grade, *args)
+    assert "warning" not in grade_round(grade, *args)
+
+
+@pytest.mark.orchestrator_cli
 def test_round_started_before_assessments_finishes_with_unknown_findings(flow, grade_round):
     round_dir, _, grade, resume = start_arena_round(flow, [[FINDING], []], required=False)
     output = grade_round(grade, "--rank", "alpha", "--rank", "bravo", "--basis", "valid_findings_vs_none")
