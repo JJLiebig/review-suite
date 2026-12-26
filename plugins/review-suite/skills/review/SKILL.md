@@ -10,6 +10,10 @@ Run relevant validation before starting and keep required checks current.
 
 ## 1. Start once
 
+Run assigned commands as given, including any supplied brief.
+For a new standalone review, add `--review-brief "<text>"` only if the diff
+and commit leave the goal, behavior to preserve, or an approved exception unclear.
+
 ```sh
 python "<review-suite-plugin-root>/scripts/review.py" --id <id> --cd <worktree>
 ```
