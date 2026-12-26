@@ -38,7 +38,7 @@ def test_prefixed_model_uses_opencode_backend() -> None:
 
 
 def test_claude_model_uses_claude_backend() -> None:
-    for model in ("claude-opus-5-6", "claude-opus-5-5"):
+    for model in ("claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5"):
         assert split_review_backend_model(f"claude::{model}") == ("claude", model)
     with pytest.raises(ValueError):
         split_review_backend_model("claude::opus")
@@ -180,8 +180,8 @@ def test_claude_roster_matches_arena_review_sizes() -> None:
     claude = [
         variant for variant in roster["variants"] if variant["id"].startswith("claude-")
     ]
-    assert len(claude) == 15
-    for model in ("opus-5.6", "opus-5.5", "sonnet-5.5"):
+    assert len(claude) == 20
+    for model in ("opus-5.6", "opus-5.5", "sonnet-5.6", "sonnet-5.5"):
         prefix = f"claude-{model}-"
         assert {
             variant["id"].removeprefix(prefix)

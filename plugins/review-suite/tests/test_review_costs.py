@@ -129,6 +129,7 @@ def test_gpt6_usage_prices_match_roster_and_ledger(model: str, expected: float) 
     [
         ("claude-opus-5-6", "claude-opus-5.6-medium", 0.00148),
         ("claude-opus-5-5", "claude-opus-5.5-medium", 0.00148),
+        ("claude-sonnet-5-6", "claude-sonnet-5.6-medium", 0.00074),
         ("claude-sonnet-5-5", "claude-sonnet-5.5-medium", 0.00076),
     ],
 )
