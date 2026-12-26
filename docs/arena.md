@@ -200,7 +200,7 @@ the combined rates.
 the review state. It makes no model or network calls, changes nothing in the
 copy and never applies its result.
 
-1. Copy the state directory. Keep `runs.jsonl`, `rounds/`,
+1. Copy the whole state directory, without links to the original. Keep `runs.jsonl`, `rounds/`,
    `orchestrator/review-rounds/rounds/`, `arena_retirements.json` and
    `operational_state.json` in their original layout.
 2. Add `assessment_v1` to each row of the copied `runs.jsonl` that you have
@@ -227,5 +227,6 @@ with an empty submission or an explicit clean result. Every other review stays
 
 The new directory holds the full private history in `runs.jsonl` and the rebuilt
 `summary.json`. All other row fields, their order and the ratings are unchanged.
-The command prints only totals. Repeating it on the same copy gives the same
+The command prints only totals, plus one warning when any supplied grade or
+exclusion marks a review as `compromised`. Repeating it on the same copy gives the same
 result apart from the summary's generation time and cooldowns that expired in between.

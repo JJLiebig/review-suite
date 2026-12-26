@@ -72,7 +72,7 @@ def copy(tmp_path):
         nested / "filed.json": [
             completed(A, submissions={"file": []}, stdout_path=str(tmp_path / "never-read")),
             completed(B, submissions={"file": [{"severity": "P0", "text": "Private finding"}]}),
-            completed(C, submissions={}, terminal_command="clean"),
+            completed(C, submissions=[], terminal_command="clean"),
         ],
         state / "rounds" / "prose.json": [
             completed(A, terminal_command="clean"),
@@ -80,7 +80,7 @@ def copy(tmp_path):
             completed(C, terminal_command="clean") | {"grade_blocked": True},
         ],
         state / "outside.json": clean,
-        state / "rounds" / "mismatched.json": [clean[0], completed(C, submissions={"file": []})],
+        state / "rounds" / "mismatched.json": [clean[0], {"review_status": "completed"}],
     }
     for path, runs in rounds.items():
         round_id = "../outside" if path.stem == "outside" else path.stem
@@ -162,7 +162,43 @@ def test_exclusions_remove_credit_and_blame_and_warn_once(copy, tmp_path, capsys
     assert A not in output and "prose" not in output
 
 
-@pytest.mark.parametrize("problem", ["unmatched exclusion", "invalid grade", "invalid provenance", "existing output"])
+def test_supplied_exclusions_warn_without_a_file_and_count_once_with_one(copy, tmp_path, capsys):
+    state, rows = copy
+    rows[0]["assessment_v1"]["reviews"][C] = COMPROMISED
+    write_lines(state / "runs.jsonl", rows)
+    exclusions = tmp_path / "compromised.jsonl"
+    write_lines(exclusions, [{"round_id": "graded", "variant_id": v} for v in (A, C)])
+
+    assert run(state, tmp_path / "supplied") == 0
+    assert "1 review(s) excluded" in capsys.readouterr().out
+    assert run(state, tmp_path / "both", "--compromised", exclusions) == 0
+    assert "2 review(s) excluded" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("linked", ["runs.jsonl", "arena_retirements.json", "rounds"])
+def test_state_outside_the_copy_is_refused(copy, tmp_path, capsys, linked):
+    state, _ = copy
+    outside = tmp_path / "live" / linked
+    outside.parent.mkdir()
+    if (state / linked).exists():
+        (state / linked).rename(outside)
+    else:
+        outside.write_text("{}", encoding="utf-8")
+    try:
+        (state / linked).symlink_to(outside, target_is_directory=outside.is_dir())
+    except OSError:
+        pytest.skip("links are unavailable")
+
+    assert run(state, tmp_path / "out") == 2
+
+    assert not (tmp_path / "out").exists()
+    assert f"{linked} is outside --state-dir" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("problem", [
+    "unmatched exclusion", "invalid grade", "invalid provenance", "invalid placement", "missing history",
+    "existing output",
+])
 def test_invalid_input_writes_nothing(copy, tmp_path, capsys, problem):
     state, rows = copy
     output, extra = tmp_path / "out", []
@@ -176,14 +212,24 @@ def test_invalid_input_writes_nothing(copy, tmp_path, capsys, problem):
     elif problem == "invalid provenance":
         rows[0]["provenance_v1"]["caller"] = "codex"
         write_lines(state / "runs.jsonl", rows)
+    elif problem == "invalid placement":
+        rows[0]["placement_v1"]["groups"] = [[A], [B]]
+        write_lines(state / "runs.jsonl", rows)
+    elif problem == "missing history":
+        (state / "runs.jsonl").unlink()
     else:
         output = state
     before = snapshot(tmp_path)
 
-    assert run(state, output, *extra) == 2
+    assert run(state, output, *extra) == (1 if problem == "missing history" else 2)
 
     assert snapshot(tmp_path) == before
     expected = {
-        "unmatched exclusion": "lines match no recorded review: 2", "existing output": "must not exist",
+        "unmatched exclusion": "lines match no recorded review: 2",
+        "invalid placement": "placement that does not match",
+        "missing history": "cannot read runs.jsonl",
+        "existing output": "must not exist",
     }.get(problem, "runs.jsonl line 1")
-    assert expected in capsys.readouterr().out
+    message = capsys.readouterr().out
+    assert expected in message
+    assert str(tmp_path) not in message and "gpt-" not in message

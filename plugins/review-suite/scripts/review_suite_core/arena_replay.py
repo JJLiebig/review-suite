@@ -1,5 +1,6 @@
 """Assess historical Arena rows from supplied grades and recorded clean completions."""
 
+from collections import Counter
 from typing import Any
 
 from .arena_assessment import validate_assessment
@@ -53,7 +54,7 @@ def _clean_variants(record: dict[str, Any], round_payload: dict[str, Any] | None
         not runs
         or round_payload.get("round_id") != record.get("round_id")
         or round_payload.get("status") != "completed"
-        or sorted(run["variant_id"] for run in runs) != sorted(run["variant_id"] for run in record["runs"])
+        or Counter(run.get("variant_id") for run in runs) != Counter(run["variant_id"] for run in record["runs"])
     ):
         return set()
     return {run["variant_id"] for run in runs if _completed_clean(run)}
@@ -63,7 +64,7 @@ def _completed_clean(run: dict[str, Any]) -> bool:
     if run.get("review_status") not in ("completed", "completed_no_findings") or run.get("grade_blocked"):
         return False
     if "submissions" in run:
-        return (run["submissions"] or {}).get("file") == []
+        return isinstance(run["submissions"], dict) and run["submissions"].get("file") == []
     # Earlier reviewers ended their prose with an explicit result line.
     return run.get("terminal_command") == "clean"
 
