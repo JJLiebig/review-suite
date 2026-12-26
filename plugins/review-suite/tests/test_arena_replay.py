@@ -117,6 +117,23 @@ def test_shared_reply_still_links_findings_after_one_needs_a_second_fix():
     assert reviews == {"m1": UNKNOWN, "m2": UNKNOWN}
 
 
+def test_shared_rejection_does_not_link_separately_fixed_findings():
+    record, payload, ledger = build([finding(10)], [finding(90)])
+    ledger_comments.apply_worker_replies(ledger, [[[1, 2], "rejected", "Outside scope"]], round_id=ROUND)
+    for number, slot in ((1, "alpha"), (2, "bravo")):
+        ledger_comments.apply_confirm_verdicts(
+            ledger, [[number, "maintain", "In scope"]], round_id=ROUND, reviewer_slot=slot,
+            reviewer_session_id=f"s{number}", reviewed_head=HEAD,
+        )
+        ledger_comments.apply_caller_decision(ledger, number, "accept", reason="Fix it", by="caller")
+    settle(ledger, [[1, "fixed", FIX, "Guard"], [2, "fixed", FIX, "Close"]])
+
+    reviews, defects = replay(record, payload, ledger)
+
+    assert defects == [["m1"], ["m2"]]
+    assert reviews == {"m1": ASSESSED, "m2": ASSESSED}
+
+
 def test_rejected_or_unanswered_findings_leave_only_partial_credit():
     record, payload, ledger = build([finding(10), finding(50, "Noise")], [finding(80, "Open")])
     settle(ledger, [

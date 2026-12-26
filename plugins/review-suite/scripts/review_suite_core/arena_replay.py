@@ -75,14 +75,15 @@ def _ledger_by_submission(comments: Iterable[dict[str, Any]], round_id: str) -> 
 
 
 def _accepted_fix(ledger: dict, run: dict[str, Any], head: str | None, finding: dict[str, Any]) -> tuple | None:
-    """Return the (worker replies, location) of a settled fix, or None when validity is unproven."""
+    """Return the (fix replies, location) of a settled fix, or None when validity is unproven."""
     items = ledger.get(_submission_key(run["slot"], run["session_id"], head, finding), [])
     if len(items) != 1 or items[0]["status"] not in SETTLED:
         return None
     replies = [event for event in items[0]["thread"] if event["kind"] in {"fixed", "rejected"}]
     if not replies or replies[-1]["kind"] != "fixed":
         return None
-    history = tuple((reply.get("sha"), reply["text"]) for reply in replies)
+    # A shared rejection reason says nothing about shared fixes.
+    history = tuple((reply["sha"], reply["text"]) for reply in replies if reply["kind"] == "fixed")
     return history, (items[0]["path"], items[0]["line"])
 
 
@@ -90,7 +91,7 @@ def _distinct_defects(fixes: list[tuple]) -> tuple[list[list[str]], set[str]]:
     """Group fixes by defect and return the reviewers whose defects cannot be told apart.
 
     A shared reply proves a shared fix. It proves a shared defect only when every
-    reviewer filed one finding at the same location and got the same replies
+    reviewer filed one finding at the same location and got the same fix replies
     throughout. Different replies at one location could describe one defect or two.
     """
     by_history, by_reply, by_location = defaultdict(list), defaultdict(list), defaultdict(list)
