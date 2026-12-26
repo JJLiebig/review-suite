@@ -746,6 +746,52 @@ def test_repo_name_from_round_payload_prefers_git_remote_for_opaque_worktree(
     assert repo_name_from_round_payload({"review_cwd": str(repo)}) == "review-suite"
 
 
+def test_round_provenance_requires_matching_patch_and_unambiguous_caller(monkeypatch):
+    scope = {"reviewed_head": "head", "merge_base": "base"}
+    evidence = {**scope, "harness": "claude", "model": "private/model", "prompt": "private"}
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    capture = review_suite_local.implementation_fields
+    assert review_suite_local._caller_harness() is None
+    assert capture(scope, None) == {}
+    assert capture(scope, evidence) == {"provenance_v1": {"implementation": {"harness": "claude"}}}
+    monkeypatch.setenv("CODEX_THREAD_ID", "private-thread")
+    assert review_suite_local._caller_harness() == "codex"
+    for key in scope:
+        assert capture({**scope, key: "changed"}, evidence) == {}
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "private-claude-session")
+    assert review_suite_local._caller_harness() is None
+
+
+def test_arena_caller_is_first_launcher_not_sampler_or_reroller(monkeypatch, tmp_path):
+    from review_suite_arena import _select_round_payload
+
+    monkeypatch.setenv("CODEX_THREAD_ID", "sampling-thread")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    roster = _roster(_variant("one"), _variant("two"))
+    args = dict(roster=roster, state_dir=tmp_path, review_cwd=tmp_path)
+    sampled = _select_round_payload(
+        **args, task_class="base_review", seed=1, caller_id="sampling-thread",
+        caller_id_source="codex_thread_id",
+    )
+    assert "provenance_v1" not in sampled
+    monkeypatch.delenv("CODEX_THREAD_ID")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "launch-session")
+    monkeypatch.setattr(review_suite_local, "_launch_reviewer_process", lambda **_: None)
+    monkeypatch.setattr(review_suite_local.time, "sleep", lambda _: None)
+    args.update(prompt="review", review_scope={})
+    launched = review_suite_local.launch_round(**args, round_payload=sampled)
+    assert launched["provenance_v1"] == {"caller": {"harness": "claude"}}
+
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    monkeypatch.setenv("CODEX_THREAD_ID", "reroll-thread")
+    reroll = {**sampled, "rerolled_from_round_id": sampled["round_id"],
+              "round_id": "replacement", "provenance_v1": launched["provenance_v1"]}
+    replacement = review_suite_local.launch_round(**args, round_payload=reroll)
+    assert replacement["provenance_v1"] == launched["provenance_v1"]
+
+
 def test_compact_benchmark_record_preserves_repo_name() -> None:
     record = _record(
         recorded_at="2026-04-12T13:00:00Z",
@@ -757,7 +803,16 @@ def test_compact_benchmark_record_preserves_repo_name() -> None:
     )
     record["repo_name"] = "codex-account-switcher"
 
-    assert compact_benchmark_record(record)["repo_name"] == "codex-account-switcher"
+    record["provenance_v1"] = {
+        "caller": {"model": ["private"], "harness": "/private/path"},
+        "implementation": {"model": "gpt-6.3-astra", "harness": "codex private", "session": "private"},
+        "logs": "private",
+    }
+    compacted = compact_benchmark_record(record)
+    assert compacted["repo_name"] == "codex-account-switcher"
+    assert compacted["provenance_v1"] == {"implementation": {"model": "gpt-6.3-astra"}}
+    del record["placement_v1"]
+    assert compact_benchmark_record(record)["provenance_v1"] == compacted["provenance_v1"]
 
 
 def test_enrich_record_repo_names_uses_round_payload_remote_for_old_rows(

@@ -17,6 +17,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from hashlib import blake2s
 from itertools import combinations
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -1192,6 +1193,56 @@ def normalize_record_review_cwd_value(payload: dict[str, Any]) -> str | None:
     return normalize_review_cwd_value(
         payload.get("review_cwd_normalized")
     ) or normalize_review_cwd_value(payload.get("review_cwd"))
+
+
+@cache
+def _known_models() -> frozenset[str]:
+    # Only the bundled roster is trusted, never a user-supplied roster or route.
+    return frozenset(
+        variant["model_id"] for variant in read_json(default_roster_path())["variants"]
+        if variant.get("model_id")
+    )
+
+
+def provenance_facts(value: Any) -> dict[str, str]:
+    safe = {}
+    if isinstance(value, dict):
+        model = value.get("model")
+        if isinstance(model, str) and model in _known_models():
+            safe["model"] = model
+        if value.get("harness") in ("codex", "claude", "opencode"):
+            safe["harness"] = value["harness"]
+    return safe
+
+
+def provenance_fields(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    provenance = {
+        role: facts for role in ("implementation", "caller")
+        if (facts := provenance_facts(value.get(role)))
+    }
+    return {"provenance_v1": provenance} if provenance else {}
+
+
+def _caller_harness() -> str | None:
+    codex = bool(os.environ.get("CODEX_THREAD_ID", "").strip())
+    # CLAUDECODE alone is also set in a user's integrated IDE terminal.
+    claude = bool(os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip())
+    if codex == claude:
+        return None
+    return "codex" if codex else "claude"
+
+
+def implementation_fields(
+    scope: dict[str, Any], implementation: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if implementation and all(
+        scope.get(key) and scope[key] == implementation.get(key)
+        for key in ("reviewed_head", "merge_base")
+    ):
+        return provenance_fields({"implementation": implementation})
+    return {}
 
 
 def resolve_caller_id(
@@ -4399,6 +4450,15 @@ def launch_round(
 
     review_started_at = utc_now_iso()
     running_payload = deepcopy(round_payload)
+    # Sampling can happen in a different harness. Retried and rerolled slots
+    # keep the launch context of their peers.
+    if (
+        _is_arena_round(round_payload)
+        and round_payload["status"] == "sampled"
+        and not round_payload.get("rerolled_from_round_id")
+        and (caller := _caller_harness())
+    ):
+        running_payload.setdefault("provenance_v1", {})["caller"] = {"harness": caller}
     running_payload["status"] = "running"
     running_payload["review_cwd"] = str(review_cwd)
     running_payload.setdefault("review_started_at", review_started_at)
@@ -4758,9 +4818,13 @@ def compact_benchmark_run(run: dict[str, Any]) -> dict[str, Any]:
 
 
 def compact_benchmark_record(record: dict[str, Any]) -> dict[str, Any]:
+    provenance = provenance_fields(record.get("provenance_v1"))
     if placement_record(record) is None:
-        return deepcopy(record)
+        legacy = deepcopy(record)
+        legacy.pop("provenance_v1", None)
+        return {**legacy, **provenance}
     compacted = {
+        **provenance,
         "recorded_at": record.get("recorded_at"),
         "round_id": record.get("round_id"),
         "task_class": record.get("task_class"),
@@ -4943,6 +5007,7 @@ def build_record_from_grade(
             )
     recorded_at = utc_now_iso()
     record = {
+        "provenance_v1": round_payload.get("provenance_v1"),
         "recorded_at": recorded_at,
         "round_id": round_payload["round_id"],
         "task_class": round_payload["task_class"],

@@ -521,6 +521,7 @@ def _run_profile_arena_once(
         running_base_state = running_state
 
     review_result = run_arena_step(
+        implementation=state.get("implementation"),
         lane=lane,
         task_class=str(step["task_class"]),
         step_name=str(step["name"]),

@@ -128,9 +128,15 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
                   review_cwd=repository, state_dir=state_dir, sqlite_path=tmp_path / "state.sqlite",
                   review_scope=scope, task_id="task", progress_interval_seconds=30,
                   allow_unsafe_windows_wsl_fallback=False, on_round_started=started.append)
+    if graded:
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "private-claude-session")
+        monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+        kwargs["implementation"] = {**scope, "model": "gpt-6.3-astra", "harness": "codex"}
     result = arena.run_orchestrated_arena_round(**kwargs) if graded else arena.run_orchestrator_review_step(
         **kwargs, reviewer_count=2, model="gpt-6.2-sol", reasoning_effort="low", service_tier=None,
     )
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setenv("CODEX_THREAD_ID", "different-grader")
     round_dir = Path(started[0]["round_state_dir"])
     payload = local.load_round(round_dir, result["round_id"])
     alpha = payload["runs"][0]
@@ -167,6 +173,12 @@ def test_orchestrated_round_uses_bound_receipts(tmp_path, monkeypatch, graded, o
                 task_id="task", rating_pool_id="pool", rank_groups=["alpha", "bravo"],
                 basis="valid_findings_vs_none", shared_note=None,
             )
+            assert local.save_benchmark_record(state_dir, record)
+            saved, = local.read_jsonl(state_dir / local.RUN_LOG_FILENAME)
+            assert saved["provenance_v1"] == {
+                "implementation": {"model": "gpt-6.3-astra", "harness": "codex"},
+                "caller": {"harness": "claude"},
+            }
             assert record["placement_v1"]["groups"] == [["one"], ["two"]]
             assert record["runs"][0]["reviewer_output"] == alpha["reviewer_output"]
     recovered = arena.resume_orchestrator_review_step(

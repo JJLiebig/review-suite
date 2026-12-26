@@ -87,6 +87,7 @@ from review_suite_local import (
     read_jsonl,
     round_needs_caller_grade,
     resolve_caller_id,
+    implementation_fields,
     run_round,
     select_pair,
     make_round_id,
@@ -1153,6 +1154,7 @@ def run_orchestrator_review_step(
 
 def run_orchestrated_arena_round(
     *,
+    implementation: dict[str, object] | None = None,
     lane: str,
     task_class: str,
     step_name: str,
@@ -1206,6 +1208,7 @@ def run_orchestrated_arena_round(
         variant_groups=variant_groups,
         variant_ids=variant_ids,
     )
+    payload.update(implementation_fields(request.review_scope, implementation))
     branch_default = task_id or _current_branch_name(review_cwd) or payload["round_id"]
     payload["task_class"] = task_class
     payload["task_id_hint"] = branch_default
@@ -2001,6 +2004,7 @@ def cmd_reroll_slot(args: argparse.Namespace) -> int:
         )
     )
     for key in (
+        "provenance_v1",
         "allow_unsafe_windows_wsl_fallback",
         "progress_interval_seconds",
         "public_task",
