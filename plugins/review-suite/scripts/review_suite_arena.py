@@ -87,6 +87,7 @@ from review_suite_local import (
     read_jsonl,
     round_needs_caller_grade,
     resolve_caller_id,
+    round_provenance,
     run_round,
     select_pair,
     make_round_id,
@@ -392,7 +393,7 @@ def _select_round_payload(
         state_dir / RUN_LOG_FILENAME
     ) + ungraded_round_exposure_records(state_dir, cleanup=cleanup_stale_rounds)
     operational_state = load_operational_state(state_dir / OPERATIONAL_STATE_FILENAME)
-    return select_pair(
+    payload = select_pair(
         roster=roster,
         operational_state=operational_state,
         records=records,
@@ -403,6 +404,8 @@ def _select_round_payload(
         caller_id_source=caller_id_source,
         excluded_variant_ids=excluded_variant_ids or set(),
     )
+    payload.update(round_provenance({}))
+    return payload
 
 
 def _dry_run_round_payload(
@@ -1153,6 +1156,7 @@ def run_orchestrator_review_step(
 
 def run_orchestrated_arena_round(
     *,
+    implementation: dict[str, object] | None = None,
     lane: str,
     task_class: str,
     step_name: str,
@@ -1206,6 +1210,7 @@ def run_orchestrated_arena_round(
         variant_groups=variant_groups,
         variant_ids=variant_ids,
     )
+    payload.update(round_provenance(request.review_scope, implementation))
     branch_default = task_id or _current_branch_name(review_cwd) or payload["round_id"]
     payload["task_class"] = task_class
     payload["task_id_hint"] = branch_default
@@ -2001,6 +2006,7 @@ def cmd_reroll_slot(args: argparse.Namespace) -> int:
         )
     )
     for key in (
+        "provenance_v1",
         "allow_unsafe_windows_wsl_fallback",
         "progress_interval_seconds",
         "public_task",

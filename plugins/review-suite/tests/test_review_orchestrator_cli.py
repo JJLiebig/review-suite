@@ -328,6 +328,32 @@ def _enable_arena(state_dir: Path) -> None:
     )
 
 
+def test_implementation_follows_original_patch_through_resume(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    _init_repo(repo)
+    base = _commit_file(repo, "app.txt", "base\n", "base")
+    _git(repo, "checkout", "-b", "feature")
+    head = _commit_file(repo, "app.txt", "feature\n", "feature")
+    calls = _stub_review(monkeypatch)
+    args = [
+        "--id", "rvw_patchinfo", "--cd", str(repo), "--base", "main",
+        "--state-dir", str(state_dir),
+    ]
+    _, created = _run_review(monkeypatch, [
+        *args, "--implementation-model", "claude-opus-5.6", "--implementation-harness", "claude",
+    ])
+    _run_review(monkeypatch, args)
+    saved = _cycle_payload(state_dir, created["review"])
+    assert saved["implementation"] == {
+        "model": "claude-opus-5.6", "harness": "claude", "reviewed_head": head, "merge_base": base,
+    }
+    assert all("claude-opus-5.6" not in str(call.get("custom_instructions")) for call in calls)
+    changed = review.build_parser().parse_args(["--implementation-harness", "codex"])
+    with pytest.raises(ValueError, match="--implementation-harness is frozen"):
+        review._reject_id_creation_args(changed, saved)
+
+
 @pytest.mark.windows_cli
 def test_repo_no_arena_preference_handles_spaces_and_can_be_cleared(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

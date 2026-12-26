@@ -746,6 +746,24 @@ def test_repo_name_from_round_payload_prefers_git_remote_for_opaque_worktree(
     assert repo_name_from_round_payload({"review_cwd": str(repo)}) == "review-suite"
 
 
+def test_round_provenance_requires_matching_patch_and_unambiguous_caller(monkeypatch):
+    scope = {"reviewed_head": "head", "merge_base": "base"}
+    evidence = {**scope, "harness": "claude", "model": "private/model", "prompt": "private"}
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    capture = review_suite_local.round_provenance
+    assert capture(scope) == {}
+    assert capture(scope, evidence) == {"provenance_v1": {"implementation": {"harness": "claude"}}}
+    monkeypatch.setenv("CODEX_THREAD_ID", "private-thread")
+    for key in scope:
+        assert capture({**scope, key: "changed"}, evidence) == {
+            "provenance_v1": {"caller": {"harness": "codex"}},
+        }
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "private-claude-session")
+    assert capture(scope) == {}
+
+
 def test_compact_benchmark_record_preserves_repo_name() -> None:
     record = _record(
         recorded_at="2026-04-12T13:00:00Z",
@@ -757,7 +775,16 @@ def test_compact_benchmark_record_preserves_repo_name() -> None:
     )
     record["repo_name"] = "codex-account-switcher"
 
-    assert compact_benchmark_record(record)["repo_name"] == "codex-account-switcher"
+    record["provenance_v1"] = {
+        "caller": {"model": ["private"], "harness": "/private/path"},
+        "implementation": {"model": "gpt-6.3-astra", "harness": "codex private", "session": "private"},
+        "logs": "private",
+    }
+    compacted = compact_benchmark_record(record)
+    assert compacted["repo_name"] == "codex-account-switcher"
+    assert compacted["provenance_v1"] == {"implementation": {"model": "gpt-6.3-astra"}}
+    del record["placement_v1"]
+    assert compact_benchmark_record(record)["provenance_v1"] == compacted["provenance_v1"]
 
 
 def test_enrich_record_repo_names_uses_round_payload_remote_for_old_rows(

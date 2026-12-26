@@ -146,6 +146,28 @@ Review sequences and reviewer counts live separately in
 The loader merges workflow settings, Arena settings, model defaults, then user
 overrides. Installed runtime copies include all three shipped files.
 
+## Implementation and caller
+
+If you know which model or harness implemented a patch, supply either or both
+when creating the review. For example, to record an implementation by Astra
+in Codex, run the following command with Arena enabled.
+
+```sh
+python review.py --cd <repo-root> --implementation-model gpt-6.3-astra --implementation-harness codex
+```
+
+Use a bundled roster `model_id` and one of `codex`, `claude` or `opencode`.
+Omit uncertain facts. The evidence is frozen for the original head and merge
+base. Later Arena rounds on a changed patch omit it. These options leave
+reviewer selection and reviewer prompts unchanged.
+
+In `runs.jsonl`, `provenance_v1.implementation` holds those explicit facts.
+`provenance_v1.caller` identifies the harness that launched the round when
+exactly one of `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID` is present.
+Caller data alone cannot identify who wrote the patch. Grading or resuming
+the round elsewhere preserves the launch evidence. Neither field includes
+session IDs, file paths or free text.
+
 ## Local rollout handoff
 
 Deploy the paired Arena Web lifecycle consumer before updating the local Review

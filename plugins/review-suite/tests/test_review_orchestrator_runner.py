@@ -359,6 +359,7 @@ def test_runner_executes_arena_step_with_configured_lane(
         step_names=("arena-discovery", "broad-discovery", "base-signoff"),
     )
     state["review_brief"] = "# Goal\n\nStay scoped."
+    state["implementation"] = {"harness": "claude", "reviewed_head": "head-1", "merge_base": "base-1"}
     state["review_plan"]["steps"][0] = {
         "kind": "arena",
         "name": "arena-discovery",
@@ -395,6 +396,7 @@ def test_runner_executes_arena_step_with_configured_lane(
     assert arena_calls[0]["variant_ids"] == ["a", "b", "c", "d", "e"]
     assert arena_calls[0]["step_position"] == 1
     assert arena_calls[0]["step_total"] == 3
+    assert arena_calls[0]["implementation"] == state["implementation"]
     assert state["review_brief"] in arena_calls[0]["custom_instructions"]
     assert result.state["pending_action"] == {
         "kind": "decision",

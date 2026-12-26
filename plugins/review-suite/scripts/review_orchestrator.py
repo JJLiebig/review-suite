@@ -127,6 +127,7 @@ from review_suite_local import (
     latest_rerolled_round_payload,
     load_round,
     payload_has_blocked_runs,
+    provenance_facts,
     print_reviewer_output_section,
     round_has_live_reviewer_process,
     round_needs_caller_grade,
@@ -211,6 +212,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--review-brief",
         help="Optional Markdown goal and constraints, frozen for this review cycle.",
     )
+    parser.add_argument("--implementation-model", help="Known Arena model ID that implemented this patch.")
+    parser.add_argument("--implementation-harness", help="Known implementation harness (codex, claude, opencode).")
     parser.add_argument("--decide", nargs=2, metavar=("ID", "accept|reject"))
     parser.add_argument("--by")
     parser.add_argument("--github-review", action="store_true")
@@ -795,7 +798,10 @@ def _has_id_action(args: argparse.Namespace) -> bool:
 def _starts_review(args: argparse.Namespace) -> bool:
     return bool(args.skip_deslop or args.no_arena) or any(
         getattr(args, name) is not None
-        for name in ("mode", "cd", "base", "review_brief", "model", "reasoning")
+        for name in (
+            "mode", "cd", "base", "review_brief", "model", "reasoning",
+            "implementation_model", "implementation_harness",
+        )
     )
 
 
@@ -823,6 +829,7 @@ def _reject_id_creation_args(args: argparse.Namespace, state: dict[str, Any]) ->
             f"not {requested_cwd}; use a new id for this worktree"
         )
     _reject_review_brief_replacement(state, args.review_brief)
+    _check_implementation(args, state)
     bases = {identity.get("base"), identity.get("requested_base")}
     has_model_override = args.model is not None or args.reasoning is not None
     sent = [
@@ -871,6 +878,19 @@ def _reject_review_brief_replacement(
             "review brief is frozen for this cycle; use "
             f"--id {public_id} --restart-brief <MARKDOWN> --reason <WHY> to replace it"
         )
+
+
+def _check_implementation(args: argparse.Namespace, existing: dict | None = None) -> dict[str, str]:
+    supplied = {"model": args.implementation_model, "harness": args.implementation_harness}
+    facts = provenance_facts(supplied)
+    for field, value in supplied.items():
+        if value is None:
+            continue
+        if field not in facts:
+            raise ValueError(f"Unknown --implementation-{field}. Use a bundled Arena {field} or omit it.")
+        if existing is not None and (existing.get("implementation") or {}).get(field) != value:
+            raise ValueError(f"--implementation-{field} is frozen for this review. Omit it to resume.")
+    return facts
 
 
 def _restart_reason(args: argparse.Namespace, *, option: str = "--restart-mode") -> str:
@@ -1737,6 +1757,7 @@ def _create_or_resume_cycle(
     )
     if continuation is not None:
         _reject_model_override_on_existing(model_override, continuation)
+        _check_implementation(args, continuation)
         return _apply_runtime_options(continuation, args)
     state = create_cycle(
         cwd=review_root,
@@ -1769,6 +1790,7 @@ def _create_or_resume_cycle(
     existing = load_cycle_by_key(state_dir, str(state["cycle_key"]))
     if existing is not None:
         _reject_model_override_on_existing(model_override, existing)
+        _check_implementation(args, existing)
         _reject_review_brief_replacement(existing, args.review_brief)
         return _apply_runtime_options(existing, args)
     if skip_deslop:
@@ -1777,6 +1799,13 @@ def _create_or_resume_cycle(
     if arena_disabled:
         state["arena_disabled"] = "cli" if args.no_arena else "repository"
     _record_model_override(state, model_override)
+    evidence = _check_implementation(args)
+    if evidence:
+        state["implementation"] = {
+            **evidence,
+            "reviewed_head": head,
+            "merge_base": merge_base_head,
+        }
     if public_id:
         return create_cycle_with_public_id(state_dir, state, public_id)
     return state
@@ -1923,6 +1952,8 @@ def _create_successor_cycle(
             "cli" if state.get("arena_disabled") == "cli" else "repository"
         )
     _record_model_override(replacement, model_override)
+    if state.get("implementation"):
+        replacement["implementation"] = state["implementation"]
     replacement["restart"].update(
         {
             "supersedes": str(state.get("public_id") or ""),
@@ -3099,6 +3130,8 @@ def main() -> int:
                 or args.github_note
                 or args.skip_deslop
                 or args.review_brief
+                or args.implementation_model
+                or args.implementation_harness
                 or args.model
                 or args.reasoning
                 or args.no_arena
