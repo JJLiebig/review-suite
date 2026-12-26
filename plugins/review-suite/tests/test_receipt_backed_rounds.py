@@ -276,6 +276,24 @@ def test_interrupted_worker_recovers_native_session_and_validated_filing(tmp_pat
     assert "terminal_command" not in collected
 
 
+@pytest.mark.parametrize(("model", "reason"), [
+    ("claude::claude-sonnet-5-5", "claude_review_failed"),
+    ("opencode::opencode-go/glm-5.4", "opencode_review_failed"),
+])
+def test_silent_backend_exit_preserves_block_reason(tmp_path, model, reason):
+    result = reviewer_runtime.read_reviewer_turn_artifacts(tmp_path, model, returncode=17)
+    stdout = tmp_path / "wrapper.json"
+    stdout.write_text(json.dumps(result))
+    run = local._collect_completed_run_from_artifacts(
+        item={"slot": "alpha", "variant_id": "one", "reviewer_slot_dir": str(tmp_path.parent),
+              "reviewer_turn_dir": str(tmp_path), "stdout_path": str(stdout)},
+        indexed={"one": {"model": model, "reasoning_effort": "low"}},
+        sqlite_path=tmp_path / "unused.sqlite", review_cwd=tmp_path,
+    )
+    assert run["grade_block_reason"] == reason
+    assert run["status_summary"].endswith("Reviewer process exited with code 17.")
+
+
 def test_opencode_transport_error_keeps_arena_cooldown(tmp_path):
     (tmp_path / "stdout.json").write_text(json.dumps({
         "type": "error", "error": {"name": "APIError", "data": {"message": "connection reset"}},

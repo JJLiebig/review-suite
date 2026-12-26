@@ -116,6 +116,8 @@ def read_reviewer_turn_artifacts(turn: Path, model: str, returncode: int | None 
         cost_usd=metadata.get("cost_usd"), backend_error=backend_error,
         error=bool(returncode is None or returncode or metadata.get("error") or backend_error),
     )
+    if result["error"] and returncode is not None:
+        result["returncode"] = returncode
     return result
 
 
@@ -384,7 +386,6 @@ def run_reviewer_turn(
     failed = turn_result.pop("error")
     if failed or not reported or (session_id and reported != session_id):
         turn_result["session_id"] = session_id or reported
-        turn_result["returncode"] = proc.returncode
         reason = "turn failed" if failed else "did not return the expected session"
         raise ReviewerTurnError(f"{backend} reviewer {reason}", turn_result)
     required = "resolve" if confirmation is not None else "file"

@@ -3560,7 +3560,7 @@ def _classify_review_result(
             )
             if claude_error:
                 summary = summary.replace("OpenCode", "Claude Code")
-            if detail:
+            if detail and backend_error != "failed":
                 summary = f"{summary} ({detail})"
             return {
                 "review_status": review_status,
@@ -3652,7 +3652,7 @@ def classify_review_capture(
         backend_error=backend_error,
         claude_error=claude_error,
     )
-    if classification["review_status"] in {"interrupted", "process_died"}:
+    if classification["review_status"] in {"interrupted", "process_died", "claude_failed", "opencode_failed"}:
         diagnostic = "Termination diagnostic unavailable."
         if type(returncode) is int and -(2**31) <= returncode < 2**32:
             if returncode < 0 and os.name == "posix":
