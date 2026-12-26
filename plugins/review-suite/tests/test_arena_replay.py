@@ -96,6 +96,27 @@ def test_uncertain_identity_is_neither_merged_nor_double_counted(submissions, re
     assert reviews["m3"] == ASSESSED
 
 
+def test_shared_reply_still_links_findings_after_one_needs_a_second_fix():
+    record, payload, ledger = build([finding(10)], [finding(90)])
+    second_fix = "c" * 40
+    ledger_comments.apply_worker_replies(ledger, [[[1, 2], "fixed", FIX, "Fix both"]], round_id=ROUND)
+    for number, verdict in ((1, ["addressed"]), (2, ["maintain", "Still fails"])):
+        ledger_comments.apply_confirm_verdicts(
+            ledger, [[number, *verdict]], round_id=ROUND, reviewer_slot=payload["runs"][number - 1]["slot"],
+            reviewer_session_id=f"s{number}", reviewed_head=FIX,
+        )
+    ledger_comments.apply_worker_replies(ledger, [[2, "fixed", second_fix, "Finish"]], round_id=ROUND)
+    ledger_comments.apply_confirm_verdicts(
+        ledger, [[2, "addressed"]], round_id=ROUND, reviewer_slot="bravo",
+        reviewer_session_id="s2", reviewed_head=second_fix,
+    )
+
+    reviews, defects = replay(record, payload, ledger)
+
+    assert defects == []
+    assert reviews == {"m1": UNKNOWN, "m2": UNKNOWN}
+
+
 def test_rejected_or_unanswered_findings_leave_only_partial_credit():
     record, payload, ledger = build([finding(10), finding(50, "Noise")], [finding(80, "Open")])
     settle(ledger, [

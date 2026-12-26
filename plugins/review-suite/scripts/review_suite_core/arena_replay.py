@@ -75,27 +75,30 @@ def _ledger_by_submission(comments: Iterable[dict[str, Any]], round_id: str) -> 
 
 
 def _accepted_fix(ledger: dict, run: dict[str, Any], head: str | None, finding: dict[str, Any]) -> tuple | None:
-    """Return the (reply, location) of a settled fix, or None when validity is unproven."""
+    """Return the (worker replies, location) of a settled fix, or None when validity is unproven."""
     items = ledger.get(_submission_key(run["slot"], run["session_id"], head, finding), [])
     if len(items) != 1 or items[0]["status"] not in SETTLED:
         return None
     replies = [event for event in items[0]["thread"] if event["kind"] in {"fixed", "rejected"}]
     if not replies or replies[-1]["kind"] != "fixed":
         return None
-    return (replies[-1]["sha"], replies[-1]["text"]), (items[0]["path"], items[0]["line"])
+    history = tuple((reply.get("sha"), reply["text"]) for reply in replies)
+    return history, (items[0]["path"], items[0]["line"])
 
 
 def _distinct_defects(fixes: list[tuple]) -> tuple[list[list[str]], set[str]]:
     """Group fixes by defect and return the reviewers whose defects cannot be told apart.
 
     A shared reply proves a shared fix. It proves a shared defect only when every
-    reviewer filed one finding at the same location. Different replies at one
-    location could describe either one defect or two.
+    reviewer filed one finding at the same location and got the same replies
+    throughout. Different replies at one location could describe one defect or two.
     """
-    by_reply, by_location = defaultdict(list), defaultdict(list)
-    for variant, reply, location in fixes:
-        by_reply[reply].append((variant, location))
-        by_location[location].append((variant, reply))
+    by_history, by_reply, by_location = defaultdict(list), defaultdict(list), defaultdict(list)
+    for variant, history, location in fixes:
+        by_history[history].append((variant, location))
+        by_location[location].append((variant, history))
+        for reply in history:
+            by_reply[reply].append((variant, history))
 
     def conflicting(entries: list[tuple]) -> bool:
         return len({value for _, value in entries}) > 1
@@ -105,12 +108,13 @@ def _distinct_defects(fixes: list[tuple]) -> tuple[list[list[str]], set[str]]:
         if conflicting(entries) and len({variant for variant, _ in entries}) > 1
     }
     groups, uncertain = [], set()
-    for entries in by_reply.values():
+    for history, entries in by_history.items():
         reviewers = [variant for variant, _ in entries]
         if (
             conflicting(entries)
             or len(set(reviewers)) != len(reviewers)
             or any(location in contested for _, location in entries)
+            or any(conflicting(by_reply[reply]) for reply in history)
         ):
             uncertain.update(reviewers)
         else:
