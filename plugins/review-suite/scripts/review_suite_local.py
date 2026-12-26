@@ -1225,21 +1225,24 @@ def provenance_fields(value: Any) -> dict[str, Any]:
     return {"provenance_v1": provenance} if provenance else {}
 
 
-def round_provenance(
-    scope: dict[str, Any], implementation: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    facts = {}
+def _caller_harness() -> str | None:
     codex = bool(os.environ.get("CODEX_THREAD_ID", "").strip())
     # CLAUDECODE alone is also set in a user's integrated IDE terminal.
     claude = bool(os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip())
-    if codex != claude:
-        facts["caller"] = {"harness": "codex" if codex else "claude"}
+    if codex == claude:
+        return None
+    return "codex" if codex else "claude"
+
+
+def implementation_fields(
+    scope: dict[str, Any], implementation: dict[str, Any] | None,
+) -> dict[str, Any]:
     if implementation and all(
         scope.get(key) and scope[key] == implementation.get(key)
         for key in ("reviewed_head", "merge_base")
     ):
-        facts["implementation"] = implementation
-    return provenance_fields(facts)
+        return provenance_fields({"implementation": implementation})
+    return {}
 
 
 def resolve_caller_id(
@@ -4447,6 +4450,15 @@ def launch_round(
 
     review_started_at = utc_now_iso()
     running_payload = deepcopy(round_payload)
+    # Sampling can happen in a different harness. Retried and rerolled slots
+    # keep the launch context of their peers.
+    if (
+        _is_arena_round(round_payload)
+        and round_payload["status"] == "sampled"
+        and not round_payload.get("rerolled_from_round_id")
+        and (caller := _caller_harness())
+    ):
+        running_payload.setdefault("provenance_v1", {})["caller"] = {"harness": caller}
     running_payload["status"] = "running"
     running_payload["review_cwd"] = str(review_cwd)
     running_payload.setdefault("review_started_at", review_started_at)
