@@ -9,10 +9,10 @@ Review Fast:
 Base review (2x gpt-6.3-astra medium) -> Done
 
 Review Base:
-Optional Arena (47 variants / 13 loops) -> Base review (2x gpt-6.3-astra medium) -> Deslop (1x gpt-6.3-astra high) -> Final sign-off (1x gpt-6.3-astra xhigh) -> Done
+Optional Arena (49 variants / 13 loops) -> Base review (2x gpt-6.3-astra medium) -> Deslop (1x gpt-6.3-astra high) -> Final sign-off (1x gpt-6.3-astra xhigh) -> Done
 
 Review Deep:
-Base review (2x gpt-6.3-astra medium) -> Optional Arena (67 variants / 13 loops) -> Deep review (2x gpt-6.3-astra high) -> Deslop (1x gpt-6.3-astra high) -> Final sign-off (1x gpt-6.3-astra xhigh) -> Done
+Base review (2x gpt-6.3-astra medium) -> Optional Arena (71 variants / 13 loops) -> Deep review (2x gpt-6.3-astra high) -> Deslop (1x gpt-6.3-astra high) -> Final sign-off (1x gpt-6.3-astra xhigh) -> Done
 
 ```
 

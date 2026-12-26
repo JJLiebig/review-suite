@@ -56,9 +56,11 @@ DEFAULT_CODEX_SQLITE_FILENAME = "state_5.sqlite"
 MODEL_ALIASES = {
     "claude::claude-opus-5-6": "claude-opus-5-6",
     "claude::claude-opus-5-5": "claude-opus-5-5",
+    "claude::claude-sonnet-5-6": "claude-sonnet-5-6",
     "claude::claude-sonnet-5-5": "claude-sonnet-5-5",
     "claude-opus-5.6": "claude-opus-5-6",
     "claude-opus-5.5": "claude-opus-5-5",
+    "claude-sonnet-5.6": "claude-sonnet-5-6",
     "claude-sonnet-5.5": "claude-sonnet-5-5",
     "codex-mini-latest": "o4-mini",
     "gpt 5.6 sol": "gpt-5.6-sol",

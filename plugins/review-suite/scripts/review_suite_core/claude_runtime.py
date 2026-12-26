@@ -9,7 +9,10 @@ from .opencode_runtime import OPENCODE_REVIEW_SYSTEM_PROMPT, _opencode_review_pr
 from .workflow_state import validated_linear_review_range
 
 
-CLAUDE_REVIEW_MODELS = ("claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5")
+CLAUDE_REVIEW_MODELS = (
+    "claude-opus-5-6", "claude-opus-5-5",
+    "claude-sonnet-5-6", "claude-sonnet-5-5",
+)
 CLAUDE_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 CLAUDE_AUTH_ENV = {
     "ANTHROPIC_API_KEY",
