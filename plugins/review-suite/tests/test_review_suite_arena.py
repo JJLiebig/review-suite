@@ -179,11 +179,18 @@ def test_refresh_persists_recoverable_costs_for_publishing(tmp_path: Path) -> No
         },
         "runs": runs,
     }
+    record["assessment_v1"] = {
+        "source": "replay",
+        "reviews": {run["variant_id"]: {"status": "assessed", "false_alarms": 0} for run in runs},
+        "defects": [{"severity": None, "reviewers": [runs[0]["variant_id"]]}],
+    }
     history = tmp_path / "runs.jsonl"
     history.write_text(json.dumps(record) + "\n", encoding="utf-8")
     args = build_parser().parse_args(["refresh", "--state-dir", str(tmp_path)])
     cmd_refresh(args)
-    repaired = json.loads(history.read_text(encoding="utf-8"))["runs"]
+    refreshed = json.loads(history.read_text(encoding="utf-8"))
+    assert refreshed["assessment_v1"] == record["assessment_v1"]
+    repaired = refreshed["runs"]
     assert [run["cost_usd"] for run in repaired] == [0.00148, 0, None]
 
 
