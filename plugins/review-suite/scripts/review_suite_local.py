@@ -23,6 +23,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
 from review_suite_runtime_bootstrap import launcher_script_path
+from review_suite_core.arena_assessment import validate_assessment
 from review_suite_core.comments import short_commit_ref
 from review_suite_core.costing import MODEL_PRICING_PER_MILLION
 from review_suite_core.git_reads import refresh_git_reads, with_git_reads
@@ -110,11 +111,6 @@ LOW_QUALITY_REASONS = (
 )
 TERMINAL_REVIEW_COMMANDS = {"clean", "findings"}
 TERMINAL_REVIEW_RESULT_PREFIX = "Review result:"
-MISSED_BUG_LOSS_BASES = {
-    "valid_findings_vs_none",
-    "more_valid_findings",
-    "better_bug_coverage",
-}
 VALID_FINDING_WIN_BASES = {
     "valid_findings_vs_none",
     "more_valid_findings",
@@ -4770,6 +4766,11 @@ def compact_benchmark_record(record: dict[str, Any]) -> dict[str, Any]:
         "placement_v1": deepcopy(record["placement_v1"]),
         "runs": [compact_benchmark_run(run) for run in record.get("runs", [])],
     }
+    if "assessment_v1" in record:
+        validate_assessment(record["assessment_v1"], [run["variant_id"] for run in compacted["runs"]])
+        compacted["assessment_v1"] = deepcopy(record["assessment_v1"])
+    if "provenance_v1" in record:
+        compacted["provenance_v1"] = deepcopy(record["provenance_v1"])
     if record.get("reporting_pool"):
         compacted["reporting_pool"] = True
     repo_name = str(record.get("repo_name") or "").strip()
@@ -5035,6 +5036,8 @@ def aggregate_records(
                 "win_count": 0,
                 "tie_count": 0,
                 "loss_count": 0,
+                "legacy_tiebreak_total": 0,
+                "legacy_tiebreak_wins": 0,
                 "finding_opportunity_count": 0,
                 "valid_finding_count": 0,
                 "missed_bug_loss_count": 0,
@@ -5068,6 +5071,10 @@ def aggregate_records(
                 for rank, group in enumerate(groups)
                 for variant_id in group
             }
+            assessment = record.get("assessment_v1")
+            if "assessment_v1" in record:
+                validate_assessment(assessment, ranks)
+            # Keep the historical Elo tie-break for selection and promotion only.
             _, finding_groups, finding_basis = placement_record(
                 {
                     "rating_pool_id": pool_id,
@@ -5125,14 +5132,20 @@ def aggregate_records(
                     and len(finding_groups[0]) == 1
                 )
                 if finding_basis in BUG_OPPORTUNITY_BASES:
-                    bucket["finding_opportunity_count"] += 1
+                    bucket["legacy_tiebreak_total"] += 1
                 if (
                     finding_winner and finding_basis in VALID_FINDING_WIN_BASES
                 ) or finding_basis in ALL_PARTICIPANTS_FOUND_BASES:
-                    bucket["valid_finding_count"] += 1
-                if finding_rank > 0 and finding_basis in MISSED_BUG_LOSS_BASES:
-                    bucket["missed_bug_loss_count"] += 1
-                if isinstance(run.get("low_quality"), bool):
+                    bucket["legacy_tiebreak_wins"] += 1
+
+                status = assessment["reviews"][variant_id]["status"] if assessment else None
+                if status in ("assessed", "empty"):
+                    defects = assessment["defects"]
+                    found = sum(variant_id in defect["reviewers"] for defect in defects)
+                    bucket["finding_opportunity_count"] += len(defects)
+                    bucket["valid_finding_count"] += found
+                    bucket["missed_bug_loss_count"] += len(defects) - found
+                if status != "compromised" and isinstance(run.get("low_quality"), bool):
                     bucket["low_quality_sample_count"] += 1
                     bucket["low_quality_loss_count"] += int(run["low_quality"])
                 elapsed_seconds = run.get("elapsed_seconds")
@@ -5210,7 +5223,10 @@ def aggregate_records(
         leaderboard.sort(
             key=lambda row: (
                 row["elo"],
-                row["valid_finding_rate"] or 0.0,
+                percentage(
+                    metrics[row["variant_id"]]["legacy_tiebreak_wins"],
+                    metrics[row["variant_id"]]["legacy_tiebreak_total"],
+                ) or 0.0,
                 row["sample_count"],
             ),
             reverse=True,
@@ -5312,7 +5328,10 @@ def write_reports(state_dir: Path, summary: dict[str, Any]) -> None:
         f"- Champion gate: `sample_count >= {champion_min_samples}` and `elo >= {format_decimal(champion_min_elo)}`. Champion group membership is `<= {format_decimal(champion_group_window)}` Elo behind the top eligible model."
     )
     lines.append(
-        "- `found %` is valid findings over bug-present opportunities, including all participants on `tie_both_useful` and multi-finding coverage wins. `missed %` is missed-bug losses over bug-present opportunities. `low-quality %` is reviews the caller flagged as garbage over assessed reviews; older unassessed reviews are excluded."
+        "- Each validated defect gives every assessed or confirmed empty reviewer one opportunity. "
+        "`found %` counts matches and `missed %` counts misses over these opportunities. "
+        "Unassessed rounds and unknown or compromised reviews contribute neither. "
+        "`low-quality %` counts explicit caller flags among reviews with a quality judgment, excluding compromised reviews."
     )
     lines.append(
         "- `tok/job` is uncached input (cache writes included) plus output, with reasoning folded into output; cache reads are excluded. `cost/job` is the authoritative per-run cost."

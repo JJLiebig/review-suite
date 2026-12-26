@@ -154,3 +154,20 @@ Normal Arena work then records automatic retirements without an operator action.
 Verify the effective local roster/pools and preserve the retirement ledger with
 review history. Ordinary signoff configuration, Arena loop counts, and rating
 math are unchanged by this feature.
+
+## Finding rates
+
+Each distinct validated defect counts once for every fully assessed reviewer
+and every reviewer confirmed to have completed a clean review. All eligible
+reviewers who caught it get credit. The rest missed it. A round with no
+validated defects adds no opportunities. Unknown and compromised reviews add
+no opportunities or misses. Compromised reviews also drop out of the low-quality rate.
+
+Private `runs.jsonl` records keep the original placement. Optional
+`assessment_v1` identifies caller or replay evidence, each review's status and
+false alarm count, and the reviewers who found each defect. P0 and P1 are
+serious, P2 and P3 are minor, and null means the defect is valid but its
+severity is unknown. A null false alarm count means unknown. Placements alone
+give no finding credit. Elo and its existing ordering for equal ratings stay
+unchanged. Optional `provenance_v1` records implementation and caller details
+separately. The caller alone cannot establish who wrote the patch.

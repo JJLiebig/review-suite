@@ -16,6 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import review_suite_local
+from review_suite_core.arena_assessment import validate_assessment
 from review_suite_core.opencode_driver import REVIEW_METADATA_PREFIX
 from review_suite_local import (
     _apply_capacity_cooldowns,
@@ -2325,6 +2326,18 @@ def test_aggregate_records_tracks_finding_rates_and_low_quality_losses() -> None
         for run, flag in zip(record["runs"], flags):
             run["low_quality"] = flag
 
+    records[2]["assessment_v1"] = {
+        "source": "caller",
+        "reviews": {
+            "alpha-model": {"status": "assessed", "false_alarms": 1},
+            "bravo-model": {"status": "assessed", "false_alarms": 0},
+        },
+        "defects": [
+            {"severity": "P1", "reviewers": ["alpha-model", "bravo-model"]},
+            {"severity": "P3", "reviewers": ["alpha-model"]},
+            {"severity": None, "reviewers": ["bravo-model"]},
+        ],
+    }
     summary = aggregate_records(
         roster=roster,
         records=records,
@@ -2340,8 +2353,8 @@ def test_aggregate_records_tracks_finding_rates_and_low_quality_losses() -> None
     assert rows["alpha-model"]["finding_opportunity_count"] == 3
     assert rows["alpha-model"]["valid_finding_count"] == 2
     assert rows["alpha-model"]["valid_finding_rate"] == pytest.approx(66.667)
-    assert rows["alpha-model"]["missed_bug_loss_count"] == 0
-    assert rows["alpha-model"]["missed_bug_loss_rate"] == 0.0
+    assert rows["alpha-model"]["missed_bug_loss_count"] == 1
+    assert rows["alpha-model"]["missed_bug_loss_rate"] == pytest.approx(33.333)
     assert rows["alpha-model"]["low_quality_loss_count"] == 2
     assert rows["alpha-model"]["low_quality_sample_count"] == 3
     assert rows["alpha-model"]["low_quality_loss_rate"] == pytest.approx(66.667)
@@ -3667,3 +3680,60 @@ def test_write_reports_match_history_uses_configured_k_factor(tmp_path: Path) ->
     assert "v1\nnext" not in leaderboard and "<!-- & -->" not in leaderboard
     assert "gpt-5.5-medium 1500.0 -> 1505.0 (+5.0)" in leaderboard
     assert "gpt-5.3-codex-medium 1500.0 -> 1495.0 (-5.0)" in leaderboard
+
+
+def test_replay_preserves_tied_winners_and_counts_only_eligible_reviews() -> None:
+    variants = ["empty", "assessed", "unknown", "compromised", "other"]
+    record = {
+        "task_class": "base_review",
+        "rating_pool_id": "base",
+        "placement_v1": {"groups": [variants[:2], variants[2:]], "basis": "better_bug_coverage"},
+        "runs": [{"variant_id": v, "low_quality": True} for v in variants],
+    }
+    roster = {"variants": [_variant(v, task_classes=["base_review"]) for v in variants]}
+    state = _operational_state(champion_ids=[], probation_ids=[], cooling={})
+
+    def leaderboard():
+        task = aggregate_records(roster, [record], state)["task_classes"]["base_review"]
+        return {row["variant_id"]: row for row in task["leaderboard"]}
+
+    before = leaderboard()
+    assert all(row["valid_finding_rate"] is None for row in before.values())
+    record["assessment_v1"] = {
+        "source": "replay",
+        "reviews": {
+            v: {"status": "assessed" if v == "other" else v, "false_alarms": None}
+            for v in variants
+        },
+        "defects": [{"severity": "P0", "reviewers": ["assessed", "unknown", "other"]}],
+    }
+    record["provenance_v1"] = {"implementation": {"model": "example"}, "caller": {"harness": "codex"}}
+    compacted = compact_benchmark_record(record)
+    for key in ("assessment_v1", "provenance_v1", "placement_v1"):
+        assert compacted[key] == record[key]
+    record = compacted
+    rows = leaderboard()
+    assert [(v, row["elo"], row["wtl"]) for v, row in rows.items()] == [
+        (v, row["elo"], row["wtl"]) for v, row in before.items()
+    ]
+    assert rows["empty"]["missed_bug_loss_rate"] == 100
+    assert rows["assessed"]["valid_finding_rate"] == rows["other"]["valid_finding_rate"] == 100
+    for v in ("unknown", "compromised"):
+        assert rows[v]["finding_opportunity_count"] == rows[v]["valid_finding_count"] == 0
+        assert rows[v]["missed_bug_loss_count"] == 0
+    assert rows["compromised"]["low_quality_sample_count"] == 0
+
+
+@pytest.mark.parametrize("reviewers", [[], ["a", "a"], ["b"], ["c"], ["d"], [[]]])
+def test_invalid_defect_credit(reviewers) -> None:
+    assessment = {
+        "source": "caller",
+        "reviews": {
+            "a": {"status": "assessed", "false_alarms": 0},
+            "b": {"status": "empty", "false_alarms": 0},
+            "c": {"status": "compromised", "false_alarms": None},
+        },
+        "defects": [{"severity": None, "reviewers": reviewers}],
+    }
+    with pytest.raises(ValueError):
+        validate_assessment(assessment, {"a", "b", "c"})
