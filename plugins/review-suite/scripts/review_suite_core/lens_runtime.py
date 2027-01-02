@@ -56,7 +56,7 @@ TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS = (
     "Do not invent compatibility, fallback, or validation requirements, or demand extra safeguards merely because AI is involved. "
     "Err toward allowing useful work: file a defect only when it is realistic in the stated deployment and costs more than the valid work its fix would block, and omit speculation about unstated scope or unsupported uses. "
     "Suggest the smallest repair that keeps valid work: preserve valid input and progress, and decline only the impossible part. If it needs broader design work, name the tradeoff for the owner to decide. "
-    "Actively file any unrequested check, refusal, cap, allowlist, closed schema, or required step that rejects realistic valid work, discards finished progress, or duplicates an upstream guarantee; name the valid case it blocks and set severity by that impact. "
+    "Actively file any unrequested check, refusal, cap, allowlist, closed schema, or required step that rejects realistic valid work, discards finished progress, or duplicates an upstream guarantee; name the valid case it blocks or the upstream guarantee it duplicates, and set severity by that actual impact. "
     "Skip style-only comments. Report missing coverage only for a concrete reachable regression."
 )
 
