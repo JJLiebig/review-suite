@@ -35,7 +35,7 @@ FILE_RECORD_SCHEMA = {
 }
 FILE_RECORDS_DESCRIPTION = (
     "Submit one complete array of every actionable P0–P3 finding before final output. "
-    "Pass [] if clean and omit non-blocking scope questions. "
+    "Pass [] if clean. Omit speculation about unstated scope. "
     "A successful filing is final. If rejected as invalid, correct and resubmit the full array."
 )
 FINAL_PROSE_INSTRUCTION = "End with at most one line of prose."

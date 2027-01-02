@@ -2784,7 +2784,9 @@ def _render_worker(state, *, state_dir):
             ):
                 write_text(
                     "For each defect, verify what breaks and how it can happen in real-world use. "
-                    "A test that assumes the trigger doesn't prove it can occur. Reject unsupported findings."
+                    "A test that assumes the trigger doesn't prove it can occur. "
+                    "Reject unsupported findings and unrequested restrictions for unlikely cases; "
+                    "for real bugs, choose the fix that keeps valid work."
                 )
     action = _action_payload(state, state_dir=state_dir, summary=summary) or {
         "cmd": _review_command(state["public_id"], "--show-status", state_dir=state_dir),
