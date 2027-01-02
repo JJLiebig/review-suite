@@ -1,0 +1,48 @@
+name: Windows probe
+on:
+  push:
+    branches: [jj/ci-review-main-0102]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: ${{ matrix.variant }} ${{ matrix.round }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      UV_PYTHON: "3.14.7"
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, temp, git, both]
+        round: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          show-progress: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.4"
+          enable-cache: true
+          save-cache: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1.58.0"
+      - if: matrix.variant == 'temp' || matrix.variant == 'both'
+        shell: bash
+        run: |
+          mkdir -p 'D:\a\_temp\t'
+          echo 'TEMP=D:\a\_temp\t' >> "$GITHUB_ENV"
+          echo 'TMP=D:\a\_temp\t' >> "$GITHUB_ENV"
+      - if: matrix.variant == 'git' || matrix.variant == 'both'
+        shell: bash
+        run: echo 'C:\Program Files\Git\mingw64\bin' >> "$GITHUB_PATH"
+      - shell: pwsh
+        run: |
+          (Get-Command git -All).Source
+          "TEMP=$env:TEMP cpus=$env:NUMBER_OF_PROCESSORS"
+          (Measure-Command { 1..30 | % { git --version } }).TotalSeconds
+      - env:
+          PYTEST_ADDOPTS: --durations=5 -m "not orchestrator_cli or windows_cli"
+        run: just test
