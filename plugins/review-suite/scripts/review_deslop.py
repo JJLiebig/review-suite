@@ -138,7 +138,7 @@ def build_prompt(
         "and cite where the code shows required behavior survives. Skip style preferences and guesses. "
         "If no cut holds up, report none. "
         "For over-validation, name the valid input it rejects from its entry point or the guarantee it duplicates. "
-        "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n"
+        "Preserve existing or requested authentication, authorization, idempotency, data-integrity constraints, and output encoding.\n"
     )
     return (
         "This is a simplification review.\n\n" + target_block + brief + cleanup + focus_block

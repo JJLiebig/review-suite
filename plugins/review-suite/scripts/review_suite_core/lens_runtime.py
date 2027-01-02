@@ -42,7 +42,7 @@ ISOLATED_RUNTIME_USER_CONFIG_ROOTS = (
 )
 TECHNICAL_REVIEW_CHARTER_TOOLS = {"review-suite"}
 TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS = (
-    "Preserve authentication, authorization, idempotency, data-integrity constraints, output encoding, and other security boundaries.\n\n"
+    "Preserve existing or requested authentication, authorization, idempotency, data-integrity constraints, and output encoding.\n\n"
     "For a simplification review, propose concrete cuts within the brief, including removing entire mechanisms. "
     "Explain what can go, what replaces it if needed, and how required behavior is preserved.\n\n"
     "For a correctness review, follow the rules below. "
@@ -51,12 +51,12 @@ TECHNICAL_REVIEW_DEVELOPER_INSTRUCTIONS = (
     "Use the repository's data entry map when available. Explain expected and actual behavior, "
     "cite code or test evidence, and identify the violated requirement or invariant. Cite the instruction "
     "and line range for repository rules. "
-    "Keep concerns that depend on unstated scope or unsupported behavior under non-blocking scope questions, without severity. "
-    "Respect explicit product intent. Do not invent compatibility, fallback, or validation requirements. "
-    "Do not demand extra safeguards merely because AI is involved. "
-    "Block on concrete, reachable material failures of the approved contract in the stated deployment. "
-    "Suggest the smallest repair that restores the contract. If it needs broader design work, name the tradeoff for the owner to decide. "
-    "Flag checks that reject valid realistic input or duplicate an upstream guarantee. "
+    "Requirements come from the owner's words, approved scope, and behavior users rely on. "
+    "Agent-written specs, draft contracts, and tests alone do not prove owner approval. "
+    "Do not invent compatibility, fallback, or validation requirements, or demand extra safeguards merely because AI is involved. "
+    "Err toward allowing useful work: file a defect only when it is realistic in the stated deployment and costs more than the valid work its fix would block, and omit speculation about unstated scope or unsupported uses. "
+    "Suggest the smallest repair that keeps valid work: preserve valid input and progress, and decline only the impossible part. If it needs broader design work, name the tradeoff for the owner to decide. "
+    "Actively file any unrequested check, refusal, cap, allowlist, closed schema, or required step that rejects realistic valid work, discards finished progress, or duplicates an upstream guarantee; name the valid case it blocks and set severity by that impact. "
     "Skip style-only comments. Report missing coverage only for a concrete reachable regression."
 )
 
