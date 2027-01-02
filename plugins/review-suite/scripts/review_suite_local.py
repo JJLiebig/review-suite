@@ -1340,10 +1340,8 @@ def ungraded_round_exposure_records(
 ) -> list[dict[str, Any]]:
     """Return synthetic exposure records for ungraded rounds.
 
-    Stale ungraded rounds are always excluded. When cleanup is true they are
-    also dismissed on disk first; when false the call is read-only. Always
-    excluding stale rounds keeps the read-only preview consistent with a real
-    run even if dismissal fails (for example on an OSError).
+    Stale rounds stop contributing exposure even when they remain gradeable
+    or cleanup fails. With cleanup disabled the call is read-only.
     """
     if cleanup:
         cleanup_stale_ungraded_rounds(state_dir)
@@ -1409,6 +1407,8 @@ def cleanup_stale_ungraded_rounds(
     reason = f"auto_stale_ungraded_round_{max(1, stale_seconds // 3600)}h"
     for payload in iter_round_payloads(state_dir):
         if not round_is_stale_ungraded(payload, now=now, stale_seconds=stale_seconds):
+            continue
+        if round_needs_caller_grade(payload):
             continue
         previous_status = str(payload.get("status") or "unknown")
         payload["status"] = "dismissed"
