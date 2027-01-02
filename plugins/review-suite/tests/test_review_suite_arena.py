@@ -36,7 +36,12 @@ from review_suite_arena import (
 )
 from review_costs import ReviewCostRow, update_review_cost_row_cache
 from review_state_prune import prune_review_state
-from review_suite_local import public_round_result, write_round
+from review_suite_local import (
+    find_pending_rounds_for_caller,
+    public_round_result,
+    ungraded_round_exposure_records,
+    write_round,
+)
 
 
 BASIS = "valid_findings_vs_none"
@@ -52,7 +57,9 @@ def _stub_clean_git_worktree(monkeypatch) -> None:
     )
 
 
-def test_grade_records_garbage_flags_and_penalizes_placements(tmp_path: Path) -> None:
+def test_grade_records_garbage_flags_and_penalizes_placements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     state_dir = tmp_path / "state"
     roster_path = tmp_path / "roster.json"
     roster_path.write_text(
@@ -71,6 +78,9 @@ def test_grade_records_garbage_flags_and_penalizes_placements(tmp_path: Path) ->
         state_dir,
         {
             "round_id": "garbage-round",
+            "caller_id": "test-caller",
+            "review_cwd": str(tmp_path),
+            "review_completed_at": "2026-05-01T17:00:00Z",
             "repo_name": "test-repo",
             "task_class": "base_review",
             "selection_mode": "scramble",
@@ -91,6 +101,16 @@ def test_grade_records_garbage_flags_and_penalizes_placements(tmp_path: Path) ->
             ],
         },
     )
+    # Another run on Monday must skip Friday's exposure but leave the grade pending.
+    monkeypatch.setattr(
+        "review_suite_local.utc_now",
+        lambda: datetime(2026, 5, 4, 9, tzinfo=timezone.utc),
+    )
+    assert ungraded_round_exposure_records(state_dir) == []
+    pending = find_pending_rounds_for_caller(
+        state_dir=state_dir, caller_id="test-caller", review_cwd=tmp_path
+    )
+    assert [item["round_id"] for item in pending] == ["garbage-round"]
     args = build_parser().parse_args(
         [
             "grade",
